@@ -1,6 +1,6 @@
 use std::{
     ffi::OsString,
-    fs, io,
+    io,
     path::{Path, PathBuf},
     process::Command,
     time::SystemTime,
@@ -331,6 +331,51 @@ impl ExplorerView {
         }
     }
 
+    pub(super) fn paste_into_text_input(
+        &mut self,
+        input: ActiveTextInput,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        apply: fn(&mut Self, &str, &mut Context<Self>),
+    ) {
+        if cfg!(test) {
+            if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                apply(self, &text.replace(['\r', '\n'], " "), cx);
+            }
+            return;
+        }
+        let Some(editor) = self.text_input_state(input) else {
+            return;
+        };
+        let focus = window.focused(cx);
+        let view_revision = self.clipboard_target_revision;
+        let content = editor.content.clone();
+        let selection = editor.selected_range.clone();
+        let read = super::clipboard::request_clipboard_read(cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let (revision, item) = read.await;
+            let Some(text) = item.and_then(|item| item.text()) else {
+                return;
+            };
+            let _ = this.update_in(cx, |view, window, cx| {
+                if super::clipboard::clipboard_read_is_current(revision, cx)
+                    && view.clipboard_target_revision == view_revision
+                    && window.is_window_active()
+                    && view.pane_visible
+                    && window.focused(cx) == focus
+                    && view.active_text_input() == Some(input)
+                    && view.text_input_state(input).is_some_and(|editor| {
+                        editor.content == content && editor.selected_range == selection
+                    })
+                {
+                    apply(view, &text.replace(['\r', '\n'], " "), cx);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn open_text_context_menu(
         &mut self,
         input: ActiveTextInput,
@@ -344,10 +389,7 @@ impl ExplorerView {
         {
             return;
         }
-        let can_paste = cx
-            .read_from_clipboard()
-            .and_then(|item| item.text())
-            .is_some();
+        let can_paste = super::clipboard::clipboard_has_text(cx);
         let Some(text) = self.text_input_state(input) else {
             return;
         };
@@ -473,8 +515,9 @@ impl ExplorerView {
         }
         self.context_menu = Some(ContextMenuState::new(
             origin,
-            folder_context_menu_items_with_custom(
+            folder_context_menu_items_with_custom_and_times(
                 &self.path,
+                self.directory_times,
                 can_paste && crate::explorer::explorer_fs::ExplorerFs::new().can_mutate(&self.path),
                 &self.date_format,
                 &custom_items,
@@ -927,7 +970,15 @@ impl ExplorerView {
         let task = cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { mount_image_path(&task_path) })
+                .spawn(async move {
+                    if !task_path.is_file() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::NotFound,
+                            "The image file is no longer available.",
+                        ));
+                    }
+                    mount_image_path(&task_path)
+                })
                 .await;
 
             let _ = this.update(cx, |explorer, cx| {
@@ -1674,6 +1725,7 @@ fn test_context_menu_entry(path: PathBuf, is_dir: bool) -> FileEntry {
         .unwrap_or(if is_dir { "folder" } else { "file.txt" })
         .to_owned();
     FileEntry {
+        regular_file: false,
         path,
         name,
         kind: if is_dir {
@@ -2015,23 +2067,33 @@ fn run_elevated_context_menu_item(targets: &[PathBuf]) -> ContextMenuItem {
     }
 }
 
+#[cfg(test)]
 fn folder_context_menu_items_with_custom(
     path: &Path,
     can_paste: bool,
     date_format: &str,
     custom_items: &[CustomContextMenuItem],
 ) -> Vec<ContextMenuItem> {
-    let path_is_archive = crate::explorer::archive_fs::is_archive_path(path);
-    let path_is_transfer_path = path_is_archive;
+    let times = std::fs::metadata(path)
+        .map(|metadata| (metadata.created().ok(), metadata.modified().ok()))
+        .unwrap_or_default();
+    folder_context_menu_items_with_custom_and_times(
+        path,
+        times,
+        can_paste,
+        date_format,
+        custom_items,
+    )
+}
 
-    let (created, modified) = if path_is_transfer_path {
-        (None, None)
-    } else {
-        fs::metadata(path)
-            .map(|metadata| (metadata.created().ok(), metadata.modified().ok()))
-            .unwrap_or((None, None))
-    };
-
+fn folder_context_menu_items_with_custom_and_times(
+    path: &Path,
+    (created, modified): (Option<SystemTime>, Option<SystemTime>),
+    can_paste: bool,
+    date_format: &str,
+    custom_items: &[CustomContextMenuItem],
+) -> Vec<ContextMenuItem> {
+    let path_is_transfer_path = crate::explorer::archive_fs::is_archive_path(path);
     let mut items = folder_context_menu_items_from_times_with_format(
         path,
         can_paste,
@@ -2661,7 +2723,7 @@ mod tests {
     use crate::explorer::test_support::{TempDir, test_view_entity_at_path};
     use crate::settings::{ContextMenuAction, CustomContextMenuItem};
     use gpui::AppContext;
-    use std::time::UNIX_EPOCH;
+    use std::{fs, time::UNIX_EPOCH};
 
     #[test]
     fn text_menu_order_and_availability_follow_selection_history_and_clipboard() {

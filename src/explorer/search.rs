@@ -706,17 +706,12 @@ impl ExplorerView {
     pub(super) fn handle_search_paste(
         &mut self,
         _: &SearchPaste,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-            self.replace_search_text(
-                None,
-                &text.replace(['\r', '\n'], " "),
-                EditableTextEditKind::Paste,
-                cx,
-            );
-        }
+        self.paste_into_text_input(ActiveTextInput::Search, window, cx, |view, text, cx| {
+            view.replace_search_text(None, text, EditableTextEditKind::Paste, cx);
+        });
         cx.stop_propagation();
         cx.notify();
     }

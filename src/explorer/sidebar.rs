@@ -1,4 +1,11 @@
-use std::path::{Path, PathBuf};
+#[cfg(not(test))]
+use std::time::Duration;
+use std::{
+    cell::Cell,
+    path::{Path, PathBuf},
+};
+
+use gpui::{App, BorrowAppContext, Global};
 
 #[cfg(target_os = "windows")]
 use crate::explorer::entry::shell_shortcut_target;
@@ -6,7 +13,9 @@ use crate::explorer::filesystem::{
     NetworkDrive, NetworkDriveState, network_drives, path_is_remote_drive,
     windows_local_os_drive_root,
 };
-use crate::explorer::portable_devices::{PortableDeviceRoot, portable_device_roots};
+use crate::explorer::portable_devices::{
+    PortableDeviceRoot, discover_portable_device_roots, portable_device_roots,
+};
 use crate::explorer::{
     DirectoryKind, drive_display_label, local_drive_roots, resolve_directory_kind, wsl_drive_roots,
 };
@@ -71,6 +80,206 @@ pub(super) fn sidebar_sections(
     append_remote_items(&mut sections, settings, super::remote_fs::site_is_connected);
     apply_sidebar_orders(&mut sections, settings);
     sections
+}
+
+#[derive(Clone, Copy)]
+enum Discovery {
+    Pins,
+    Mounts,
+    Devices,
+}
+
+#[derive(Default)]
+pub(super) struct SidebarCatalog {
+    pins: Vec<SidebarItem>,
+    pin_paths: Vec<PathBuf>,
+    mounts: SidebarSections,
+    devices: Option<Vec<SidebarItem>>,
+    running: [Cell<bool>; 3],
+    queued: [Cell<bool>; 3],
+}
+
+impl Global for SidebarCatalog {}
+
+impl SidebarCatalog {
+    #[cfg(not(test))]
+    pub(super) fn start(cx: &mut App) {
+        if cx.has_global::<Self>() {
+            return;
+        }
+        cx.set_global(Self::default());
+        Self::refresh(cx);
+        cx.spawn(async move |cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(2)).await;
+                if cx.update(Self::refresh).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.spawn(async move |cx| {
+            let events = cx
+                .background_executor()
+                .spawn(async { mtp_rs::mtp::watch_devices() })
+                .await;
+            let Ok(mut events) = events else { return };
+            use futures::StreamExt as _;
+            while events.next().await.is_some() {
+                if cx
+                    .update(|cx| Self::refresh_part(Discovery::Devices, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn refresh(cx: &mut App) {
+        if !cx.has_global::<Self>() {
+            return;
+        }
+        for part in [Discovery::Pins, Discovery::Mounts, Discovery::Devices] {
+            Self::refresh_part(part, cx);
+        }
+    }
+
+    fn refresh_part(part: Discovery, cx: &mut App) {
+        Self::refresh_part_with(part, cx, |settings, filesystem_name| async move {
+            let _span = crate::startup_trace::Span::new("sidebar_discovery");
+            scan_sidebar_part(part, &settings, &filesystem_name)
+        });
+    }
+
+    fn refresh_part_with<Fut>(
+        part: Discovery,
+        cx: &mut App,
+        scan: impl FnOnce(SidebarSettings, String) -> Fut,
+    ) where
+        Fut: Future<Output = Option<SidebarSections>> + Send + 'static,
+    {
+        let index = part as usize;
+        let catalog = cx.global::<Self>();
+        if catalog.running[index].replace(true) {
+            catalog.queued[index].set(true);
+            return;
+        }
+        let settings = &cx.global::<crate::settings::SettingsState>().value;
+        let filesystem_name = crate::settings::filesystem_name(settings);
+        let settings = settings.sidebar.clone();
+        let scan = cx
+            .background_executor()
+            .spawn(scan(settings.clone(), filesystem_name.clone()));
+        cx.spawn(async move |cx| {
+            let sections = scan.await;
+            let _ = cx.update(|cx| {
+                let current = &cx.global::<crate::settings::SettingsState>().value;
+                let superseded = match part {
+                    Discovery::Pins => {
+                        settings.pinned != current.sidebar.pinned
+                            || filesystem_name != crate::settings::filesystem_name(current)
+                    }
+                    Discovery::Mounts => {
+                        settings.hide_items != current.sidebar.hide_items
+                            || filesystem_name != crate::settings::filesystem_name(current)
+                    }
+                    Discovery::Devices => false,
+                };
+                let queued = cx.update_global::<Self, _>(|catalog, _| {
+                    catalog.running[index].set(false);
+                    if !superseded && let Some(sections) = sections {
+                        match part {
+                            Discovery::Pins => {
+                                catalog.pins = sections.user_directories;
+                                catalog.pin_paths = settings.pinned;
+                            }
+                            Discovery::Mounts => catalog.mounts = sections,
+                            Discovery::Devices => catalog.devices = Some(sections.drives),
+                        }
+                    }
+                    catalog.queued[index].replace(false)
+                });
+                if superseded || queued {
+                    Self::refresh_part(part, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn sections(&self, settings: &SidebarSettings) -> SidebarSections {
+        let mut sections = self.mounts.clone();
+        for (index, path) in settings.pinned.iter().enumerate() {
+            if let Some(mut item) = self
+                .pins
+                .iter()
+                .find(|item| {
+                    item.configured_index
+                        .and_then(|old| self.pin_paths.get(old))
+                        == Some(path)
+                })
+                .cloned()
+            {
+                item.configured_index = Some(index);
+                sections.user_directories.push(item);
+            }
+        }
+        sections
+            .drives
+            .extend(self.devices.iter().flatten().cloned());
+        filter_sidebar_items(&mut sections, settings);
+        append_remote_items(&mut sections, settings, super::remote_fs::site_is_connected);
+        apply_sidebar_orders(&mut sections, settings);
+        sections
+    }
+
+    #[cfg(not(test))]
+    pub(super) fn device_disconnected(&self, root: &Path) -> bool {
+        self.devices
+            .as_ref()
+            .is_some_and(|devices| !devices.iter().any(|item| item.path == root))
+    }
+}
+
+fn scan_sidebar_part(
+    part: Discovery,
+    settings: &SidebarSettings,
+    filesystem_name: &str,
+) -> Option<SidebarSections> {
+    Some(match part {
+        Discovery::Pins => SidebarSections {
+            user_directories: configured_sidebar_items(&settings.pinned, &filesystem_name),
+            ..SidebarSections::default()
+        },
+        Discovery::Mounts => {
+            super::directory_kind::preload_directory_kinds();
+            let (network_roots, drive_roots) = local_drive_roots()
+                .into_iter()
+                .partition(|path| path_is_remote_drive(path));
+            let mut network = network_drive_items_from_roots(network_roots, &filesystem_name);
+            network.extend(network_drive_items(network_drives()));
+            network.extend(google_drive_item(
+                !settings
+                    .hide_items
+                    .contains(&SidebarHiddenItem::GoogleDrive),
+            ));
+            network.extend(onedrive_item(
+                !settings.hide_items.contains(&SidebarHiddenItem::OneDrive),
+            ));
+            SidebarSections {
+                drives: drive_items_from_roots(drive_roots, &filesystem_name),
+                network_drives: network,
+                wsl_drives: wsl_drive_items_from_roots(wsl_drive_roots()),
+                ..SidebarSections::default()
+            }
+        }
+        Discovery::Devices => SidebarSections {
+            drives: portable_device_items(discover_portable_device_roots()?),
+            ..SidebarSections::default()
+        },
+    })
 }
 
 fn apply_sidebar_orders(sections: &mut SidebarSections, settings: &SidebarSettings) {
@@ -169,6 +378,11 @@ fn sidebar_sections_from_roots_internal(
         network_drives,
         wsl_drives: wsl_drive_items_from_roots(wsl_roots),
     };
+    filter_sidebar_items(&mut sections, settings);
+    sections
+}
+
+fn filter_sidebar_items(sections: &mut SidebarSections, settings: &SidebarSettings) {
     sections.user_directories.retain(|item| {
         item.kind != SidebarItemKind::Directory(DirectoryKind::Bin)
             && !super::trash::is_root(&item.path)
@@ -182,7 +396,6 @@ fn sidebar_sections_from_roots_internal(
     sections
         .wsl_drives
         .retain(|item| !sidebar_item_is_hidden(item, settings));
-    sections
 }
 
 #[cfg(test)]
@@ -546,6 +759,61 @@ mod tests {
     use crate::explorer::test_support::TempDir;
     use crate::settings::{RemoteSidebarItem, SidebarGroupKind, SidebarSettings};
     use std::fs;
+
+    #[gpui::test]
+    fn stalled_pins_keep_their_snapshot_while_mount_discovery_completes(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use futures::channel::oneshot;
+
+        let temp = TempDir::new();
+        let pin = temp.path().join("pin");
+        let drive = temp.path().join("drive");
+        let (release, gate) = oneshot::channel();
+        cx.update(|cx| {
+            let mut settings = crate::settings::ExplorerSettings::default();
+            settings.sidebar.pinned = vec![pin.clone()];
+            cx.set_global(crate::settings::SettingsState::for_test(settings));
+            cx.set_global(SidebarCatalog {
+                pin_paths: vec![pin.clone()],
+                pins: vec![SidebarItem {
+                    label: "Last known pin".into(),
+                    path: pin.clone(),
+                    kind: SidebarItemKind::CustomDirectory,
+                    configured_index: Some(0),
+                }],
+                ..SidebarCatalog::default()
+            });
+            SidebarCatalog::refresh_part_with(Discovery::Pins, cx, |_, _| async {
+                let _ = gate.await;
+                None
+            });
+            let drive = drive.clone();
+            SidebarCatalog::refresh_part_with(Discovery::Mounts, cx, |_, _| async move {
+                Some(SidebarSections {
+                    drives: vec![SidebarItem {
+                        label: "Discovered drive".into(),
+                        path: drive,
+                        kind: SidebarItemKind::Drive,
+                        configured_index: None,
+                    }],
+                    ..SidebarSections::default()
+                })
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let catalog = cx.global::<SidebarCatalog>();
+            assert!(catalog.running[Discovery::Pins as usize].get());
+            assert!(!catalog.running[Discovery::Mounts as usize].get());
+            let sections =
+                catalog.sections(&cx.global::<crate::settings::SettingsState>().value.sidebar);
+            assert_eq!(sections.user_directories[0].path, pin);
+            assert_eq!(sections.drives[0].path, drive);
+        });
+        release.send(()).unwrap();
+        cx.run_until_parked();
+    }
 
     #[test]
     fn user_directory_items_preserve_windows_explorer_order() {

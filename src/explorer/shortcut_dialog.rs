@@ -418,6 +418,9 @@ mod tests {
         let handle = open_wizard(cx);
         let wizard = handle.downcast::<ShortcutDialog>().unwrap();
         let mut dialog_cx = VisualTestContext::from_window(handle, cx);
+        wizard
+            .update(&mut dialog_cx, |_, window, _| window.activate_window())
+            .unwrap();
         let initial = settle_dialog_height(&mut dialog_cx);
         assert!(dialog_cx.debug_bounds("shortcut-browse").is_none());
         assert!(dialog_cx.debug_bounds("shortcut-browse-folders").is_none());
@@ -425,6 +428,7 @@ mod tests {
         assert!((initial.height - cancel.bottom() - px(20.0)).abs() <= px(1.0));
         dialog_cx.write_to_clipboard(ClipboardItem::new_string("missing.txt".into()));
         dialog_cx.dispatch_action(RenamePaste);
+        dialog_cx.run_until_parked();
         dialog_cx.simulate_keystrokes("enter");
         wizard
             .update(&mut dialog_cx, |wizard, _, _| {
@@ -437,6 +441,7 @@ mod tests {
         dialog_cx.dispatch_action(RenameSelectAll);
         dialog_cx.write_to_clipboard(ClipboardItem::new_string("source.txt".into()));
         dialog_cx.dispatch_action(RenamePaste);
+        dialog_cx.run_until_parked();
         dialog_cx.simulate_keystrokes("enter");
         let naming = settle_dialog_height(&mut dialog_cx);
         let finish = dialog_cx.debug_bounds("shortcut-finish").unwrap();
@@ -451,6 +456,7 @@ mod tests {
         dialog_cx.simulate_keystrokes("enter");
         dialog_cx.write_to_clipboard(ClipboardItem::new_string("My report.txt".into()));
         dialog_cx.dispatch_action(RenamePaste);
+        dialog_cx.run_until_parked();
         dialog_cx.simulate_keystrokes("enter");
 
         #[cfg(target_os = "windows")]

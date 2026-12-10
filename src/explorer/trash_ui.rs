@@ -518,7 +518,7 @@ impl ExplorerView {
     }
 
     pub(super) fn reconcile_bin_clipboard(&mut self, cx: &mut Context<Self>) {
-        let Some(item) = cx.read_from_clipboard() else {
+        let Some(item) = super::clipboard::clipboard_snapshot(cx) else {
             return;
         };
         let Some(clipboard) = super::clipboard::file_clipboard_from_item(&item) else {
@@ -527,20 +527,27 @@ impl ExplorerView {
         if !clipboard.paths.iter().all(|p| trash::is_item(p)) {
             return;
         }
+        let count = clipboard.paths.len();
         let remaining: Vec<_> = clipboard
             .paths
             .into_iter()
             .filter(|p| trash::cached(p).is_some())
             .collect();
+        if remaining.len() == count {
+            return;
+        }
         if remaining.is_empty() {
-            cx.write_to_clipboard(gpui::ClipboardItem::new_string(String::new()));
+            super::clipboard::write_to_clipboard_and_refresh(
+                gpui::ClipboardItem::new_string(String::new()),
+                cx,
+            );
         } else if let Ok(item) =
             super::clipboard::clipboard_item_for_files(&super::clipboard::FileClipboard::new(
                 super::clipboard::FileClipboardOperation::Cut,
                 remaining,
             ))
         {
-            cx.write_to_clipboard(item);
+            super::clipboard::write_to_clipboard_and_refresh(item, cx);
         }
     }
 

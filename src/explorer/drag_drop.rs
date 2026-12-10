@@ -114,6 +114,69 @@ struct InternalDropTargetFacts {
     destination_volume_key: Option<String>,
 }
 
+#[derive(Clone)]
+struct ExternalDropRequest {
+    payload: gpui::ExternalPaths,
+    destination: DropDestination,
+    directory: PathBuf,
+}
+
+impl ExternalDropRequest {
+    fn matches(
+        &self,
+        payload: &gpui::ExternalPaths,
+        destination: &DropDestination,
+        directory: &Path,
+    ) -> bool {
+        self.payload.is_same_drag(payload)
+            && self.destination == *destination
+            && self.directory == directory
+    }
+}
+
+struct ExternalDropFacts {
+    valid: bool,
+    same_directory: bool,
+    copy_by_default: bool,
+    #[cfg(target_os = "windows")]
+    winscp_source: Option<Vec<u16>>,
+}
+
+#[derive(Default)]
+pub(super) struct ExternalDropHover {
+    pending: Option<ExternalDropRequest>,
+    running: Option<ExternalDropRequest>,
+    cached: Option<(ExternalDropRequest, ExternalDropFacts)>,
+}
+
+impl ExternalDropHover {
+    fn facts(
+        &self,
+        payload: &gpui::ExternalPaths,
+        destination: &DropDestination,
+        directory: &Path,
+    ) -> Option<&ExternalDropFacts> {
+        self.cached
+            .as_ref()
+            .filter(|(request, _)| request.matches(payload, destination, directory))
+            .map(|(_, facts)| facts)
+    }
+}
+
+enum ExternalDrop {
+    NativeTransfer {
+        paths: Vec<PathBuf>,
+        destination: PathBuf,
+        move_sources: bool,
+    },
+    PortableTransfer {
+        paths: Vec<PathBuf>,
+        destination: PathBuf,
+        move_sources: bool,
+    },
+    Local(PreparedFileOperation),
+}
+
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(super) enum DropDestination {
     CurrentDirectory,
@@ -836,7 +899,14 @@ impl ExplorerView {
                 .is_some();
         }
 
-        self.can_drop_value(dragged_value, destination, modifiers)
+        dragged_value
+            .downcast_ref::<gpui::ExternalPaths>()
+            .is_some_and(|payload| {
+                self.external_drop_resolution(payload, destination, modifiers)
+                    .resolved
+                    .operation()
+                    .is_some()
+            })
     }
 
     pub(super) fn can_trash_drop_value(&self, dragged_value: &dyn Any) -> bool {
@@ -880,6 +950,164 @@ impl ExplorerView {
         let indicator =
             self.drop_indicator_from_resolution(destination, resolution, mouse_position);
         (cursor, indicator)
+    }
+
+    fn external_drop_resolution(
+        &self,
+        payload: &gpui::ExternalPaths,
+        destination: &DropDestination,
+        modifiers: Modifiers,
+    ) -> DraggedValueDropResolution {
+        let target = destination.resolve(&self.path);
+        let facts = self
+            .external_drop_hover
+            .facts(payload, destination, &self.path);
+        let paths = payload.paths();
+        let mutable = !super::archive_fs::is_archive_path(&target)
+            && !super::trash::is_root(&target)
+            && !super::trash::is_item(&target);
+        if !payload.urls().is_empty() {
+            let resolved = if mutable
+                && !super::remote_fs::is_remote(&target)
+                && !super::portable_devices::is_portable_path(&target)
+                && facts.is_none_or(|facts| facts.valid)
+            {
+                ResolvedDrop::Link
+            } else {
+                ResolvedDrop::Invalid
+            };
+            return DraggedValueDropResolution {
+                resolved,
+                explicit_operation_required: false,
+            };
+        }
+        let valid = mutable
+            && !paths.is_empty()
+            && facts.map_or_else(
+                || {
+                    !paths.iter().any(|source| {
+                        super::filesystem::path_is_same_or_descendant(&target, source)
+                    })
+                },
+                |facts| facts.valid,
+            );
+        let same_directory = facts.map_or_else(
+            || {
+                paths.iter().all(|source| {
+                    source.parent().is_some_and(|parent| {
+                        super::filesystem::path_is_same_or_descendant(parent, &target)
+                            && super::filesystem::path_is_same_or_descendant(&target, parent)
+                    })
+                })
+            },
+            |facts| facts.same_directory,
+        );
+        let validity = drop_target_validity_for_same_source_destination(same_directory, modifiers);
+        let valid = valid && validity.valid;
+        let resolved = match facts {
+            Some(facts) => {
+                resolve_drop_operation_with_default(modifiers, valid, || facts.copy_by_default)
+            }
+            None => resolve_provisional_internal_drop_operation(modifiers, valid, paths, &target),
+        };
+        let resolved = if super::portable_devices::is_portable_path(&target)
+            && resolved == ResolvedDrop::Link
+        {
+            ResolvedDrop::Invalid
+        } else {
+            resolved
+        };
+        DraggedValueDropResolution {
+            resolved,
+            explicit_operation_required: validity.explicit_operation_required,
+        }
+    }
+
+    pub(super) fn request_external_drop_feedback(
+        &mut self,
+        payload: &gpui::ExternalPaths,
+        destination: &DropDestination,
+        modifiers: Modifiers,
+        mouse_position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> (CursorStyle, Option<DropIndicator>) {
+        if self.is_sidebar_group_view() {
+            return (CursorStyle::OperationNotAllowed, None);
+        }
+        let state = &mut self.external_drop_hover;
+        if state.facts(payload, destination, &self.path).is_none()
+            && !state
+                .running
+                .as_ref()
+                .is_some_and(|request| request.matches(payload, destination, &self.path))
+        {
+            state.pending = Some(ExternalDropRequest {
+                payload: payload.clone(),
+                destination: destination.clone(),
+                directory: self.path.clone(),
+            });
+            self.start_external_drop_probe(cx);
+        } else {
+            state.pending = None;
+        }
+        let resolution = self.external_drop_resolution(payload, destination, modifiers);
+        (
+            resolution.resolved.cursor_style(),
+            self.drop_indicator_from_resolution(destination, resolution, mouse_position),
+        )
+    }
+
+    fn start_external_drop_probe(&mut self, cx: &mut Context<Self>) {
+        if self.external_drop_hover.running.is_some() {
+            return;
+        }
+        let Some(request) = self.external_drop_hover.pending.take() else {
+            return;
+        };
+        self.external_drop_hover.running = Some(request.clone());
+        cx.spawn(async move |this, cx| {
+            let (request, facts) = cx
+                .background_executor()
+                .spawn(async move {
+                    let target = request.destination.resolve(&request.directory);
+                    let paths = normalize_external_drop_paths(request.payload.paths());
+                    let valid = if request.payload.urls().is_empty() {
+                        !paths.is_empty()
+                            && drop_destination_is_dir(&target)
+                            && !destination_is_dragged_directory_or_descendant(&target, &paths)
+                    } else {
+                        url_drop_target_valid(&target)
+                    };
+                    let facts = ExternalDropFacts {
+                        valid,
+                        same_directory: valid
+                            && destination_contains_all_external_path_sources(
+                                &request.destination,
+                                &request.directory,
+                                &target,
+                                &paths,
+                            ),
+                        copy_by_default: valid && drop_should_copy_by_default(&paths, &target),
+                        #[cfg(target_os = "windows")]
+                        winscp_source: if valid {
+                            super::windows_shell::prepare_winscp_drop_source(&paths)
+                        } else {
+                            None
+                        },
+                    };
+                    (request, facts)
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.external_drop_hover.running = None;
+                if view.path == request.directory {
+                    view.external_drop_hover.cached = Some((request, facts));
+                    cx.notify();
+                }
+                view.start_external_drop_probe(cx);
+            });
+        })
+        .detach();
     }
 
     pub(super) fn request_internal_drop_feedback(
@@ -1157,9 +1385,6 @@ impl ExplorerView {
                 return;
             };
             let target = destination.resolve(&self.path);
-            if !url_drop_target_valid(&target) {
-                return;
-            }
             self.apply_url_actions(actions, target, cx);
             // URL sources must never be deleted, including when Shift is held.
             #[cfg(target_os = "windows")]
@@ -1176,13 +1401,7 @@ impl ExplorerView {
                     ..modifiers
                 }
             };
-            self.drop_external_paths_and_open_dialog(
-                payload.paths(),
-                destination,
-                modifiers,
-                window,
-                cx,
-            );
+            self.drop_external_payload_paths(payload, destination, modifiers, window, cx);
         }
     }
 
@@ -1194,64 +1413,103 @@ impl ExplorerView {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        if self.is_sidebar_group_view() {
-            return;
-        }
-        let paths = normalize_external_drop_paths(paths);
-        if paths.is_empty() {
-            return;
-        }
-
-        let resolved_destination = destination.resolve(&self.path);
-        if super::remote_fs::is_remote(&resolved_destination) {
-            self.start_native_transfer(
-                paths,
-                resolved_destination,
-                modifiers.shift && !modifiers.control,
-                cx,
-            );
-            return;
-        }
-        let validity = external_drop_target_validity(
-            &destination,
-            &self.path,
-            &resolved_destination,
-            &paths,
+        self.drop_external_payload_paths(
+            &gpui::ExternalPaths::new(paths.iter().cloned()),
+            destination,
             modifiers,
+            window,
+            cx,
         );
-        if !validity.valid {
+    }
+
+    fn drop_external_payload_paths(
+        &mut self,
+        payload: &gpui::ExternalPaths,
+        destination: DropDestination,
+        modifiers: Modifiers,
+        #[cfg_attr(not(target_os = "windows"), allow(unused_variables))] window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_sidebar_group_view() || payload.paths().is_empty() {
             return;
         }
-
+        let busy = self.pending_drop_task.is_some() || self.has_active_mutating_operation();
+        let directory = self.path.clone();
         #[cfg(target_os = "windows")]
-        if crate::explorer::windows_shell::bridge_winscp_fake_directory_drop(
-            &paths,
-            &resolved_destination,
-        ) == crate::explorer::windows_shell::WinScpDropBridgeResult::Committed
         {
+            let facts = self
+                .external_drop_hover
+                .facts(payload, &destination, &directory);
+            let source = facts.and_then(|facts| facts.winscp_source.as_deref());
+            match super::windows_shell::complete_winscp_drop(
+                payload.paths(),
+                &destination.resolve(&directory),
+                source,
+                !busy,
+            ) {
+                super::windows_shell::WinScpDropBridgeResult::Committed => {
+                    window.complete_external_paths_drop(0);
+                    return;
+                }
+                super::windows_shell::WinScpDropBridgeResult::FailedBeforeCommit => {
+                    self.set_error_notice(
+                        "Could not complete the WinSCP drop. Try dropping the item again."
+                            .to_owned(),
+                    );
+                    window.complete_external_paths_drop(0);
+                    return;
+                }
+                super::windows_shell::WinScpDropBridgeResult::NotApplicable => {}
+            }
+        }
+
+        if busy {
+            self.set_error_notice("Another file operation is already running.".to_owned());
+            #[cfg(target_os = "windows")]
             window.complete_external_paths_drop(0);
+            cx.notify();
             return;
         }
 
-        if crate::explorer::portable_devices::is_portable_path(&resolved_destination) {
-            let operation =
-                resolve_drop_operation_for_paths(modifiers, true, &paths, &resolved_destination);
-            if operation == ResolvedDrop::Link {
-                self.set_error_notice("Portable devices do not support links.".to_owned());
-                return;
-            }
-            if matches!(operation, ResolvedDrop::Copy | ResolvedDrop::Move) {
-                self.start_portable_transfer(
-                    paths,
-                    resolved_destination,
-                    operation == ResolvedDrop::Move,
-                    cx,
-                );
-            }
-            return;
-        }
+        let paths = payload.paths().to_vec();
+        self.queue_external_drop(
+            async move { prepare_external_drop(paths, destination, directory, modifiers) },
+            cx,
+        );
+    }
 
-        self.perform_file_drop_and_open_dialog(&paths, &resolved_destination, modifiers, cx);
+    fn queue_external_drop(
+        &mut self,
+        prepare: impl Future<Output = Result<ExternalDrop, String>> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_drop_task = Some(cx.spawn(async move |this, cx| {
+            let result = cx.background_executor().spawn(prepare).await;
+            let _ = this.update(cx, |view, cx| {
+                view.pending_drop_task = None;
+                match result {
+                    Ok(ExternalDrop::NativeTransfer {
+                        paths,
+                        destination,
+                        move_sources,
+                    }) => {
+                        view.start_native_transfer(paths, destination, move_sources, cx);
+                    }
+                    Ok(ExternalDrop::PortableTransfer {
+                        paths,
+                        destination,
+                        move_sources,
+                    }) => {
+                        view.start_portable_transfer(paths, destination, move_sources, cx);
+                    }
+                    Ok(ExternalDrop::Local(prepared)) => {
+                        view.handle_prepared_file_command_result_and_open_dialog(Ok(prepared), cx);
+                    }
+                    Err(error) => view.set_error_notice(error),
+                }
+                cx.notify();
+            });
+        }));
     }
 
     #[cfg(test)]
@@ -1275,29 +1533,53 @@ impl ExplorerView {
             }
         }
     }
+}
 
-    fn perform_file_drop_and_open_dialog(
-        &mut self,
-        paths: &[PathBuf],
-        destination: &Path,
-        modifiers: Modifiers,
-        cx: &mut Context<Self>,
-    ) {
-        let valid_target = drop_destination_is_dir(destination);
-        let result =
-            match resolve_drop_operation_for_paths(modifiers, valid_target, paths, destination) {
-                ResolvedDrop::Move => prepare_move_paths_to_directory(paths, destination),
-                ResolvedDrop::Copy => {
-                    prepare_copy_paths_to_directory_with_copy_names(paths, destination)
-                }
-                ResolvedDrop::Link => prepare_create_links_to_directory(paths, destination),
-                ResolvedDrop::Invalid => {
-                    self.set_error_notice("This drop target is not valid.".to_owned());
-                    return;
-                }
-            };
-        self.handle_prepared_file_command_result_and_open_dialog(result, cx);
+fn prepare_external_drop(
+    paths: Vec<PathBuf>,
+    destination: DropDestination,
+    directory: PathBuf,
+    modifiers: Modifiers,
+) -> Result<ExternalDrop, String> {
+    let paths = normalize_external_drop_paths(&paths);
+    let target = destination.resolve(&directory);
+    let invalid = || "This drop target is no longer available or is not valid.".to_owned();
+    if paths.is_empty() {
+        return Err(invalid());
     }
+    if super::remote_fs::is_remote(&target) {
+        if !super::remote_fs::cached_is_dir(&target).unwrap_or(false)
+            && !super::remote_fs::metadata(&target).is_ok_and(|metadata| metadata.is_dir())
+        {
+            return Err(invalid());
+        }
+        return Ok(ExternalDrop::NativeTransfer {
+            paths,
+            destination: target,
+            move_sources: modifiers.shift && !modifiers.control,
+        });
+    }
+    if !external_drop_target_validity(&destination, &directory, &target, &paths, modifiers).valid {
+        return Err(invalid());
+    }
+    let operation = resolve_drop_operation_for_paths(modifiers, true, &paths, &target);
+    if super::portable_devices::is_portable_path(&target) {
+        if operation == ResolvedDrop::Link {
+            return Err("Portable devices do not support links.".to_owned());
+        }
+        return Ok(ExternalDrop::PortableTransfer {
+            paths,
+            destination: target,
+            move_sources: operation == ResolvedDrop::Move,
+        });
+    }
+    match operation {
+        ResolvedDrop::Move => prepare_move_paths_to_directory(&paths, &target),
+        ResolvedDrop::Copy => prepare_copy_paths_to_directory_with_copy_names(&paths, &target),
+        ResolvedDrop::Link => prepare_create_links_to_directory(&paths, &target),
+        ResolvedDrop::Invalid => Err("This drop target is not valid.".to_owned()),
+    }
+    .map(ExternalDrop::Local)
 }
 
 fn prepare_internal_file_drop(
@@ -1352,6 +1634,16 @@ pub(super) fn resolve_drop_operation_for_paths(
     source_paths: &[PathBuf],
     destination: &Path,
 ) -> ResolvedDrop {
+    resolve_drop_operation_with_default(modifiers, valid_target, || {
+        drop_should_copy_by_default(source_paths, destination)
+    })
+}
+
+fn resolve_drop_operation_with_default(
+    modifiers: Modifiers,
+    valid_target: bool,
+    should_copy: impl FnOnce() -> bool,
+) -> ResolvedDrop {
     if !valid_target {
         return ResolvedDrop::Invalid;
     }
@@ -1364,7 +1656,7 @@ pub(super) fn resolve_drop_operation_for_paths(
         ResolvedDrop::Copy
     } else if modifiers.shift {
         ResolvedDrop::Move
-    } else if drop_should_copy_by_default(source_paths, destination) {
+    } else if should_copy() {
         ResolvedDrop::Copy
     } else {
         ResolvedDrop::Move
@@ -1814,6 +2106,57 @@ mod tests {
 
     fn shortcut_exists(path: &Path) -> bool {
         fs::symlink_metadata(path).is_ok()
+    }
+
+    #[gpui::test]
+    fn parked_drop_rejects_a_destination_removed_before_prepare(cx: &mut gpui::TestAppContext) {
+        use futures::channel::oneshot;
+        use gpui::AppContext as _;
+
+        let temp = crate::explorer::test_support::TempDir::new();
+        let origin = temp.path().to_path_buf();
+        let source = origin.join("source.txt");
+        let target = origin.join("target");
+        std::fs::write(&source, b"data").unwrap();
+        std::fs::create_dir(&target).unwrap();
+        let (view, cx) =
+            crate::explorer::test_support::test_view_entity_at_path(cx, origin.clone());
+        let (release, gate) = oneshot::channel();
+
+        let drop_source = source.clone();
+        let drop_target = target.clone();
+        cx.update(|_, app| {
+            view.update(app, |view, cx| {
+                view.queue_external_drop(
+                    async move {
+                        gate.await.unwrap();
+                        prepare_external_drop(
+                            vec![drop_source],
+                            DropDestination::Directory {
+                                item_path: drop_target.clone(),
+                                target_path: drop_target,
+                            },
+                            origin,
+                            Modifiers::default(),
+                        )
+                    },
+                    cx,
+                )
+            })
+        });
+        cx.run_until_parked();
+        cx.update(|_, app| view.update(app, |view, _| view.set_info_notice("Still responsive")));
+        cx.read_entity(&view, |view, _| assert!(view.operation_notice.is_some()));
+        std::fs::remove_dir(&target).unwrap();
+
+        release.send(()).unwrap();
+        cx.run_until_parked();
+        cx.read_entity(&view, |view, _| {
+            assert!(view.pending_drop_task.is_none());
+            assert!(view.operation_notice.is_some());
+        });
+        assert!(source.is_file());
+        assert!(!target.exists());
     }
 
     #[test]
@@ -3286,6 +3629,34 @@ mod tests {
             &target,
             &[same_folder_source, other_folder_source],
         ));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn prepared_external_link_drop_handles_a_canonical_windows_source() {
+        use crate::explorer::filesystem::{ConflictChoice, execute_file_operation};
+
+        let temp = TempDir::new();
+        let source = temp.path().join("source.txt");
+        let destination = temp.path().join("destination");
+        fs::write(&source, b"data").unwrap();
+        fs::create_dir(&destination).unwrap();
+        let drop = prepare_external_drop(
+            vec![source.clone()],
+            DropDestination::CurrentDirectory,
+            destination.clone(),
+            Modifiers {
+                alt: true,
+                ..Modifiers::default()
+            },
+        )
+        .unwrap();
+        let ExternalDrop::Local(PreparedFileOperation::Ready(job)) = drop else {
+            panic!("expected a link job");
+        };
+        execute_file_operation(job, ConflictChoice::Replace).unwrap();
+        assert!(source.is_file());
+        assert!(destination.join("source.txt - Shortcut.lnk").is_file());
     }
 
     #[test]

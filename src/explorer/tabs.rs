@@ -2813,7 +2813,12 @@ impl Render for ExplorerTabs {
         for tab in &self.tabs {
             for pane in &tab.panes {
                 pane.view.update(cx, |view, cx| {
-                    view.pane_visible = tab.id == self.active_tab;
+                    let pane_visible = tab.id == self.active_tab;
+                    if view.pane_visible != pane_visible {
+                        view.pane_visible = pane_visible;
+                        view.clipboard_target_revision =
+                            view.clipboard_target_revision.wrapping_add(1);
+                    }
                     let active = view.pane_visible && pane.id == tab.active_pane;
                     if view.pane_active != active {
                         view.pane_active = active;

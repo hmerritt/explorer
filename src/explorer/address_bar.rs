@@ -1,11 +1,14 @@
 use std::{
+    cell::Cell,
     env,
     ffi::OsString,
     fs,
     ops::{Deref, DerefMut, Range},
     path::{Path, PathBuf},
+    rc::Rc,
 };
 
+use futures::{StreamExt as _, channel::mpsc};
 use gpui::{
     App, Bounds, ClipboardItem, Context, Element, ElementId, ElementInputHandler, Entity,
     FocusHandle, GlobalElementId, IntoElement, LayoutId, MouseDownEvent, MouseMoveEvent,
@@ -43,11 +46,77 @@ pub(super) struct AddressBarState {
     pub(super) focus_handle: Option<FocusHandle>,
     pub(super) focus_out: Option<Subscription>,
     pub(super) suggestions: Vec<AddressBarSuggestion>,
+    suggestion_worker: Option<AddressSuggestionWorker>,
+    revision: u64,
+    commit_task: Option<gpui::Task<()>>,
     pub(super) highlighted_suggestion: Option<usize>,
     accepted_suggestion_path: Option<PathBuf>,
     pub(super) suggestions_scroll_top: f32,
     pub(super) suggestions_scrollbar_hovered: bool,
     pub(super) suggestions_scrollbar_drag: Option<ScrollbarDrag>,
+}
+
+struct AddressSuggestionRequest {
+    text: String,
+    path: PathBuf,
+    visibility: super::filesystem::EntryVisibility,
+    group_view: bool,
+    revision: u64,
+}
+
+struct AddressSuggestionWorker {
+    pending: Rc<Cell<Option<AddressSuggestionRequest>>>,
+    wake: mpsc::Sender<()>,
+    _task: gpui::Task<()>,
+}
+
+impl AddressSuggestionWorker {
+    fn start(cx: &mut Context<ExplorerView>) -> Self {
+        Self::start_with(cx, |request| async move {
+            active_location_address_suggestions(
+                &request.text,
+                &request.path,
+                request.visibility,
+                request.group_view,
+            )
+        })
+    }
+
+    fn start_with<Fut>(
+        cx: &mut Context<ExplorerView>,
+        scan: impl Fn(AddressSuggestionRequest) -> Fut + 'static,
+    ) -> Self
+    where
+        Fut: Future<Output = Vec<AddressBarSuggestion>> + Send + 'static,
+    {
+        let (wake, mut requests) = mpsc::channel(0);
+        let pending = Rc::new(Cell::new(None::<AddressSuggestionRequest>));
+        let submitted = pending.clone();
+        let task = cx.spawn(async move |this, cx| {
+            while requests.next().await.is_some() {
+                let Some(request) = submitted.take() else {
+                    continue;
+                };
+                let revision = request.revision;
+                let path = request.path.clone();
+                let suggestions = cx.background_executor().spawn(scan(request)).await;
+                let _ = this.update(cx, |view, cx| {
+                    if view.path == path
+                        && let Some(address) = view.active_address_bar.as_mut()
+                        && address.revision == revision
+                    {
+                        address.set_suggestions(suggestions);
+                        cx.notify();
+                    }
+                });
+            }
+        });
+        Self {
+            pending,
+            wake,
+            _task: task,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -63,12 +132,29 @@ impl AddressBarState {
             focus_handle,
             focus_out: None,
             suggestions: Vec::new(),
+            suggestion_worker: None,
+            revision: 0,
+            commit_task: None,
             highlighted_suggestion: None,
             accepted_suggestion_path: None,
             suggestions_scroll_top: 0.0,
             suggestions_scrollbar_hovered: false,
             suggestions_scrollbar_drag: None,
         }
+    }
+
+    fn set_suggestions(&mut self, suggestions: Vec<AddressBarSuggestion>) {
+        self.suggestions = suggestions;
+        if self
+            .highlighted_suggestion
+            .is_some_and(|index| index >= self.suggestions.len())
+        {
+            self.highlighted_suggestion = None;
+        }
+        if self.highlighted_suggestion.is_none() {
+            self.suggestions_scroll_top = 0.0;
+        }
+        self.clamp_suggestions_scroll();
     }
 
     pub(super) fn suggestions_viewport_height(&self) -> f32 {
@@ -473,20 +559,15 @@ impl ExplorerView {
     pub(super) fn handle_address_paste(
         &mut self,
         _: &AddressPaste,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
-            && let Some(address) = self.active_address_bar.as_mut()
-        {
-            replace_address_text(
-                address,
-                None,
-                &text.replace(['\r', '\n'], " "),
-                EditableTextEditKind::Paste,
-            );
-            self.refresh_address_suggestions();
-        }
+        self.paste_into_text_input(ActiveTextInput::Address, window, cx, |view, text, _| {
+            if let Some(address) = view.active_address_bar.as_mut() {
+                replace_address_text(address, None, text, EditableTextEditKind::Paste);
+                view.refresh_address_suggestions();
+            }
+        });
         cx.stop_propagation();
         cx.notify();
     }
@@ -555,12 +636,9 @@ impl ExplorerView {
             self.address_text_for_path(&self.path)
         };
         let mut address = AddressBarState::new(initial_text, Some(focus_handle.clone()));
-        address.suggestions = active_location_address_suggestions(
-            &address.content,
-            &self.path,
-            self.entry_visibility(),
-            self.is_sidebar_group_view(),
-        );
+        if !cfg!(test) {
+            address.suggestion_worker = Some(AddressSuggestionWorker::start(cx));
+        }
 
         focus_handle.focus(window);
         let subscription = cx.on_focus_out(&focus_handle, window, |this, _, _, cx| {
@@ -569,6 +647,7 @@ impl ExplorerView {
         });
         address.focus_out = Some(subscription);
         self.active_address_bar = Some(address);
+        self.refresh_address_suggestions();
         self.clear_operation_notice();
         true
     }
@@ -577,6 +656,17 @@ impl ExplorerView {
         self.close_text_context_menu(ActiveTextInput::Address);
         if let Some(mut address) = self.active_address_bar.take() {
             address.focus_out = None;
+        }
+    }
+
+    pub(super) fn invalidate_address_resolution(&mut self) {
+        if let Some(address) = &mut self.active_address_bar {
+            address.revision = address.revision.wrapping_add(1);
+            address.commit_task = None;
+            if let Some(worker) = &address.suggestion_worker {
+                worker.pending.set(None);
+            }
+            address.set_suggestions(Vec::new());
         }
     }
 
@@ -603,11 +693,73 @@ impl ExplorerView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(path) = self.address_commit_target() else {
+        if cfg!(test) {
+            let Some(path) = self.address_commit_target() else {
+                return false;
+            };
+            self.finish_address_navigation(path, window, cx);
+            return true;
+        }
+        self.commit_address_bar_edit_async(window, cx)
+    }
+
+    fn commit_address_bar_edit_async(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if let Some(path) = self.highlighted_address_suggestion_path() {
+            self.finish_address_navigation(path, window, cx);
+            return true;
+        }
+        let Some(address) = self.active_address_bar.as_ref() else {
             return false;
         };
-
-        self.finish_address_navigation(path, window, cx);
+        let text = address.content.clone();
+        let accepted = address
+            .accepted_suggestion_path
+            .clone()
+            .filter(|path| self.address_text_for_path(path) == text);
+        let current_path = self.path.clone();
+        let revision = address.revision;
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let from = current_path.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    if let Some(path) = accepted {
+                        resolve_local_address_path(path)
+                    } else {
+                        resolve_address_input(&text, &from)
+                    }
+                })
+                .await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                if view.path != current_path {
+                    return;
+                }
+                let Some(address) = view
+                    .active_address_bar
+                    .as_mut()
+                    .filter(|address| address.revision == revision)
+                else {
+                    return;
+                };
+                address.commit_task = None;
+                match result {
+                    Ok(path) => {
+                        view.clear_operation_notice();
+                        view.finish_address_navigation(path, window, cx);
+                    }
+                    Err(error) => {
+                        view.set_error_notice(error);
+                        view.select_active_address_text();
+                    }
+                }
+                cx.notify();
+            });
+        });
+        self.active_address_bar.as_mut().unwrap().commit_task = Some(task);
         true
     }
 
@@ -880,23 +1032,28 @@ impl ExplorerView {
         let visibility = self.entry_visibility();
         let sidebar_group_view = self.is_sidebar_group_view();
         if let Some(address) = self.active_address_bar.as_mut() {
-            address.suggestions = active_location_address_suggestions(
-                &address.content,
-                &current_path,
-                visibility,
-                sidebar_group_view,
-            );
-            if address
-                .highlighted_suggestion
-                .is_some_and(|index| index >= address.suggestions.len())
-            {
-                address.highlighted_suggestion = None;
-                address.suggestions_scroll_top = 0.0;
+            address.revision = address.revision.wrapping_add(1);
+            address.commit_task = None;
+            let text = address.content.clone();
+            let revision = address.revision;
+            if let Some(worker) = address.suggestion_worker.as_mut() {
+                worker.pending.set(Some(AddressSuggestionRequest {
+                    text,
+                    path: current_path,
+                    visibility,
+                    group_view: sidebar_group_view,
+                    revision,
+                }));
+                let _ = worker.wake.try_send(());
+                address.set_suggestions(Vec::new());
+            } else if cfg!(test) {
+                address.set_suggestions(active_location_address_suggestions(
+                    &text,
+                    &current_path,
+                    visibility,
+                    sidebar_group_view,
+                ));
             }
-            if address.highlighted_suggestion.is_none() {
-                address.suggestions_scroll_top = 0.0;
-            }
-            address.clamp_suggestions_scroll();
         }
     }
 
@@ -1171,13 +1328,13 @@ fn folder_suggestions_for_input_with_env(
                 return None;
             }
 
-            let path = entry.path();
-            if !path.is_dir() || paths_match_for_address_suggestions(&path, current_path) {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.to_lowercase().starts_with(&prefix_lower) {
                 return None;
             }
 
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if !name.to_lowercase().starts_with(&prefix_lower) {
+            let path = entry.path();
+            if !path.is_dir() || paths_match_for_address_suggestions(&path, current_path) {
                 return None;
             }
 
@@ -2619,6 +2776,86 @@ mod tests {
             address.suggestions_scroll_top,
             ADDRESS_SUGGESTION_ROW_HEIGHT
         );
+    }
+
+    #[gpui::test]
+    fn blocked_suggestions_keep_latest_query_and_do_not_delay_enter(cx: &mut TestAppContext) {
+        use futures::channel::oneshot;
+        use gpui::AppContext as _;
+        use std::{cell::RefCell, rc::Rc};
+
+        let temp = TempDir::new();
+        let child = temp.path().join("child");
+        fs::create_dir(&child).unwrap();
+        let (view, cx) = test_view_entity_at_path(cx, temp.path().to_path_buf());
+        let (release_first, first_gate) = oneshot::channel();
+        let (release_second, second_gate) = oneshot::channel();
+        let scans = Rc::new(RefCell::new(Vec::new()));
+        let seen = scans.clone();
+        let mut gates = Some(std::collections::VecDeque::from([first_gate, second_gate]));
+
+        cx.update(|_, app| {
+            view.update(app, |view, cx| {
+                let gates = RefCell::new(gates.take().unwrap());
+                let mut editor = AddressBarState::new("old".to_owned(), None);
+                editor.suggestion_worker =
+                    Some(AddressSuggestionWorker::start_with(cx, move |request| {
+                        let parked = gates.borrow_mut().pop_front();
+                        seen.borrow_mut().push(request.text.clone());
+                        async move {
+                            if let Some(parked) = parked {
+                                let _ = parked.await;
+                            }
+                            vec![AddressBarSuggestion {
+                                label: request.text,
+                                path: request.path,
+                            }]
+                        }
+                    }));
+                view.active_address_bar = Some(editor);
+                view.refresh_address_suggestions();
+            })
+        });
+        cx.run_until_parked();
+
+        cx.update(|_, app| {
+            view.update(app, |view, _| {
+                for query in ["middle", "child"] {
+                    view.active_address_bar.as_mut().unwrap().content = query.to_owned();
+                    view.refresh_address_suggestions();
+                }
+            })
+        });
+        cx.run_until_parked();
+        assert_eq!(&*scans.borrow(), &["old"]);
+
+        release_first.send(()).unwrap();
+        cx.run_until_parked();
+        assert_eq!(&*scans.borrow(), &["old", "child"]);
+        cx.read_entity(&view, |view, _| {
+            assert!(
+                view.active_address_bar
+                    .as_ref()
+                    .unwrap()
+                    .suggestions
+                    .is_empty()
+            );
+        });
+
+        // Enter uses a separate worker, even while the suggestion scan is stalled.
+        cx.update(|window, app| {
+            view.update(app, |view, cx| {
+                assert!(view.commit_address_bar_edit_async(window, cx));
+            })
+        });
+        cx.run_until_parked();
+        cx.read_entity(&view, |view, _| {
+            assert_eq!(view.path, child);
+            assert!(view.active_address_bar.is_none());
+        });
+        let _ = release_second.send(());
+        cx.run_until_parked();
+        assert_eq!(&*scans.borrow(), &["old", "child"]);
     }
 
     #[test]

@@ -12,6 +12,7 @@ pub struct FileEntry {
     pub(super) kind: EntryKind,
     pub(super) modified: Option<SystemTime>,
     pub(super) size: Option<u64>,
+    pub(super) regular_file: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -55,6 +56,7 @@ impl FileEntry {
             },
             modified,
             size: (!is_directory).then_some(size).flatten(),
+            regular_file: false,
         }
     }
 
@@ -80,6 +82,7 @@ impl FileEntry {
             path,
             name,
             size: display_size(&kind, &link_metadata),
+            regular_file: metadata.is_file(),
             modified: link_metadata.modified().ok(),
             kind,
         })
@@ -102,6 +105,7 @@ impl FileEntry {
             },
             modified,
             size,
+            regular_file: !is_dir,
         }
     }
 
@@ -111,6 +115,7 @@ impl FileEntry {
             path: PathBuf::from(name),
             name: name.to_owned(),
             kind: EntryKind::DirectoryLink(link_kind),
+            regular_file: false,
             modified: None,
             size: None,
         }

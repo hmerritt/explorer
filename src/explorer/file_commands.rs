@@ -45,6 +45,61 @@ use crate::explorer::filesystem::{
     move_paths_to_directory, resolve_file_conflicts,
 };
 
+enum PreparedPaste {
+    Files(FileClipboard),
+    Image(Image),
+    Text(ClipboardTextPayload),
+}
+
+impl PreparedPaste {
+    fn from_item(item: &gpui::ClipboardItem) -> Option<Self> {
+        if let Some(files) = file_clipboard_from_item(item) {
+            Some(Self::Files(files))
+        } else if let Some(image) = image_clipboard_from_item(item) {
+            Some(Self::Image(image.clone()))
+        } else {
+            clipboard_text_payload_from_item(item).map(Self::Text)
+        }
+    }
+}
+
+#[derive(Default)]
+struct PreparedUrlDrop {
+    created: Vec<PathBuf>,
+    errors: Vec<String>,
+    downloads: Vec<super::clipboard::ClipboardDownload>,
+    videos: Vec<super::clipboard::ClipboardVideoDownload>,
+}
+
+fn prepare_url_drop(
+    actions: Vec<super::clipboard::ClipboardUrlAction>,
+    destination: &Path,
+) -> Result<PreparedUrlDrop, String> {
+    use super::clipboard::ClipboardUrlAction;
+
+    if super::remote_fs::is_remote(destination)
+        || super::archive_fs::is_archive_path(destination)
+        || super::portable_devices::is_portable_path(destination)
+        || !ExplorerFs::new().can_mutate(destination)
+        || !destination.is_dir()
+    {
+        return Err("Could not create URL content in this location.".into());
+    }
+
+    let mut prepared = PreparedUrlDrop::default();
+    for action in actions {
+        match action {
+            ClipboardUrlAction::Shortcut(shortcut) => match shortcut.create_in(destination) {
+                Ok(path) => prepared.created.push(path),
+                Err(error) => prepared.errors.push(error),
+            },
+            ClipboardUrlAction::Download(download) => prepared.downloads.push(download),
+            ClipboardUrlAction::Video(video) => prepared.videos.push(video),
+        }
+    }
+    Ok(prepared)
+}
+
 const FILE_OPERATION_PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 const FILE_OPERATION_UNDO_LIMIT: usize = 32;
 
@@ -272,41 +327,72 @@ impl ExplorerView {
     }
 
     pub(super) fn paste_clipboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_sidebar_group_view()
-            || !crate::explorer::explorer_fs::ExplorerFs::new().can_mutate(&self.path)
-        {
+        if self.is_sidebar_group_view() || !ExplorerFs::new().can_mutate(&self.path) {
             return;
         }
-        let Some(item) = cx.read_from_clipboard() else {
-            return;
-        };
-
-        if let Some(clipboard) = file_clipboard_from_item(&item) {
-            self.paste_file_clipboard(clipboard, cx);
-            return;
-        }
-
-        if let Some(image) = image_clipboard_from_item(&item) {
-            self.paste_clipboard_image(image, window, cx);
+        if cfg!(test) {
+            if let Some(payload) = cx
+                .read_from_clipboard()
+                .as_ref()
+                .and_then(PreparedPaste::from_item)
+            {
+                self.apply_clipboard_payload(payload, window, cx);
+            }
             return;
         }
+        let path = self.path.clone();
+        let view_revision = self.clipboard_target_revision;
+        let focus = window.focused(cx);
+        let read = super::clipboard::request_clipboard_read(cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let (revision, Some(item)) = read.await else {
+                return;
+            };
+            let payload = cx
+                .background_executor()
+                .spawn(async move { PreparedPaste::from_item(&item) })
+                .await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                if super::clipboard::clipboard_read_is_current(revision, cx)
+                    && view.clipboard_target_revision == view_revision
+                    && window.is_window_active()
+                    && view.pane_visible
+                    && view.path == path
+                    && window.focused(cx) == focus
+                    && !view.is_sidebar_group_view()
+                    && !view.has_active_text_input()
+                    && let Some(payload) = payload
+                {
+                    view.apply_clipboard_payload(payload, window, cx);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
 
-        if let Some(payload) = clipboard_text_payload_from_item(&item) {
-            match payload {
-                ClipboardTextPayload::Urls(actions) => {
-                    self.apply_url_actions(actions, self.path.clone(), cx);
+    fn apply_clipboard_payload(
+        &mut self,
+        payload: PreparedPaste,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match payload {
+            PreparedPaste::Files(files) => self.paste_file_clipboard(files, cx),
+            PreparedPaste::Image(image) => self.paste_clipboard_image(image, window, cx),
+            PreparedPaste::Text(ClipboardTextPayload::Urls(actions)) => {
+                self.apply_url_actions(actions, self.path.clone(), cx);
+            }
+            PreparedPaste::Text(ClipboardTextPayload::Downloads(downloads)) => {
+                for download in downloads {
+                    self.start_clipboard_download(download, cx);
                 }
-                ClipboardTextPayload::Downloads(downloads) => {
-                    for download in downloads {
-                        self.start_clipboard_download(download, cx);
-                    }
-                }
-                ClipboardTextPayload::VideoDownloads(downloads) => {
-                    self.start_video_downloads(downloads, cx);
-                }
-                ClipboardTextPayload::Materialization(materialization) => {
-                    self.paste_clipboard_materialization(materialization, window, cx);
-                }
+            }
+            PreparedPaste::Text(ClipboardTextPayload::VideoDownloads(downloads)) => {
+                self.start_video_downloads(downloads, cx);
+            }
+            PreparedPaste::Text(ClipboardTextPayload::Materialization(materialization)) => {
+                self.paste_clipboard_materialization(materialization, window, cx);
             }
         }
     }
@@ -317,34 +403,45 @@ impl ExplorerView {
         destination: PathBuf,
         cx: &mut Context<Self>,
     ) {
-        if self.is_sidebar_group_view()
-            || !destination.is_dir()
-            || super::remote_fs::is_remote(&destination)
-            || super::archive_fs::is_archive_path(&destination)
-            || super::portable_devices::is_portable_path(&destination)
-            || !ExplorerFs::new().can_mutate(&destination)
-        {
+        if self.is_sidebar_group_view() {
             self.set_error_notice("Could not create URL content in this location.");
             cx.notify();
             return;
         }
         self.clear_operation_notice();
-        let mut created = Vec::new();
-        let mut errors = Vec::new();
-        let mut videos = Vec::new();
-        for action in actions {
-            match action {
-                super::clipboard::ClipboardUrlAction::Shortcut(shortcut) => {
-                    match shortcut.create_in(&destination) {
-                        Ok(path) => created.push(path),
-                        Err(error) => errors.push(error),
-                    }
+        cx.spawn(async move |this, cx| {
+            let (destination, prepared) = cx
+                .background_executor()
+                .spawn(async move {
+                    let prepared = prepare_url_drop(actions, &destination);
+                    (destination, prepared)
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| match prepared {
+                Ok(prepared) => view.finish_url_actions(destination, prepared, cx),
+                Err(error) => {
+                    view.set_error_notice(error);
+                    cx.notify();
                 }
-                super::clipboard::ClipboardUrlAction::Download(download) => {
-                    self.start_clipboard_download_in(download, destination.clone(), cx)
-                }
-                super::clipboard::ClipboardUrlAction::Video(download) => videos.push(download),
-            }
+            });
+        })
+        .detach();
+    }
+
+    fn finish_url_actions(
+        &mut self,
+        destination: PathBuf,
+        prepared: PreparedUrlDrop,
+        cx: &mut Context<Self>,
+    ) {
+        let PreparedUrlDrop {
+            created,
+            errors,
+            downloads,
+            videos,
+        } = prepared;
+        for download in downloads {
+            self.start_clipboard_download_in(download, destination.clone(), cx);
         }
         if !videos.is_empty() {
             self.start_video_downloads_in(videos, destination.clone(), cx);
@@ -424,18 +521,37 @@ impl ExplorerView {
             );
             return;
         }
-        match clipboard.operation {
+        if self.pending_drop_task.is_some() || self.has_active_mutating_operation() {
+            self.set_error_notice("Another file operation is already running.");
+            return;
+        }
+        let destination = self.path.clone();
+        let prepare = move |destination: &Path| match clipboard.operation {
             FileClipboardOperation::Copy => {
-                self.handle_prepared_file_command_result_and_open_dialog(
-                    prepare_copy_paths_to_directory_for_paste(&clipboard.paths, &self.path),
-                    cx,
-                );
+                prepare_copy_paths_to_directory_for_paste(&clipboard.paths, destination)
             }
             FileClipboardOperation::Cut => {
-                let result = prepare_move_paths_to_directory(&clipboard.paths, &self.path);
-                self.handle_prepared_file_command_result_and_open_dialog(result, cx);
+                prepare_move_paths_to_directory(&clipboard.paths, destination)
             }
+        };
+        if cfg!(test) {
+            self.handle_prepared_file_command_result_and_open_dialog(prepare(&destination), cx);
+            return;
         }
+        let target_revision = self.clipboard_target_revision;
+        self.pending_drop_task = Some(cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { prepare(&destination) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.pending_drop_task = None;
+                if view.clipboard_target_revision == target_revision {
+                    view.handle_prepared_file_command_result_and_open_dialog(result, cx);
+                    cx.notify();
+                }
+            });
+        }));
     }
 
     pub(super) fn start_portable_transfer(
@@ -486,44 +602,22 @@ impl ExplorerView {
 
     fn paste_clipboard_image(
         &mut self,
-        image: &Image,
+        image: Image,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if super::remote_fs::is_remote(&self.path) {
             self.set_error_notice(
-                "Paste the image into a local folder, then copy that file to the server."
-                    .to_owned(),
+                "Paste the image into a local folder, then copy that file to the server.",
             );
             cx.notify();
             return;
         }
-        match create_clipboard_image_file_in_directory(&self.path, image) {
-            Ok(path) => {
-                self.clear_operation_notice();
-                self.reload_async_with_options_and_focused_rename(
-                    crate::explorer::view::ReloadMode {
-                        cache_policy:
-                            crate::explorer::remote_directory_cache::DirectoryLoadPolicy::Fresh,
-                        preserve_selection: true,
-                        rebuild_sidebar: true,
-                        preserve_context_menu: false,
-                    },
-                    vec![path.clone()],
-                    path,
-                    true,
-                    false,
-                    false,
-                    window,
-                    cx,
-                );
-                self.emit_filesystem_changed(cx);
-            }
-            Err(error) => {
-                self.reload_with_entry_metadata_resolution(cx);
-                self.set_error_notice(error);
-            }
-        }
+        self.paste_materialized_file(
+            move |directory| create_clipboard_image_file_in_directory(directory, &image),
+            window,
+            cx,
+        );
     }
 
     fn paste_clipboard_materialization(
@@ -534,13 +628,56 @@ impl ExplorerView {
     ) {
         if super::remote_fs::is_remote(&self.path) {
             self.set_error_notice(
-                "Paste this content into a local file, then copy that file to the server."
-                    .to_owned(),
+                "Paste this content into a local file, then copy that file to the server.",
             );
             cx.notify();
             return;
         }
-        match create_clipboard_materialization_in_directory(&self.path, &materialization) {
+        self.paste_materialized_file(
+            move |directory| create_clipboard_materialization_in_directory(directory, &materialization),
+            window,
+            cx,
+        );
+    }
+
+    fn paste_materialized_file(
+        &mut self,
+        write: impl FnOnce(&Path) -> Result<PathBuf, String> + Send + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if cfg!(test) {
+            let result = write(&self.path);
+            self.finish_materialized_paste(result, window, cx);
+            return;
+        }
+
+        let directory = self.path.clone();
+        let target_revision = self.clipboard_target_revision;
+        let focus = window.focused(cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx.background_executor().spawn(async move { write(&directory) }).await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                if view.clipboard_target_revision == target_revision
+                    && window.is_window_active()
+                    && window.focused(cx) == focus
+                {
+                    view.finish_materialized_paste(result, window, cx);
+                    cx.notify();
+                } else if result.is_ok() {
+                    view.emit_filesystem_changed(cx);
+                }
+            });
+        }).detach();
+    }
+
+    fn finish_materialized_paste(
+        &mut self,
+        result: Result<PathBuf, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match result {
             Ok(path) => {
                 self.clear_operation_notice();
                 self.reload_async_with_options_and_focused_rename(
@@ -573,10 +710,22 @@ impl ExplorerView {
             return;
         };
 
-        self.handle_prepared_file_command_result_and_open_dialog(
-            prepare_extract_archives_to_directory(&paths, &self.path),
-            cx,
-        );
+        if self.pending_drop_task.is_some() || self.has_active_mutating_operation() {
+            self.set_error_notice("Another file operation is already running.".to_owned());
+            return;
+        }
+        let directory = self.path.clone();
+        self.pending_drop_task = Some(cx.spawn(async move |this, cx| {
+            let prepared = cx
+                .background_executor()
+                .spawn(async move { prepare_extract_archives_to_directory(&paths, &directory) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.pending_drop_task = None;
+                view.handle_prepared_file_command_result_and_open_dialog(prepared, cx);
+                cx.notify();
+            });
+        }));
     }
 
     pub(super) fn compress_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
@@ -1016,28 +1165,29 @@ impl ExplorerView {
     }
 
     pub(super) fn selected_archive_paths(&self) -> Option<Vec<PathBuf>> {
-        let paths = self.selected_paths();
-        if paths.is_empty()
-            || paths
-                .iter()
-                .any(|path| !path.is_file() || !archive_path_is_supported(path))
-        {
+        if self.selection.selected_indices.is_empty() {
             return None;
         }
-
-        Some(paths)
+        self.selection
+            .selected_indices
+            .iter()
+            .map(|index| {
+                self.entries
+                    .get(*index)
+                    .filter(|entry| entry.regular_file && archive_path_is_supported(&entry.path))
+                    .map(|entry| entry.path.clone())
+            })
+            .collect()
     }
 
     pub(super) fn selected_mountable_image_path(&self) -> Option<PathBuf> {
-        let paths = self.selected_paths();
-        let [path] = paths.as_slice() else {
-            return None;
-        };
-        if !path.is_file() || !mountable_image_path_is_supported(path) {
+        if self.selection.selected_indices.len() != 1 {
             return None;
         }
-
-        Some(path.clone())
+        let index = *self.selection.selected_indices.iter().next()?;
+        let entry = self.entries.get(index)?;
+        (entry.regular_file && mountable_image_path_is_supported(&entry.path))
+            .then(|| entry.path.clone())
     }
 
     pub(super) fn mark_cut_paths(&mut self, paths: &[PathBuf]) {

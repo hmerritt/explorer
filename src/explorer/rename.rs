@@ -785,19 +785,14 @@ impl ExplorerView {
     pub(super) fn handle_rename_paste(
         &mut self,
         _: &RenamePaste,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
-            && let Some(rename) = self.active_rename.as_mut()
-        {
-            replace_rename_text(
-                rename,
-                None,
-                &text.replace(['\r', '\n'], " "),
-                EditableTextEditKind::Paste,
-            );
-        }
+        self.paste_into_text_input(ActiveTextInput::Rename, window, cx, |view, text, _| {
+            if let Some(rename) = view.active_rename.as_mut() {
+                replace_rename_text(rename, None, text, EditableTextEditKind::Paste);
+            }
+        });
         cx.stop_propagation();
         cx.notify();
     }

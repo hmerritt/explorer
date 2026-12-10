@@ -7,6 +7,10 @@ use std::{
     },
 };
 
+use futures::{
+    FutureExt as _,
+    future::{LocalBoxFuture, Shared},
+};
 use gpui::{
     App, BorrowAppContext, ClipboardEntry, ClipboardFileOperation, ClipboardItem, Global, Image,
     ImageFormat, http_client::Url,
@@ -227,9 +231,39 @@ pub(super) struct ClipboardSummaryState {
     generation: u64,
     summary: Option<ClipboardSummary>,
     cancel: Option<Arc<AtomicBool>>,
+    read: Option<ClipboardRead>,
+    read_revision: Option<u64>,
+    preview_revision: u64,
+    preview_running: bool,
+    write_revision: u64,
+    item: Option<Arc<ClipboardItem>>,
+    can_paste: bool,
+    has_text: bool,
 }
 
+pub(super) type ClipboardRead = Shared<LocalBoxFuture<'static, (u64, Option<Arc<ClipboardItem>>)>>;
+
 impl Global for ClipboardSummaryState {}
+
+struct ClipboardPreview {
+    inspection: Option<ClipboardInspection>,
+    can_paste: bool,
+    has_text: bool,
+}
+
+impl ClipboardPreview {
+    fn inspect(item: Option<&ClipboardItem>) -> Self {
+        Self {
+            inspection: item.and_then(clipboard_summary_inspection),
+            can_paste: clipboard_item_can_paste(item),
+            has_text: item.is_some_and(|item| {
+                item.entries()
+                    .iter()
+                    .any(|entry| matches!(entry, ClipboardEntry::String(_)))
+            }),
+        }
+    }
+}
 
 struct ClipboardInspection {
     fingerprint: ClipboardFingerprint,
@@ -299,9 +333,54 @@ pub(super) fn clipboard_summary(cx: &App) -> Option<&ClipboardSummary> {
     cx.try_global::<ClipboardSummaryState>()?.summary.as_ref()
 }
 
+pub(super) fn clipboard_can_paste(cx: &App) -> bool {
+    if cfg!(test) {
+        return clipboard_item_can_paste(cx.read_from_clipboard().as_ref());
+    }
+    cx.try_global::<ClipboardSummaryState>()
+        .is_some_and(|state| state.can_paste)
+}
+
+pub(super) fn clipboard_has_text(cx: &App) -> bool {
+    if cfg!(test) {
+        return cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .is_some();
+    }
+    cx.try_global::<ClipboardSummaryState>()
+        .is_some_and(|state| state.has_text)
+}
+
+pub(super) fn clipboard_snapshot(cx: &App) -> Option<Arc<ClipboardItem>> {
+    if cfg!(test) {
+        return cx.read_from_clipboard().map(Arc::new);
+    }
+    cx.try_global::<ClipboardSummaryState>()?.item.clone()
+}
+
+pub(super) fn clipboard_read_is_current(revision: u64, cx: &App) -> bool {
+    cx.try_global::<ClipboardSummaryState>()
+        .is_some_and(|state| state.write_revision == revision)
+}
+
 pub(super) fn write_to_clipboard_and_refresh(item: ClipboardItem, cx: &mut App) {
-    cx.write_to_clipboard(item);
-    refresh_clipboard_summary(cx);
+    let item = Arc::new(item);
+    cx.write_to_clipboard(item.as_ref().clone());
+    if !cx.has_global::<ClipboardSummaryState>() {
+        initialize_clipboard_summary(cx);
+    }
+    cx.update_global::<ClipboardSummaryState, _>(|state, _| {
+        state.write_revision = state.write_revision.wrapping_add(1);
+        state.item = Some(item.clone());
+    });
+    let revision = cx.global::<ClipboardSummaryState>().write_revision;
+    if cfg!(test) {
+        let preview = ClipboardPreview::inspect(Some(&item));
+        apply_clipboard_snapshot(Some(item), preview, true, cx);
+    } else {
+        queue_clipboard_preview(Some(item), revision, true, cx);
+    }
 }
 
 pub(super) fn refresh_clipboard_summary(cx: &mut App) {
@@ -312,15 +391,110 @@ pub(super) fn refresh_clipboard_summary_if_changed(cx: &mut App) {
     refresh_clipboard_summary_inner(cx, false);
 }
 
-fn refresh_clipboard_summary_inner(cx: &mut App, rescan_unchanged_files: bool) {
-    if cx.try_global::<ClipboardSummaryState>().is_none() {
-        cx.set_global(ClipboardSummaryState::default());
+fn refresh_clipboard_summary_inner(cx: &mut App, rescan: bool) {
+    if cfg!(test) {
+        if !cx.has_global::<ClipboardSummaryState>() {
+            initialize_clipboard_summary(cx);
+        }
+        let item = cx.read_from_clipboard().map(Arc::new);
+        let preview = ClipboardPreview::inspect(item.as_deref());
+        apply_clipboard_snapshot(item, preview, rescan, cx);
+    } else if !cx.has_global::<ClipboardSummaryState>()
+        || !cx.global::<ClipboardSummaryState>().preview_running
+    {
+        drop(request_clipboard_read(cx));
     }
+}
 
-    let inspection = cx
-        .read_from_clipboard()
-        .as_ref()
-        .and_then(clipboard_summary_inspection);
+pub(super) fn request_clipboard_read(cx: &mut App) -> ClipboardRead {
+    request_clipboard_read_with(cx, App::read_from_clipboard_async)
+}
+
+fn request_clipboard_read_with(
+    cx: &mut App,
+    read_native: impl FnOnce(&App) -> gpui::Task<Option<ClipboardItem>>,
+) -> ClipboardRead {
+    if !cx.has_global::<ClipboardSummaryState>() {
+        initialize_clipboard_summary(cx);
+    }
+    let state = cx.global::<ClipboardSummaryState>();
+    let revision = state.write_revision;
+    if let Some(read) = &state.read {
+        // A local write supersedes an outstanding native read immediately.
+        if state.read_revision != Some(revision) {
+            return futures::future::ready((revision, state.item.clone()))
+                .boxed_local()
+                .shared();
+        }
+        return read.clone();
+    }
+    let native = read_native(cx);
+    let read = async move { (revision, native.await.map(Arc::new)) }
+        .boxed_local()
+        .shared();
+    cx.update_global::<ClipboardSummaryState, _>(|state, _| {
+        state.read = Some(read.clone());
+        state.read_revision = Some(revision);
+    });
+
+    let completion = read.clone();
+    cx.spawn(async move |cx| {
+        let (_, item) = completion.await;
+        let _ = cx.update(|cx| {
+            cx.update_global::<ClipboardSummaryState, _>(|state, _| state.read = None);
+            if clipboard_read_is_current(revision, cx) {
+                queue_clipboard_preview(item, revision, false, cx);
+            }
+        });
+    })
+    .detach();
+    read
+}
+
+fn queue_clipboard_preview(
+    item: Option<Arc<ClipboardItem>>,
+    revision: u64,
+    rescan: bool,
+    cx: &mut App,
+) {
+    let preview_revision = cx.update_global::<ClipboardSummaryState, _>(|state, _| {
+        state.preview_running = true;
+        state.preview_revision = state.preview_revision.wrapping_add(1);
+        state.preview_revision
+    });
+    let inspection_item = item.clone();
+    let task = cx
+        .background_executor()
+        .spawn(async move { ClipboardPreview::inspect(inspection_item.as_deref()) });
+    cx.spawn(async move |cx| {
+        let preview = task.await;
+        let _ = cx.update(|cx| {
+            let current = cx.update_global::<ClipboardSummaryState, _>(|state, _| {
+                if state.preview_revision != preview_revision {
+                    return false;
+                }
+                state.preview_running = false;
+                state.write_revision == revision
+            });
+            if current {
+                apply_clipboard_snapshot(item, preview, rescan, cx);
+            }
+        });
+    })
+    .detach();
+}
+
+fn apply_clipboard_snapshot(
+    item: Option<Arc<ClipboardItem>>,
+    preview: ClipboardPreview,
+    rescan_unchanged_files: bool,
+    cx: &mut App,
+) {
+    let ClipboardPreview {
+        inspection,
+        can_paste,
+        has_text,
+    } = preview;
     let next_fingerprint = inspection
         .as_ref()
         .map(|inspection| inspection.fingerprint.clone());
@@ -329,7 +503,12 @@ fn refresh_clipboard_summary_inner(cx: &mut App, rescan_unchanged_files: bool) {
     let filesystem_payload = inspection
         .as_ref()
         .is_some_and(|inspection| inspection.file_paths.is_some());
-    if fingerprint_is_unchanged && (!filesystem_payload || !rescan_unchanged_files) {
+    let current = cx.global::<ClipboardSummaryState>();
+    if fingerprint_is_unchanged
+        && current.can_paste == can_paste
+        && current.has_text == has_text
+        && (!filesystem_payload || !rescan_unchanged_files)
+    {
         return;
     }
 
@@ -339,6 +518,9 @@ fn refresh_clipboard_summary_inner(cx: &mut App, rescan_unchanged_files: bool) {
         }
         state.generation = state.generation.wrapping_add(1);
         state.fingerprint = next_fingerprint.clone();
+        state.can_paste = can_paste;
+        state.has_text = has_text;
+        state.item = item;
         state.summary = inspection
             .as_ref()
             .map(|inspection| inspection.summary.clone());
@@ -1513,6 +1695,37 @@ fn explorer_clipboard_operation(operation: ClipboardFileOperation) -> FileClipbo
 
 #[cfg(test)]
 mod tests {
+    #[gpui::test]
+    fn slow_native_read_coalesces_and_a_new_owner_supersedes_it(cx: &mut gpui::TestAppContext) {
+        use futures::channel::oneshot;
+
+        let (release, gate) = oneshot::channel();
+        let waiting = cx.update(|cx| {
+            initialize_clipboard_summary(cx);
+            let first = request_clipboard_read_with(cx, |cx| {
+                cx.background_executor()
+                    .spawn(async { gate.await.ok().map(ClipboardItem::new_string) })
+            });
+            let second =
+                request_clipboard_read_with(cx, |_| panic!("clipboard read was not coalesced"));
+            (first, second)
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            write_to_clipboard_and_refresh(ClipboardItem::new_string("new owner".into()), cx)
+        });
+        release.send("old owner".to_owned()).unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            for read in [waiting.0, waiting.1] {
+                let (revision, _) = read.now_or_never().expect("read completed");
+                assert!(!clipboard_read_is_current(revision, cx));
+            }
+            let item = cx.global::<ClipboardSummaryState>().item.as_ref().unwrap();
+            assert_eq!(item.text().as_deref(), Some("new owner"));
+        });
+    }
+
     #[test]
     fn bin_clipboard_is_typed_cut_only_and_has_no_native_files() {
         let path = PathBuf::from(format!(

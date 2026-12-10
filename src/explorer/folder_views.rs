@@ -157,17 +157,15 @@ fn open(path: Option<PathBuf>, writable: bool) -> FolderViews {
     }
 }
 
-pub(crate) fn flush_on_quit(cx: &App) {
+pub(crate) fn flush_on_quit(cx: &App) -> oneshot::Receiver<()> {
+    let (done, wait) = oneshot::channel();
     if let Some(writer) = cx
         .try_global::<FolderViews>()
         .and_then(|store| store.writer.as_ref())
     {
-        let (done, wait) = oneshot::channel();
         let _ = writer.send(WriteCommand::Shutdown(done));
-        // GPUI limits async quit hooks to 100 ms. A large snapshot can take
-        // longer, so finish the final write before releasing instance ownership.
-        let _ = futures::executor::block_on(wait);
     }
+    wait
 }
 
 pub(super) fn edit(cx: &mut App, path: &Path, edit: impl FnOnce(&mut FolderView)) {
@@ -743,7 +741,7 @@ mod tests {
                 cx.global::<FolderViews>().index[&path].volume,
                 Some(current)
             );
-            flush_on_quit(cx);
+            let _ = block_on(flush_on_quit(cx));
         });
     }
 

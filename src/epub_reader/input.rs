@@ -170,13 +170,30 @@ impl Render for ReaderInput {
                 }
                 cx.stop_propagation();
             }))
-            .on_action(cx.listener(|input, _: &RenamePaste, _, cx| {
-                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                    input
-                        .text
-                        .replace_text_in_range_utf16(None, &text.replace(['\r', '\n'], " "));
-                    input.changed(cx);
-                }
+            .on_action(cx.listener(|input, _: &RenamePaste, window, cx| {
+                let focus = window.focused(cx);
+                let content = input.text.content.clone();
+                let selection = input.text.selected_range.clone();
+                let read = cx.read_from_clipboard_async();
+                cx.spawn_in(window, async move |this, cx| {
+                    let Some(text) = read.await.and_then(|item| item.text()) else {
+                        return;
+                    };
+                    let _ = this.update_in(cx, |input, window, cx| {
+                        if window.is_window_active()
+                            && window.focused(cx) == focus
+                            && input.text.content == content
+                            && input.text.selected_range == selection
+                        {
+                            input.text.replace_text_in_range_utf16(
+                                None,
+                                &text.replace(['\r', '\n'], " "),
+                            );
+                            input.changed(cx);
+                        }
+                    });
+                })
+                .detach();
                 cx.stop_propagation();
             }))
             .on_action(cx.listener(|input, _: &TextInputUndo, _, cx| {

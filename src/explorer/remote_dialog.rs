@@ -55,6 +55,7 @@ struct RemoteDownloadDialog {
     explorer: WeakEntity<ExplorerView>,
     focus_handle: FocusHandle,
     completed: bool,
+    saving_site: bool,
     font: gpui::Font,
 }
 
@@ -238,6 +239,7 @@ impl RemoteDownloadDialog {
             explorer,
             focus_handle,
             completed: false,
+            saving_site: false,
             font: crate::settings::current_app_font(cx),
         };
         cx.observe_global::<crate::settings::SettingsState>(|this, cx| {
@@ -262,6 +264,9 @@ impl RemoteDownloadDialog {
                 } else {
                     format!("sftp://{input}")
                 };
+                if self.saving_site {
+                    return;
+                }
                 let result = super::remote_fs::RemoteLocation::parse(&input).and_then(|location| {
                     let label = name.read(cx).text.content.trim().to_owned();
                     let item = crate::settings::RemoteSidebarItem {
@@ -269,29 +274,21 @@ impl RemoteDownloadDialog {
                         path: location.path.clone(),
                         label: (!label.is_empty()).then_some(label),
                     };
-                    crate::settings::update_remote_sidebar_item(original.as_ref(), Some(item), cx)?;
-                    Ok(location)
-                });
-                let location = match result {
-                    Ok(location) => location,
-                    Err(message) => {
-                        if let RemoteDialogKind::Site { error, .. } = &mut self.kind {
-                            *error = Some(message);
-                        }
-                        cx.notify();
-                        return;
-                    }
-                };
-                self.completed = true;
-                let _ = self.explorer.update(cx, |explorer, cx| {
-                    explorer.active_dialog_window = None;
-                    explorer.navigate_to_directory_with_watcher(
-                        location.provider_path(),
-                        super::navigation::HistoryMode::Record,
+                    let saved = crate::settings::update_remote_sidebar_item(
+                        original.as_ref(),
+                        Some(item),
                         cx,
-                    );
-                    cx.notify();
+                    )?;
+                    Ok((saved, location))
                 });
+                match result {
+                    Ok((saved, location)) => {
+                        self.finish_site_save(saved, Some(location), window, cx)
+                    }
+                    Err(error) => self.show_site_error(error, cx),
+                }
+                cx.stop_propagation();
+                return;
             }
             RemoteDialogKind::Credentials {
                 id,
@@ -332,6 +329,52 @@ impl RemoteDownloadDialog {
         }
         window.remove_window();
         cx.stop_propagation();
+    }
+
+    fn show_site_error(&mut self, message: String, cx: &mut Context<Self>) {
+        if let RemoteDialogKind::Site { error, .. } = &mut self.kind {
+            *error = Some(message);
+        }
+        cx.notify();
+    }
+
+    fn finish_site_save(
+        &mut self,
+        saved: gpui::Task<Result<(), String>>,
+        location: Option<super::remote_fs::RemoteLocation>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.saving_site = true;
+        cx.spawn_in(window, async move |this, cx| {
+            let saved = saved.await;
+            let _ = this.update_in(cx, |dialog, window, cx| {
+                dialog.saving_site = false;
+                if let Err(error) = saved {
+                    dialog.show_site_error(error, cx);
+                    return;
+                }
+                if let Some(location) = location {
+                    dialog.completed = true;
+                    let _ = dialog.explorer.update(cx, |explorer, cx| {
+                        explorer.active_dialog_window = None;
+                        explorer.navigate_to_directory_with_watcher(
+                            location.provider_path(),
+                            super::navigation::HistoryMode::Record,
+                            cx,
+                        );
+                        cx.notify();
+                    });
+                    window.remove_window();
+                } else {
+                    let _ = dialog.explorer.update(cx, |view, cx| {
+                        view.reload_with_entry_metadata_resolution(cx)
+                    });
+                    dialog.cancel_inner(window, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     fn cancel(&mut self, _: &RenameCancel, window: &mut Window, cx: &mut Context<Self>) {
@@ -428,24 +471,18 @@ impl RemoteDownloadDialog {
             .child(
                 remote_button("site-forget", "Forget site").on_click(cx.listener(
                     |this, _: &ClickEvent, window, cx| {
-                        if let RemoteDialogKind::Site {
-                            original, error, ..
-                        } = &mut this.kind
+                        if let RemoteDialogKind::Site { original, .. } = &this.kind
+                            && !this.saving_site
                         {
-                            if let Err(message) = crate::settings::update_remote_sidebar_item(
+                            match crate::settings::update_remote_sidebar_item(
                                 original.as_ref(),
                                 None,
                                 cx,
                             ) {
-                                *error = Some(message);
-                                cx.notify();
-                                return;
+                                Ok(saved) => this.finish_site_save(saved, None, window, cx),
+                                Err(error) => this.show_site_error(error, cx),
                             }
                         }
-                        let _ = this.explorer.update(cx, |view, cx| {
-                            view.reload_with_entry_metadata_resolution(cx);
-                        });
-                        this.cancel_inner(window, cx);
                     },
                 )),
             )
@@ -779,18 +816,24 @@ impl DialogTextInput {
 
     fn copy(&mut self, _: &RenameCopy, _: &mut Window, cx: &mut Context<Self>) {
         if !self.password && !self.text.selected_range.is_empty() {
-            cx.write_to_clipboard(ClipboardItem::new_string(
-                self.text.content[self.text.selected_range.clone()].to_owned(),
-            ));
+            super::clipboard::write_to_clipboard_and_refresh(
+                ClipboardItem::new_string(
+                    self.text.content[self.text.selected_range.clone()].to_owned(),
+                ),
+                cx,
+            );
         }
         cx.stop_propagation();
     }
 
     fn cut(&mut self, _: &RenameCut, _: &mut Window, cx: &mut Context<Self>) {
         if !self.password && !self.text.selected_range.is_empty() {
-            cx.write_to_clipboard(ClipboardItem::new_string(
-                self.text.content[self.text.selected_range.clone()].to_owned(),
-            ));
+            super::clipboard::write_to_clipboard_and_refresh(
+                ClipboardItem::new_string(
+                    self.text.content[self.text.selected_range.clone()].to_owned(),
+                ),
+                cx,
+            );
             self.text
                 .replace_text_with_kind(None, "", EditableTextEditKind::Cut);
             cx.notify();
@@ -798,15 +841,33 @@ impl DialogTextInput {
         cx.stop_propagation();
     }
 
-    fn paste(&mut self, _: &RenamePaste, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-            self.text.replace_text_with_kind(
-                None,
-                &text.replace(['\r', '\n'], " "),
-                EditableTextEditKind::Paste,
-            );
-            cx.notify();
-        }
+    fn paste(&mut self, _: &RenamePaste, window: &mut Window, cx: &mut Context<Self>) {
+        let focus = self.focus_handle.clone();
+        let selection = self.text.selected_range.clone();
+        let content = self.text.content.clone();
+        let read = super::clipboard::request_clipboard_read(cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let (revision, item) = read.await;
+            let Some(text) = item.and_then(|item| item.text()) else {
+                return;
+            };
+            let _ = this.update_in(cx, |input, window, cx| {
+                if window.is_window_active()
+                    && focus.is_focused(window)
+                    && super::clipboard::clipboard_read_is_current(revision, cx)
+                    && input.text.content == content
+                    && input.text.selected_range == selection
+                {
+                    input.text.replace_text_with_kind(
+                        None,
+                        &text.replace(['\r', '\n'], " "),
+                        EditableTextEditKind::Paste,
+                    );
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
         cx.stop_propagation();
     }
 

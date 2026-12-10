@@ -1,7 +1,12 @@
 use std::{
     fs::File,
-    io::{ErrorKind, Write},
-    os::fd::{AsRawFd, BorrowedFd, OwnedFd},
+    io::{ErrorKind, Read, Write},
+    os::fd::{AsRawFd, BorrowedFd, IntoRawFd, OwnedFd},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 use calloop::{LoopHandle, PostAction};
@@ -11,9 +16,8 @@ use wayland_client::{Connection, protocol::wl_data_offer::WlDataOffer};
 use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1;
 
 use crate::{
-    ClipboardEntry, ClipboardFileOperation, ClipboardFiles, ClipboardItem, Image, ImageFormat,
-    WaylandClientStatePtr, hash,
-    platform::linux::platform::read_fd,
+    BackgroundExecutor, ClipboardEntry, ClipboardFileOperation, ClipboardFiles, ClipboardItem,
+    Image, ImageFormat, Task, WaylandClientStatePtr, hash, platform::linux::platform::read_fd,
 };
 
 /// Text mime types that we'll offer to other programs.
@@ -24,6 +28,8 @@ pub(crate) const FILE_LIST_MIME_TYPE: &str = "text/uri-list";
 pub(crate) const GNOME_COPIED_FILES_MIME_TYPE: &str = "x-special/gnome-copied-files";
 pub(crate) const KDE_FILE_LIST_MIME_TYPE: &str = "application/x-kde4-urilist";
 pub(crate) const KDE_CUTSELECTION_MIME_TYPE: &str = "application/x-kde-cutselection";
+const CLIPBOARD_READ_TIMEOUT: Duration = Duration::from_secs(4);
+
 pub(crate) const FILE_CLIPBOARD_MIME_TYPES: [&str; 4] = [
     GNOME_COPIED_FILES_MIME_TYPE,
     FILE_LIST_MIME_TYPE,
@@ -46,6 +52,8 @@ pub(crate) struct Clipboard {
 
     // External clipboard
     cached_read: Option<ClipboardItem>,
+    offer_revision: Arc<AtomicU64>,
+    async_cached_read: Arc<OnceLock<ClipboardItem>>,
     current_offer: Option<DataOffer<WlDataOffer>>,
     cached_primary_read: Option<ClipboardItem>,
     current_primary_offer: Option<DataOffer<ZwpPrimarySelectionOfferV1>>,
@@ -72,6 +80,7 @@ impl ReceiveData for ZwpPrimarySelectionOfferV1 {
 pub(crate) struct DataOffer<T: ReceiveData> {
     pub inner: T,
     mime_types: Vec<String>,
+    deadline: Option<Instant>,
 }
 
 impl<T: ReceiveData> DataOffer<T> {
@@ -79,6 +88,7 @@ impl<T: ReceiveData> DataOffer<T> {
         Self {
             inner: offer,
             mime_types: Vec::new(),
+            deadline: None,
         }
     }
 
@@ -91,14 +101,23 @@ impl<T: ReceiveData> DataOffer<T> {
     }
 
     fn read_bytes(&self, connection: &Connection, mime_type: &str) -> Option<Vec<u8>> {
-        let pipe = Pipe::new().unwrap();
+        if self
+            .deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            return None;
+        }
+        let pipe = Pipe::new().ok()?;
         self.inner.receive_data(mime_type.to_string(), unsafe {
             BorrowedFd::borrow_raw(pipe.write.as_raw_fd())
         });
         let fd = pipe.read;
         drop(pipe.write);
 
-        connection.flush().unwrap();
+        connection.flush().ok()?;
+        if let Some(deadline) = self.deadline {
+            return read_offer_pipe(fd, deadline).ok();
+        }
 
         match unsafe { read_fd(fd) } {
             Ok(bytes) => Some(bytes),
@@ -202,6 +221,46 @@ impl<T: ReceiveData> DataOffer<T> {
     }
 }
 
+pub(super) fn read_offer_pipe(
+    descriptor: filedescriptor::FileDescriptor,
+    deadline: Instant,
+) -> std::io::Result<Vec<u8>> {
+    use std::os::fd::FromRawFd;
+    let mut file = unsafe { File::from_raw_fd(descriptor.into_raw_fd()) };
+    let mut bytes = Vec::new();
+    let mut buffer = [0; 8192];
+    let mut descriptor = libc::pollfd {
+        fd: file.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(ErrorKind::TimedOut.into());
+        }
+        // The offer pipe has exactly one reader. After poll, reading an
+        // available chunk cannot wait for the writer to close the pipe.
+        let ready = unsafe { libc::poll(&mut descriptor, 1, remaining.as_millis().max(1) as i32) };
+        if ready == 0 {
+            return Err(ErrorKind::TimedOut.into());
+        }
+        if ready < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
+        match file.read(&mut buffer) {
+            Ok(0) => return Ok(bytes),
+            Ok(count) => bytes.extend_from_slice(&buffer[..count]),
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 impl Clipboard {
     pub fn new(
         connection: Connection,
@@ -216,6 +275,8 @@ impl Clipboard {
             primary_contents: None,
 
             cached_read: None,
+            offer_revision: Arc::new(AtomicU64::new(0)),
+            async_cached_read: Arc::new(OnceLock::new()),
             current_offer: None,
             cached_primary_read: None,
             current_primary_offer: None,
@@ -231,7 +292,9 @@ impl Clipboard {
     }
 
     pub fn set_offer(&mut self, data_offer: Option<DataOffer<WlDataOffer>>) {
+        self.offer_revision.fetch_add(1, Ordering::Release);
         self.cached_read = None;
+        self.async_cached_read = Arc::new(OnceLock::new());
         self.current_offer = data_offer;
     }
 
@@ -262,6 +325,40 @@ impl Clipboard {
         {
             self.send_internal(fd, bytes);
         }
+    }
+
+    pub fn read_async(&self, executor: &BackgroundExecutor) -> Task<Option<ClipboardItem>> {
+        let Some(mut offer) = self.current_offer.clone() else {
+            return Task::ready(None);
+        };
+        if offer.has_mime_type(&self.self_mime) {
+            return Task::ready(self.contents.clone());
+        }
+        if let Some(item) = self
+            .cached_read
+            .as_ref()
+            .or_else(|| self.async_cached_read.get())
+        {
+            return Task::ready(Some(item.clone()));
+        }
+        let cache = self.async_cached_read.clone();
+        let connection = self.connection.clone();
+        let revision = self.offer_revision.clone();
+        let current = revision.load(Ordering::Acquire);
+        executor.spawn(async move {
+            offer.deadline = Some(Instant::now() + CLIPBOARD_READ_TIMEOUT);
+            let item = offer
+                .read_files(&connection)
+                .or_else(|| offer.read_text(&connection))
+                .or_else(|| offer.read_image(&connection));
+            if revision.load(Ordering::Acquire) != current {
+                return None;
+            }
+            if let Some(item) = &item {
+                let _ = cache.set(item.clone());
+            }
+            item
+        })
     }
 
     pub fn read(&mut self) -> Option<ClipboardItem> {

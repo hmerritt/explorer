@@ -84,12 +84,12 @@ use crate::{
 use crate::{
     SharedString,
     platform::linux::{
-        LinuxClient, get_xkb_compose_state, is_within_click_distance, open_uri_internal, read_fd,
+        LinuxClient, get_xkb_compose_state, is_within_click_distance, open_uri_internal,
         reveal_path_internal,
         wayland::{
             clipboard::{
                 Clipboard, DataOffer, FILE_CLIPBOARD_MIME_TYPES, FILE_LIST_MIME_TYPE,
-                MARKDOWN_MIME_TYPE, TEXT_MIME_TYPES,
+                MARKDOWN_MIME_TYPE, TEXT_MIME_TYPES, read_offer_pipe,
             },
             cursor::Cursor,
             serial::{SerialKind, SerialTracker},
@@ -629,7 +629,7 @@ impl WaylandClientStatePtr {
             state.keyboard_focused_window = Some(window);
         }
         if state.windows.is_empty() {
-            state.common.signal.stop();
+            state.common.request_quit();
         }
     }
 }
@@ -1100,6 +1100,13 @@ impl LinuxClient for WaylandClient {
 
     fn read_from_primary(&self) -> Option<crate::ClipboardItem> {
         self.0.borrow_mut().clipboard.read_primary()
+    }
+
+    fn read_from_clipboard_async(&self) -> crate::Task<Option<crate::ClipboardItem>> {
+        let state = self.0.borrow();
+        state
+            .clipboard
+            .read_async(&state.common.background_executor)
     }
 
     fn read_from_clipboard(&self) -> Option<crate::ClipboardItem> {
@@ -2187,15 +2194,19 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                         return;
                     };
                     data_offer.accept(serial, Some(mime_type.to_owned()));
-                    let pipe = Pipe::new().unwrap();
+                    let Ok(pipe) = Pipe::new() else {
+                        data_offer.destroy();
+                        return;
+                    };
                     data_offer.receive(mime_type.to_string(), unsafe {
                         BorrowedFd::borrow_raw(pipe.write.as_raw_fd())
                     });
                     let fd = pipe.read;
                     drop(pipe.write);
 
+                    let deadline = Instant::now() + Duration::from_secs(4);
                     let read_task = state.common.background_executor.spawn(async move {
-                        let buffer = unsafe { read_fd(fd)? };
+                        let buffer = read_offer_pipe(fd, deadline)?;
                         let text = if mime_type == "text/x-moz-url" {
                             let units: Vec<_> = buffer
                                 .chunks_exact(2)
@@ -2205,7 +2216,14 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                         } else {
                             String::from_utf8(buffer)?
                         };
-                        anyhow::Ok(text)
+                        let payload = if mime_type == INTERNAL_DRAG_MIME_TYPE {
+                            ExternalPaths::from_internal_token_payload(&text)
+                        } else if mime_type == "text/x-moz-url" {
+                            ExternalPaths::from_browser_url_list(text.trim_end_matches('\0'))
+                        } else {
+                            ExternalPaths::from_uri_list(&text)
+                        };
+                        anyhow::Ok(payload)
                     });
 
                     let this = this.clone();
@@ -2213,26 +2231,17 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                         .common
                         .foreground_executor
                         .spawn(async move {
-                            let file_list = match read_task.await {
-                                Ok(list) => list,
+                            let payload = match read_task.await {
+                                Ok(Some(payload)) => payload,
+                                Ok(None) => {
+                                    data_offer.destroy();
+                                    return;
+                                }
                                 Err(err) => {
+                                    data_offer.destroy();
                                     log::error!("error reading drag and drop pipe: {err:?}");
                                     return;
                                 }
-                            };
-
-                            let payload = if mime_type == INTERNAL_DRAG_MIME_TYPE {
-                                crate::ExternalPaths::from_internal_token_payload(&file_list)
-                            } else if mime_type == "text/x-moz-url" {
-                                crate::ExternalPaths::from_browser_url_list(
-                                    file_list.trim_end_matches('\0'),
-                                )
-                            } else {
-                                crate::ExternalPaths::from_uri_list(&file_list)
-                            };
-                            let Some(payload) = payload else {
-                                data_offer.destroy();
-                                return;
                             };
                             let position = Point::new(x.into(), y.into());
                             if payload.internal_token().is_some() {

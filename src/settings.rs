@@ -1521,31 +1521,31 @@ pub(crate) fn initialize(cx: &mut App) {
     }
 }
 
-pub(crate) fn set_show_hidden(value: bool, cx: &mut impl BorrowAppContext) {
+pub(crate) fn set_show_hidden(value: bool, cx: &mut App) {
     update_settings(cx, |settings| settings.view.show_hidden = value);
 }
 
-pub(crate) fn set_show_dotfiles(value: bool, cx: &mut impl BorrowAppContext) {
+pub(crate) fn set_show_dotfiles(value: bool, cx: &mut App) {
     update_settings(cx, |settings| settings.view.show_dotfiles = value);
 }
 
-pub(crate) fn set_show_folder_sizes(value: bool, cx: &mut impl BorrowAppContext) {
+pub(crate) fn set_show_folder_sizes(value: bool, cx: &mut App) {
     update_settings(cx, |settings| settings.view.show_folder_sizes = value);
 }
 
-pub(crate) fn set_show_extensions(value: bool, cx: &mut impl BorrowAppContext) {
+pub(crate) fn set_show_extensions(value: bool, cx: &mut App) {
     update_settings(cx, |settings| settings.view.show_extensions = value);
 }
 
-pub(crate) fn set_view_mode(mode: FileViewMode, cx: &mut impl BorrowAppContext) {
+pub(crate) fn set_view_mode(mode: FileViewMode, cx: &mut App) {
     update_settings(cx, |settings| settings.view.mode = mode);
 }
 
-pub(crate) fn set_file_sort(sort: FileSortSettings, cx: &mut impl BorrowAppContext) {
+pub(crate) fn set_file_sort(sort: FileSortSettings, cx: &mut App) {
     update_settings(cx, |settings| settings.view.sort = sort);
 }
 
-pub(crate) fn set_sidebar_width(value: u32, cx: &mut impl BorrowAppContext) {
+pub(crate) fn set_sidebar_width(value: u32, cx: &mut App) {
     update_settings(cx, |settings| {
         settings.sidebar.width = normalized_sidebar_width(value);
     });
@@ -1554,18 +1554,14 @@ pub(crate) fn set_sidebar_width(value: u32, cx: &mut impl BorrowAppContext) {
 pub(crate) fn set_sidebar_group_expanded(
     kind: SidebarGroupKind,
     expanded: bool,
-    cx: &mut impl BorrowAppContext,
+    cx: &mut App,
 ) -> bool {
     update_settings(cx, |settings| {
         set_sidebar_group_expanded_in_settings(kind, expanded, settings)
     })
 }
 
-pub(crate) fn set_file_column_width(
-    kind: FileColumnKind,
-    value: u32,
-    cx: &mut impl BorrowAppContext,
-) {
+pub(crate) fn set_file_column_width(kind: FileColumnKind, value: u32, cx: &mut App) {
     update_settings(cx, |settings| {
         settings
             .view
@@ -1576,14 +1572,14 @@ pub(crate) fn set_file_column_width(
     });
 }
 
-pub(crate) fn set_name_column_width(value: u32, cx: &mut impl BorrowAppContext) {
+pub(crate) fn set_name_column_width(value: u32, cx: &mut App) {
     update_settings(cx, |settings| {
         settings.view.file_columns.name_width = Some(normalized_name_column_width(value));
         normalize_file_column_settings(&mut settings.view.file_columns);
     });
 }
 
-pub(crate) fn clear_name_column_width(cx: &mut impl BorrowAppContext) {
+pub(crate) fn clear_name_column_width(cx: &mut App) {
     update_settings(cx, |settings| {
         settings.view.file_columns.name_width = None;
         normalize_file_column_settings(&mut settings.view.file_columns);
@@ -1594,7 +1590,7 @@ pub(crate) fn reorder_file_column(
     dragged: FileColumnKind,
     target: FileColumnKind,
     before: bool,
-    cx: &mut impl BorrowAppContext,
+    cx: &mut App,
 ) -> bool {
     update_settings(cx, |settings| {
         reorder_file_column_in_settings(&mut settings.view.file_columns, dragged, target, before)
@@ -1621,23 +1617,27 @@ pub(crate) fn normalized_cache_cleanup_interval_days(value: u32) -> u32 {
     value.max(1)
 }
 
-pub(crate) fn can_pin_sidebar_path(path: &Path, settings: &ExplorerSettings) -> bool {
-    path.is_dir()
-        && !settings
-            .sidebar
-            .pinned
-            .iter()
-            .filter_map(|path| expand_configured_path(path))
-            .any(|configured_path| configured_path == path)
+#[cfg(test)]
+fn can_pin_sidebar_path(path: &Path, settings: &ExplorerSettings) -> bool {
+    path.is_dir() && is_new_sidebar_pin(path, settings)
 }
 
-pub(crate) fn pin_sidebar_path(
+pub(crate) fn is_new_sidebar_pin(path: &Path, settings: &ExplorerSettings) -> bool {
+    !settings
+        .sidebar
+        .pinned
+        .iter()
+        .filter_map(|path| expand_configured_path(path))
+        .any(|configured_path| configured_path == path)
+}
+
+pub(crate) fn pin_validated_sidebar_path(
     path: PathBuf,
     insertion_index: usize,
-    cx: &mut impl BorrowAppContext,
+    cx: &mut App,
 ) -> bool {
     update_settings(cx, |settings| {
-        pin_sidebar_path_in_settings(path, insertion_index, settings)
+        insert_sidebar_pin(path, insertion_index, settings)
     })
 }
 
@@ -1645,7 +1645,7 @@ pub(crate) fn reorder_sidebar_item(
     source_index: usize,
     target_index: usize,
     before: bool,
-    cx: &mut impl BorrowAppContext,
+    cx: &mut App,
 ) -> Option<usize> {
     update_settings(cx, |settings| {
         reorder_sidebar_item_in_settings(source_index, target_index, before, settings)
@@ -1658,7 +1658,7 @@ pub(crate) fn reorder_sidebar_group_item(
     target: &SidebarOrderItem,
     before: bool,
     visible_items: &[SidebarOrderItem],
-    cx: &mut impl BorrowAppContext,
+    cx: &mut App,
 ) -> bool {
     update_settings(cx, |settings| {
         reorder_sidebar_group_item_in_settings(
@@ -1672,33 +1672,44 @@ pub(crate) fn reorder_sidebar_group_item(
     })
 }
 
-pub(crate) fn unpin_sidebar_item(
-    configured_index: usize,
-    cx: &mut impl BorrowAppContext,
-) -> Option<PathBuf> {
+pub(crate) fn unpin_sidebar_item(configured_index: usize, cx: &mut App) -> Option<PathBuf> {
     update_settings(cx, |settings| {
         unpin_sidebar_item_in_settings(configured_index, settings)
     })
 }
 
-pub(crate) fn hide_sidebar_item(item: SidebarHiddenItem, cx: &mut impl BorrowAppContext) -> bool {
+pub(crate) fn hide_sidebar_item(item: SidebarHiddenItem, cx: &mut App) -> bool {
     update_settings(cx, |settings| hide_sidebar_item_in_settings(item, settings))
 }
 
-fn update_settings<R>(
-    cx: &mut impl BorrowAppContext,
-    update: impl FnOnce(&mut ExplorerSettings) -> R,
-) -> R {
-    cx.update_global::<SettingsState, _>(|state, _| {
+fn update_settings<R>(cx: &mut App, update: impl FnOnce(&mut ExplorerSettings) -> R) -> R {
+    cx.update_global::<SettingsState, _>(|state, cx| {
         let result = update(&mut state.value);
         sync_settings_document(&mut state.document, &state.value);
-        if !state.path.as_os_str().is_empty()
-            && let Err(error) = save_document_to_path(&state.path, &mut state.document)
-        {
-            eprintln!("Unable to save Explorer settings: {error}");
-        }
+        drop(queue_settings_save(
+            state,
+            "Unable to save Explorer settings",
+            cx,
+        ));
         result
     })
+}
+
+fn queue_settings_save(
+    state: &SettingsState,
+    error_prefix: &'static str,
+    cx: &mut App,
+) -> Option<futures::channel::oneshot::Receiver<Result<(), String>>> {
+    if state.path.as_os_str().is_empty() {
+        return None;
+    }
+    let mut document = state.document.clone();
+    Some(crate::persistence::save(
+        state.path.clone(),
+        error_prefix,
+        move |path| save_document_to_path(path, &mut document),
+        cx,
+    ))
 }
 
 fn sidebar_reorder_index(
@@ -1756,12 +1767,24 @@ pub(crate) fn reorder_file_column_in_settings(
     true
 }
 
+#[cfg(test)]
 fn pin_sidebar_path_in_settings(
     path: PathBuf,
     insertion_index: usize,
     settings: &mut ExplorerSettings,
 ) -> bool {
     if !can_pin_sidebar_path(&path, settings) {
+        return false;
+    }
+    insert_sidebar_pin(path, insertion_index, settings)
+}
+
+fn insert_sidebar_pin(
+    path: PathBuf,
+    insertion_index: usize,
+    settings: &mut ExplorerSettings,
+) -> bool {
+    if !is_new_sidebar_pin(&path, settings) {
         return false;
     }
     let insertion_index = insertion_index.min(settings.sidebar.pinned.len());
@@ -2090,12 +2113,13 @@ fn defaults_with_remote_sites(path: &Path) -> ExplorerSettings {
 pub(crate) fn update_remote_sidebar_item(
     original: Option<&RemoteSidebarItem>,
     replacement: Option<RemoteSidebarItem>,
-    cx: &mut impl BorrowAppContext,
-) -> Result<(), String> {
+    cx: &mut App,
+) -> Result<gpui::Task<Result<(), String>>, String> {
     if let Some(item) = &replacement {
         item.endpoint()?;
     }
-    cx.update_global::<SettingsState, _>(|state, _| {
+    cx.update_global::<SettingsState, _>(|state, cx| {
+        let previous = state.value.sidebar.remote.clone();
         let mut value = state.value.clone();
         let index =
             original.and_then(|old| value.sidebar.remote.iter().position(|item| item == old));
@@ -2107,15 +2131,33 @@ pub(crate) fn update_remote_sidebar_item(
             (None, Some(item)) => value.sidebar.remote.push(item),
             (None, None) => return Err("This bookmark is no longer in sidebar.remote.".into()),
         }
-        let mut document = state.document.clone();
-        sync_settings_document(&mut document, &value);
-        if !state.path.as_os_str().is_empty() {
-            save_document_to_path(&state.path, &mut document)
-                .map_err(|e| format!("Could not save sidebar.remote: {e}"))?;
-        }
         state.value = value;
-        state.document = document;
-        Ok(())
+        sync_settings_document(&mut state.document, &state.value);
+        let Some(saved) = queue_settings_save(state, "Could not save sidebar.remote", cx) else {
+            return Ok(gpui::Task::ready(Ok(())));
+        };
+        let requested = state.value.sidebar.remote.clone();
+        Ok(cx.spawn(async move |cx| {
+            let result = saved
+                .await
+                .unwrap_or_else(|_| Err("Could not save sidebar.remote.".into()));
+            if result.is_err() {
+                let _ = cx.update(|cx| {
+                    cx.update_global::<SettingsState, _>(|state, cx| {
+                        if state.value.sidebar.remote == requested {
+                            state.value.sidebar.remote = previous;
+                            sync_settings_document(&mut state.document, &state.value);
+                            drop(queue_settings_save(
+                                state,
+                                "Could not restore sidebar.remote",
+                                cx,
+                            ));
+                        }
+                    })
+                });
+            }
+            result
+        }))
     })
 }
 
@@ -2541,7 +2583,14 @@ fn save_document_to_path(path: &Path, document: &mut Value) -> io::Result<()> {
     }
     sort_json_objects(document);
     let json = format_settings_document(document).map_err(io::Error::other)?;
-    fs::write(path, json)
+    if fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+        return fs::write(path, json);
+    }
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    std::io::Write::write_all(&mut temp, json.as_bytes())?;
+    temp.persist(path)?;
+    Ok(())
 }
 
 fn format_settings_document(document: &Value) -> serde_json::Result<String> {
@@ -3466,16 +3515,24 @@ mod tests {
         };
         cx.set_global(SettingsState::for_test(ExplorerSettings::default()));
         cx.update(|cx| {
-            update_remote_sidebar_item(None, Some(first.clone()), cx).unwrap();
-            update_remote_sidebar_item(None, Some(second.clone()), cx).unwrap();
+            update_remote_sidebar_item(None, Some(first.clone()), cx)
+                .unwrap()
+                .detach();
+            update_remote_sidebar_item(None, Some(second.clone()), cx)
+                .unwrap()
+                .detach();
             let mut renamed = first.clone();
             renamed.label = Some("Renamed".into());
-            update_remote_sidebar_item(Some(&first), Some(renamed.clone()), cx).unwrap();
+            update_remote_sidebar_item(Some(&first), Some(renamed.clone()), cx)
+                .unwrap()
+                .detach();
             assert_eq!(
                 cx.global::<SettingsState>().value.sidebar.remote,
                 vec![renamed.clone(), second.clone()]
             );
-            update_remote_sidebar_item(Some(&renamed), None, cx).unwrap();
+            update_remote_sidebar_item(Some(&renamed), None, cx)
+                .unwrap()
+                .detach();
             assert_eq!(
                 cx.global::<SettingsState>().value.sidebar.remote,
                 vec![second]

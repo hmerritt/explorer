@@ -70,6 +70,9 @@ pub trait LinuxClient {
     fn write_to_clipboard(&self, item: ClipboardItem);
     fn read_from_primary(&self) -> Option<ClipboardItem>;
     fn read_from_clipboard(&self) -> Option<ClipboardItem>;
+    fn read_from_clipboard_async(&self) -> Task<Option<ClipboardItem>> {
+        Task::ready(self.read_from_clipboard())
+    }
     fn active_window(&self) -> Option<AnyWindowHandle>;
     fn window_stack(&self) -> Option<Vec<AnyWindowHandle>>;
     fn run(&self);
@@ -86,6 +89,7 @@ pub trait LinuxClient {
 pub(crate) struct PlatformHandlers {
     pub(crate) open_urls: Option<Box<dyn FnMut(Vec<String>)>>,
     pub(crate) quit: Option<Box<dyn FnMut()>>,
+    quit_requested: Option<Rc<dyn Fn() -> bool>>,
     pub(crate) reopen: Option<Box<dyn FnMut()>>,
     pub(crate) app_menu_action: Option<Box<dyn FnMut(&dyn Action)>>,
     pub(crate) will_open_app_menu: Option<Box<dyn FnMut()>>,
@@ -105,6 +109,17 @@ pub(crate) struct LinuxCommon {
 }
 
 impl LinuxCommon {
+    pub(crate) fn request_quit(&self) {
+        if self
+            .callbacks
+            .quit_requested
+            .as_ref()
+            .is_none_or(|handler| handler())
+        {
+            self.signal.stop();
+        }
+    }
+
     pub fn new(signal: LoopSignal) -> (Self, Channel<Runnable>) {
         let (main_sender, main_receiver) = calloop::channel::channel::<Runnable>();
 
@@ -171,7 +186,7 @@ impl<P: LinuxClient + 'static> Platform for P {
     }
 
     fn quit(&self) {
-        self.with_common(|common| common.signal.stop());
+        self.with_common(|common| common.request_quit());
     }
 
     fn compositor_name(&self) -> &'static str {
@@ -435,6 +450,10 @@ impl<P: LinuxClient + 'static> Platform for P {
             .detach();
     }
 
+    fn on_quit_requested(&self, callback: Rc<dyn Fn() -> bool>) {
+        self.with_common(|common| common.callbacks.quit_requested = Some(callback));
+    }
+
     fn on_quit(&self, callback: Box<dyn FnMut()>) {
         self.with_common(|common| {
             common.callbacks.quit = Some(callback);
@@ -587,6 +606,10 @@ impl<P: LinuxClient + 'static> Platform for P {
 
     fn read_from_clipboard(&self) -> Option<ClipboardItem> {
         self.read_from_clipboard()
+    }
+
+    fn read_from_clipboard_async(&self) -> Task<Option<ClipboardItem>> {
+        LinuxClient::read_from_clipboard_async(self)
     }
 
     fn add_recent_document(&self, _path: &Path) {}

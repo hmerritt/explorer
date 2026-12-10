@@ -196,7 +196,12 @@ impl ExplorerView {
             path
         };
         if path != self.path {
+            self.invalidate_address_resolution();
             self.cancel_pending_transfer_reveal();
+            self.directory_watch_generation = self.directory_watch_generation.wrapping_add(1);
+            self.clipboard_target_revision = self.clipboard_target_revision.wrapping_add(1);
+            self.directory_watcher = None;
+            self.directory_times = (None, None);
         }
         let _timing_batch = crate::debug_options::NavTimingBatch::start();
         let total_started = Instant::now();
@@ -380,6 +385,10 @@ impl ExplorerView {
         cx: &mut Context<Self>,
     ) {
         self.cancel_pending_transfer_reveal();
+        #[cfg(target_os = "windows")]
+        {
+            self.network_connect_task = None;
+        }
         if self.active_sidebar_group() == Some(kind) {
             self.refresh_sidebar_group_view(cx);
             return;
@@ -388,6 +397,8 @@ impl ExplorerView {
         self.back_stack.push(self.current_navigation_location());
         self.forward_stack.clear();
         self.directory_load_generation = self.directory_load_generation.wrapping_add(1);
+        self.directory_watch_generation = self.directory_watch_generation.wrapping_add(1);
+        self.clipboard_target_revision = self.clipboard_target_revision.wrapping_add(1);
         self.directory_load_task = None;
         self.loading_path = None;
         self.hide_live_entries_during_load = false;
@@ -451,25 +462,70 @@ impl ExplorerView {
         initial_load: bool,
         cx: &mut Context<Self>,
     ) -> bool {
-        if super::remote_fs::is_remote(&path) {
+        self.network_connect_task = None;
+        if super::remote_fs::is_remote(&path)
+            || !path.has_root()
+            || super::trash::is_root(&path)
+            || super::archive_fs::is_archive_path(&path)
+            || super::portable_devices::is_portable_path(&path)
+        {
             return false;
         }
-        let Some(target) = crate::explorer::filesystem::network_connection_target_for_path(&path)
-        else {
-            return false;
+        #[cfg(test)]
+        let test_target = {
+            let Some(target) =
+                crate::explorer::filesystem::network_connection_target_for_path(&path)
+            else {
+                return false;
+            };
+            self.set_info_notice(format!("Connecting to {}...", target.label));
+            Some(target)
         };
-        if self.network_connect_task.is_some() {
-            return true;
-        }
+        #[cfg(not(test))]
+        let test_target = None;
 
-        let label = target.label.clone();
         if initial_load {
             self.loading_path = Some(path.clone());
             self.read_error = None;
         }
-        self.set_info_notice(format!("Connecting to {}...", label));
         let parent = parent.map(|parent| parent.0 as isize);
         let task = cx.spawn(async move |this, cx| {
+            let lookup_path = path.clone();
+            let target = match test_target {
+                Some(target) => Some(target),
+                None => {
+                    cx.background_executor()
+                        .spawn(async move {
+                            crate::explorer::filesystem::network_connection_target_for_path(
+                                &lookup_path,
+                            )
+                        })
+                        .await
+                }
+            };
+            let Some(target) = target else {
+                let _ = this.update(cx, |explorer, cx| {
+                    explorer.network_connect_task = None;
+                    if initial_load {
+                        explorer.start_initial_directory_load(cx);
+                    } else {
+                        explorer
+                            .navigate_to_directory_with_watcher_after_platform_connect_selecting(
+                                path,
+                                history_mode,
+                                select_after_load,
+                                cx,
+                            );
+                    }
+                    cx.notify();
+                });
+                return;
+            };
+            let label = target.label.clone();
+            let _ = this.update(cx, |explorer, cx| {
+                explorer.set_info_notice(format!("Connecting to {label}..."));
+                cx.notify();
+            });
             let result = cx
                 .background_executor()
                 .spawn(async move {
@@ -518,36 +574,94 @@ impl ExplorerView {
             return false;
         }
 
-        let Some(target) = self.mounted_volume_eject_redirect_target(ejected_root) else {
-            return false;
-        };
-
-        self.navigate_to_directory_inner_with_options(
-            target,
-            HistoryMode::Preserve,
-            Some(cx),
-            true,
-            Vec::new(),
-        );
+        if cfg!(test) {
+            let target = Self::choose_volume_redirect(
+                &mut self.back_stack,
+                &mut self.forward_stack,
+                ejected_root,
+                local_drive_roots(),
+                Some(default_start_path()),
+            );
+            return target.is_some_and(|target| {
+                self.navigate_to_directory_inner_with_options(
+                    target,
+                    HistoryMode::Preserve,
+                    Some(cx),
+                    true,
+                    Vec::new(),
+                );
+                true
+            });
+        }
+        if self.volume_redirect_task.is_some() {
+            return true;
+        }
+        let path = self.path.clone();
+        let back = self.back_stack.clone();
+        let forward = self.forward_stack.clone();
+        let ejected = ejected_root.to_path_buf();
+        self.volume_redirect_task = Some(cx.spawn(async move |this, cx| {
+            let mut remaining_back = back.clone();
+            let mut remaining_forward = forward.clone();
+            let (target, remaining_back, remaining_forward) = cx
+                .background_executor()
+                .spawn(async move {
+                    let target = Self::choose_volume_redirect(
+                        &mut remaining_back,
+                        &mut remaining_forward,
+                        &ejected,
+                        local_drive_roots(),
+                        Some(default_start_path()),
+                    );
+                    (target, remaining_back, remaining_forward)
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.volume_redirect_task = None;
+                if view.path == path && view.back_stack == back && view.forward_stack == forward {
+                    view.back_stack = remaining_back;
+                    view.forward_stack = remaining_forward;
+                    if let Some(target) = target {
+                        view.navigate_to_directory_inner_with_options(
+                            target,
+                            HistoryMode::Preserve,
+                            Some(cx),
+                            true,
+                            Vec::new(),
+                        );
+                        cx.notify();
+                    }
+                }
+            });
+        }));
         true
     }
 
-    fn mounted_volume_eject_redirect_target(&mut self, ejected_root: &Path) -> Option<PathBuf> {
-        self.mounted_volume_eject_redirect_target_from(
-            ejected_root,
-            local_drive_roots(),
-            Some(default_start_path()),
-        )
-    }
-
+    #[cfg(test)]
     fn mounted_volume_eject_redirect_target_from(
         &mut self,
         ejected_root: &Path,
         drive_roots: impl IntoIterator<Item = PathBuf>,
         default_start: Option<PathBuf>,
     ) -> Option<PathBuf> {
+        Self::choose_volume_redirect(
+            &mut self.back_stack,
+            &mut self.forward_stack,
+            ejected_root,
+            drive_roots,
+            default_start,
+        )
+    }
+
+    fn choose_volume_redirect(
+        back_stack: &mut Vec<NavigationLocation>,
+        forward_stack: &mut Vec<NavigationLocation>,
+        ejected_root: &Path,
+        drive_roots: impl IntoIterator<Item = PathBuf>,
+        default_start: Option<PathBuf>,
+    ) -> Option<PathBuf> {
         let mut target = None;
-        while let Some(candidate) = self.back_stack.pop() {
+        while let Some(candidate) = back_stack.pop() {
             if let NavigationLocation::Directory(path) = candidate {
                 if mounted_volume_redirect_candidate_is_valid(&path, ejected_root) {
                     target = Some(path);
@@ -560,8 +674,8 @@ impl ExplorerView {
             NavigationLocation::Directory(path) => !path_is_same_or_descendant(path, ejected_root),
             NavigationLocation::SidebarGroup(_) | NavigationLocation::Trash => true,
         };
-        self.back_stack.retain(retain_location);
-        self.forward_stack.retain(retain_location);
+        back_stack.retain(retain_location);
+        forward_stack.retain(retain_location);
 
         target
             .or_else(|| {
@@ -646,7 +760,13 @@ impl ExplorerView {
                 self.navigate_to_directory_with_watcher(path, HistoryMode::Preserve, cx)
             }
             NavigationLocation::SidebarGroup(kind) => {
+                #[cfg(target_os = "windows")]
+                {
+                    self.network_connect_task = None;
+                }
                 self.directory_load_generation = self.directory_load_generation.wrapping_add(1);
+                self.directory_watch_generation = self.directory_watch_generation.wrapping_add(1);
+                self.clipboard_target_revision = self.clipboard_target_revision.wrapping_add(1);
                 self.directory_load_task = None;
                 self.loading_path = None;
                 self.directory_watcher = None;
@@ -1340,6 +1460,7 @@ mod tests {
         let child = temp.path().join("child");
         fs::create_dir_all(&child).expect("create child directory");
         let entry = FileEntry {
+            regular_file: false,
             path: child.clone(),
             name: "child".to_owned(),
             kind: EntryKind::Directory,
@@ -1368,6 +1489,7 @@ mod tests {
         fs::write(&file, b"data").expect("create file");
 
         let file_entry = FileEntry {
+            regular_file: false,
             path: file.clone(),
             name: "file.txt".to_owned(),
             kind: EntryKind::File,
@@ -1375,6 +1497,7 @@ mod tests {
             size: Some(4),
         };
         let dir_entry = FileEntry {
+            regular_file: false,
             path: child.clone(),
             name: "child".to_owned(),
             kind: EntryKind::Directory,
@@ -1457,6 +1580,7 @@ mod tests {
         fs::write(&file, b"data").expect("create file");
 
         let child_entry = FileEntry {
+            regular_file: false,
             path: child.clone(),
             name: "child".to_owned(),
             kind: EntryKind::Directory,
@@ -1464,6 +1588,7 @@ mod tests {
             size: None,
         };
         let file_entry = FileEntry {
+            regular_file: false,
             path: file.clone(),
             name: "inside.txt".to_owned(),
             kind: EntryKind::File,
@@ -1503,6 +1628,7 @@ mod tests {
         let app = temp.path().join("Preview.app");
         fs::create_dir_all(&app).expect("create app bundle");
         let entry = FileEntry {
+            regular_file: false,
             path: app.clone(),
             name: "Preview.app".to_owned(),
             kind: EntryKind::Directory,

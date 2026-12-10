@@ -19,6 +19,8 @@ mod os_paths;
 #[cfg(feature = "benchmarks")]
 pub mod performance;
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+mod persistence;
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 mod settings;
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 mod startup_trace;

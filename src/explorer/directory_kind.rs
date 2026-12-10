@@ -22,11 +22,15 @@ pub enum DirectoryKind {
     DriveWsl,
 }
 
-pub fn resolve_directory_kind(path: &Path) -> Option<DirectoryKind> {
-    static SPECIAL_DIRS: OnceLock<Vec<(PathBuf, DirectoryKind)>> = OnceLock::new();
-    let special_dirs = SPECIAL_DIRS.get_or_init(|| {
-        let home = user_home_dir();
-        let mut dirs = Vec::new();
+static SPECIAL_DIRS: OnceLock<Vec<(PathBuf, DirectoryKind)>> = OnceLock::new();
+
+pub(super) fn preload_directory_kinds() {
+    SPECIAL_DIRS.get_or_init(discover_directory_kinds);
+}
+
+fn discover_directory_kinds() -> Vec<(PathBuf, DirectoryKind)> {
+    let home = user_home_dir();
+    let mut dirs = Vec::new();
 
         #[cfg(target_os = "windows")]
         if let Some(root) = windows_local_os_drive_root() {
@@ -69,10 +73,15 @@ pub fn resolve_directory_kind(path: &Path) -> Option<DirectoryKind> {
             dirs.push((p, DirectoryKind::Bin));
         }
 
-        dirs
-    });
+    dirs
+}
 
-    special_dirs
+pub fn resolve_directory_kind(path: &Path) -> Option<DirectoryKind> {
+    #[cfg(test)]
+    preload_directory_kinds();
+
+    SPECIAL_DIRS
+        .get()?
         .iter()
         .find(|(p, _)| p == path)
         .map(|(_, k)| *k)

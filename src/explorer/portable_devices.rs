@@ -184,11 +184,15 @@ pub(super) fn is_portable_path(path: &Path) -> bool {
 }
 
 pub(super) fn portable_device_roots() -> Vec<PortableDeviceRoot> {
+    discover_portable_device_roots().unwrap_or_default()
+}
+
+pub(super) fn discover_portable_device_roots() -> Option<Vec<PortableDeviceRoot>> {
     let devices = match MtpDevice::list_devices() {
         Ok(devices) => devices,
         Err(error) => {
             eprintln!("portable device discovery failed: {error}");
-            Vec::new()
+            return None;
         }
     };
     let mut state = service()
@@ -239,7 +243,7 @@ pub(super) fn portable_device_roots() -> Vec<PortableDeviceRoot> {
             .cmp(&right.label.to_ascii_lowercase())
             .then_with(|| left.path.cmp(&right.path))
     });
-    roots
+    Some(roots)
 }
 
 fn node(path: &Path) -> Option<PortableNode> {

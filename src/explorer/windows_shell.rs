@@ -149,27 +149,28 @@ fn legacy_shell_path_wide(path: &Path) -> Option<Vec<u16>> {
     }
 }
 
-fn winscp_bridge_candidate<'a>(
-    paths: &'a [PathBuf],
-    destination: &Path,
-) -> Option<(&'a Path, Vec<u16>)> {
+fn winscp_source_candidate(paths: &[PathBuf]) -> Option<&Path> {
     use std::os::windows::ffi::OsStrExt;
 
     let [source] = paths else {
         return None;
     };
-    if !source.is_dir() {
-        return None;
-    }
+    source
+        .file_name()?
+        .encode_wide()
+        .take(3)
+        .eq([b's' as u16, b'c' as u16, b'p' as u16])
+        .then_some(source)
+}
 
-    let file_name = source.file_name()?;
-    let file_name_wide = file_name.encode_wide().collect::<Vec<_>>();
-    if !file_name_wide.starts_with(&[b's' as u16, b'c' as u16, b'p' as u16]) {
-        return None;
-    }
-
-    let target = legacy_shell_path_wide(&destination.join(file_name))?;
-    (target.len() < WINSCP_DROP_DEST_WORDS).then_some((source.as_path(), target))
+#[cfg(test)]
+fn winscp_bridge_candidate<'a>(
+    paths: &'a [PathBuf],
+    destination: &Path,
+) -> Option<(&'a Path, Vec<u16>)> {
+    let source = winscp_source_candidate(paths)?;
+    let target = legacy_shell_path_wide(&destination.join(source.file_name()?))?;
+    (source.is_dir() && target.len() < WINSCP_DROP_DEST_WORDS).then_some((source, target))
 }
 
 fn winscp_mapping_drop_dest(mapping: &[u8]) -> Option<Vec<u16>> {
@@ -247,6 +248,7 @@ fn write_winscp_destination(
     unsafe { std::ptr::write_volatile(mapping.as_mut_ptr().add(WINSCP_DRAGGING_OFFSET), 0) };
 }
 
+#[cfg(test)]
 fn commit_winscp_mapping(mapping: &mut [u8], source: &Path, target: &[u16]) -> bool {
     if !winscp_mapping_is_active(mapping) || target.len() >= WINSCP_DROP_DEST_WORDS {
         return false;
@@ -263,41 +265,110 @@ fn commit_winscp_mapping(mapping: &mut [u8], source: &Path, target: &[u16]) -> b
     true
 }
 
-pub(super) fn bridge_winscp_fake_directory_drop(
-    paths: &[PathBuf],
-    destination: &Path,
-) -> WinScpDropBridgeResult {
-    let Some((source, target)) = winscp_bridge_candidate(paths, destination) else {
-        return WinScpDropBridgeResult::NotApplicable;
-    };
-
-    let mapping =
-        match unsafe { OpenFileMappingW(FILE_MAP_ALL_ACCESS.0, false, WINSCP_MAPPING_NAME) } {
-            Ok(mapping) => OwnedHandle(mapping),
-            Err(_) => return WinScpDropBridgeResult::NotApplicable,
-        };
-    let mutex = match unsafe { OpenMutexW(WINSCP_MUTEX_ACCESS, false, WINSCP_MUTEX_NAME) } {
-        Ok(mutex) => OwnedHandle(mutex),
-        Err(_) => return WinScpDropBridgeResult::FailedBeforeCommit,
-    };
-    let wait = unsafe { WaitForSingleObject(mutex.0, WINSCP_MUTEX_TIMEOUT_MS) };
+fn access_winscp_mapping<T>(
+    mapping: OwnedHandle,
+    timeout: u32,
+    access: impl FnOnce(&mut [u8]) -> T,
+) -> Option<T> {
+    let mutex =
+        OwnedHandle(unsafe { OpenMutexW(WINSCP_MUTEX_ACCESS, false, WINSCP_MUTEX_NAME) }.ok()?);
+    let wait = unsafe { WaitForSingleObject(mutex.0, timeout) };
     if wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED {
-        return WinScpDropBridgeResult::FailedBeforeCommit;
+        return None;
     }
-    let _mutex_guard = MutexGuard(mutex.0);
-
+    let _guard = MutexGuard(mutex.0);
     let view = unsafe { MapViewOfFile(mapping.0, FILE_MAP_ALL_ACCESS, 0, 0, WINSCP_MAPPING_SIZE) };
     if view.Value.is_null() {
-        return WinScpDropBridgeResult::FailedBeforeCommit;
+        return None;
     }
     let view = MappedView(view);
-    let mapping =
+    let bytes =
         unsafe { std::slice::from_raw_parts_mut(view.0.Value.cast::<u8>(), WINSCP_MAPPING_SIZE) };
-    if !commit_winscp_mapping(mapping, source, &target) {
-        return WinScpDropBridgeResult::FailedBeforeCommit;
-    }
+    Some(access(bytes))
+}
 
-    WinScpDropBridgeResult::Committed
+fn open_winscp_mapping() -> Option<OwnedHandle> {
+    unsafe { OpenFileMappingW(FILE_MAP_ALL_ACCESS.0, false, WINSCP_MAPPING_NAME) }
+        .ok()
+        .map(OwnedHandle)
+}
+
+pub(super) fn prepare_winscp_drop_source(paths: &[PathBuf]) -> Option<Vec<u16>> {
+    let source = winscp_source_candidate(paths)?;
+    let mapped =
+        access_winscp_mapping(open_winscp_mapping()?, WINSCP_MUTEX_TIMEOUT_MS, |mapping| {
+            winscp_mapping_is_active(mapping)
+                .then(|| winscp_mapping_drop_dest(mapping))
+                .flatten()
+        })??;
+    (winscp_source_matches(source, &mapped) && source.is_dir()).then_some(mapped)
+}
+
+pub(super) fn complete_winscp_drop(
+    paths: &[PathBuf],
+    destination: &Path,
+    prepared: Option<&[u16]>,
+    can_commit: bool,
+) -> WinScpDropBridgeResult {
+    use WinScpDropBridgeResult::{FailedBeforeCommit, NotApplicable};
+
+    let Some(source) = winscp_source_candidate(paths) else {
+        return NotApplicable;
+    };
+    let Some(mapping) = open_winscp_mapping() else {
+        return if prepared.is_some() {
+            FailedBeforeCommit
+        } else {
+            NotApplicable
+        };
+    };
+    access_winscp_mapping(mapping, 0, |mapping| {
+        complete_winscp_mapping(mapping, source, destination, prepared, can_commit)
+    })
+    .unwrap_or(FailedBeforeCommit)
+}
+
+fn complete_winscp_mapping(
+    mapping: &mut [u8],
+    source: &Path,
+    destination: &Path,
+    prepared: Option<&[u16]>,
+    can_commit: bool,
+) -> WinScpDropBridgeResult {
+    use WinScpDropBridgeResult::{Committed, FailedBeforeCommit, NotApplicable};
+
+    let mapped = winscp_mapping_is_active(mapping)
+        .then(|| winscp_mapping_drop_dest(mapping))
+        .flatten();
+    let Some(mapped) = mapped else {
+        return if prepared.is_some() {
+            FailedBeforeCommit
+        } else {
+            NotApplicable
+        };
+    };
+    let Some(prepared) = prepared else {
+        // Direct names identify an early drop before the hover probe has completed.
+        return if legacy_shell_path_wide(source)
+            .is_some_and(|source| wide_paths_equal_ignore_case(&source, &mapped))
+        {
+            FailedBeforeCommit
+        } else {
+            NotApplicable
+        };
+    };
+    if !can_commit || !wide_paths_equal_ignore_case(prepared, &mapped) {
+        return FailedBeforeCommit;
+    }
+    let Some(target) = source
+        .file_name()
+        .and_then(|name| legacy_shell_path_wide(&destination.join(name)))
+        .filter(|target| target.len() < WINSCP_DROP_DEST_WORDS)
+    else {
+        return FailedBeforeCommit;
+    };
+    write_winscp_destination(mapping, &target, |_| {});
+    Committed
 }
 
 pub(super) fn shell_execute_result(result: windows::core::Result<()>) -> io::Result<bool> {
@@ -418,15 +489,24 @@ pub(super) fn create_shell_shortcut(shortcut: &Path, target: &Path) -> io::Resul
     use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
     use windows::core::Interface;
 
+    let shell_path = |path: &Path| {
+        if let Some(mut path) = legacy_shell_path_wide(path) {
+            path.push(0);
+            path
+        } else {
+            crate::os_paths::native_path_wide(path)
+        }
+    };
+    let target_path = shell_path(target);
+    let shortcut_path = shell_path(shortcut);
+
     unsafe {
         let initialized_com = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
         let result = (|| -> windows::core::Result<()> {
             let shell_link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
-            let target_path = crate::os_paths::native_path_wide(target);
             shell_link.SetPath(PCWSTR::from_raw(target_path.as_ptr()))?;
 
             let persist_file: IPersistFile = shell_link.cast()?;
-            let shortcut_path = crate::os_paths::native_path_wide(shortcut);
             persist_file.Save(PCWSTR::from_raw(shortcut_path.as_ptr()), true)
         })();
         if initialized_com {
@@ -612,6 +692,41 @@ mod tests {
         let original = unterminated.clone();
         assert!(!commit_winscp_mapping(&mut unterminated, source, &target));
         assert_eq!(unterminated, original);
+    }
+
+    #[test]
+    fn native_winscp_handoff_rejects_busy_and_stale_preparation_before_publishing() {
+        let source = Path::new(r"C:\Temp\scpA");
+        let destination = Path::new(r"C:\Destination");
+        let source_wide = legacy_shell_path_wide(source).unwrap();
+        let mut mapping = [0; WINSCP_MAPPING_SIZE];
+        mapping[..4].copy_from_slice(&WINSCP_PROTOCOL_VERSION.to_ne_bytes());
+        mapping[WINSCP_DRAGGING_OFFSET] = 1;
+        for (index, word) in source_wide.iter().enumerate() {
+            let offset = WINSCP_DROP_DEST_OFFSET + index * 2;
+            mapping[offset..offset + 2].copy_from_slice(&word.to_ne_bytes());
+        }
+        for (cached, can_commit) in [
+            (None, true),
+            (Some(&[0x0041][..]), true),
+            (Some(source_wide.as_slice()), false),
+        ] {
+            let before = mapping;
+            assert_eq!(
+                complete_winscp_mapping(&mut mapping, source, destination, cached, can_commit),
+                WinScpDropBridgeResult::FailedBeforeCommit,
+            );
+            assert_eq!(mapping, before);
+        }
+        assert_eq!(
+            complete_winscp_mapping(&mut mapping, source, destination, Some(&source_wide), true),
+            WinScpDropBridgeResult::Committed,
+        );
+        assert_eq!(mapping[WINSCP_DRAGGING_OFFSET], 0);
+        assert_eq!(
+            winscp_mapping_drop_dest(&mapping),
+            legacy_shell_path_wide(&destination.join("scpA")),
+        );
     }
 
     #[test]

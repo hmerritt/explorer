@@ -34,7 +34,7 @@ use crate::explorer::{
         BreadcrumbSegment, VisibleBreadcrumb, directory_bar_available_width,
         visible_breadcrumb_for_path,
     },
-    clipboard::{ClipboardSummary, clipboard_item_can_paste, clipboard_summary},
+    clipboard::{ClipboardSummary, clipboard_summary},
     codebase_summary::{CodebaseSummary, language_segment_widths},
     columns::file_column_label,
     constants::{
@@ -957,8 +957,7 @@ impl ExplorerView {
         let can_mount = self.selected_mountable_image_path().is_some();
         let read_only_group = self.is_sidebar_group_view();
         let can_mutate_location = self.can_mutate_current_location();
-        let clipboard = cx.read_from_clipboard();
-        let can_paste = can_mutate_location && clipboard_item_can_paste(clipboard.as_ref());
+        let can_paste = can_mutate_location && super::clipboard::clipboard_can_paste(cx);
 
         div()
             .flex()
@@ -2577,31 +2576,54 @@ impl ExplorerView {
             .mx(px(8.0))
             .flex_shrink_0()
             .can_drop(move |dragged_value, _, cx| {
-                let Some(path) = sidebar_pin_path_from_value(dragged_value) else {
+                let Some(path) = sidebar_pin_candidate(dragged_value) else {
                     return false;
                 };
                 cx.try_global::<SettingsState>()
-                    .is_some_and(|state| crate::settings::can_pin_sidebar_path(&path, &state.value))
+                    .is_some_and(|state| crate::settings::is_new_sidebar_pin(&path, &state.value))
             })
             .drag_over::<DraggedEntries>(|style, _, _, _| style.bg(rgb(0x0078d7)))
             .drag_over::<ExternalPaths>(|style, _, _, _| style.bg(rgb(0x0078d7)))
             .on_drop(cx.listener(move |this, dragged: &DraggedEntries, _, cx| {
                 this.clear_drop_indicator();
-                if let Some(path) = sidebar_pin_path_from_value(dragged) {
-                    crate::settings::pin_sidebar_path(path, insertion_index, cx);
+                if let Some(path) = sidebar_pin_candidate(dragged) {
+                    this.pin_dropped_sidebar_folder(path, insertion_index, cx);
                 }
                 cx.stop_propagation();
                 cx.notify();
             }))
             .on_drop(cx.listener(move |this, paths: &ExternalPaths, _, cx| {
                 this.clear_drop_indicator();
-                if let Some(path) = sidebar_pin_path_from_value(paths) {
-                    crate::settings::pin_sidebar_path(path, insertion_index, cx);
+                if let Some(path) = sidebar_pin_candidate(paths) {
+                    this.pin_dropped_sidebar_folder(path, insertion_index, cx);
                 }
                 cx.stop_propagation();
                 cx.notify();
             }))
             .into_any_element()
+    }
+
+    fn pin_dropped_sidebar_folder(
+        &mut self,
+        path: PathBuf,
+        insertion_index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |this, cx| {
+            let path = cx
+                .background_executor()
+                .spawn(async move { path.is_dir().then_some(path) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if let Some(path) = path {
+                    crate::settings::pin_validated_sidebar_path(path, insertion_index, cx);
+                } else {
+                    view.set_error_notice("Only available folders can be pinned.");
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn render_sidebar_branch(
@@ -4882,8 +4904,11 @@ fn set_local_sidebar_group_expanded(
     }
 }
 
-fn sidebar_pin_path_from_value(dragged_value: &dyn Any) -> Option<PathBuf> {
+fn sidebar_pin_candidate(dragged_value: &dyn Any) -> Option<PathBuf> {
     let paths = if let Some(dragged) = dragged_value.downcast_ref::<DraggedEntries>() {
+        if dragged.folder_count != 1 {
+            return None;
+        }
         &dragged.paths
     } else if let Some(paths) = dragged_value.downcast_ref::<ExternalPaths>() {
         paths.paths()
@@ -4894,7 +4919,12 @@ fn sidebar_pin_path_from_value(dragged_value: &dyn Any) -> Option<PathBuf> {
     let [path] = paths else {
         return None;
     };
-    path.is_dir().then(|| path.clone())
+    Some(path.clone())
+}
+
+#[cfg(test)]
+fn sidebar_pin_path_from_value(dragged_value: &dyn Any) -> Option<PathBuf> {
+    sidebar_pin_candidate(dragged_value).filter(|path| path.is_dir())
 }
 
 fn sidebar_item_is_dragging(
@@ -5414,8 +5444,7 @@ fn open_current_folder_context_menu_from_event(
     window: &mut Window,
     cx: &mut Context<ExplorerView>,
 ) {
-    let clipboard = cx.read_from_clipboard();
-    let can_paste = clipboard_item_can_paste(clipboard.as_ref());
+    let can_paste = super::clipboard::clipboard_can_paste(cx);
     let origin = local_context_menu_origin(event.position, this.view_origin);
     if this.open_folder_context_menu(origin, can_paste, window, cx) {
         cx.notify();
@@ -7332,13 +7361,16 @@ fn update_drag_cursor_if_hovered<T: 'static>(
                 event.event.position,
                 cx,
             )
-        } else {
-            this.drop_feedback_for_value(
-                dragged_value,
+        } else if let Some(payload) = dragged_value.downcast_ref::<ExternalPaths>() {
+            this.request_external_drop_feedback(
+                payload,
                 destination,
                 window.modifiers(),
                 event.event.position,
+                cx,
             )
+        } else {
+            (CursorStyle::OperationNotAllowed, None)
         }
     });
     cx.set_active_drag_cursor_style(cursor, window);
@@ -8868,8 +8900,8 @@ mod tests {
         address_bar::folder_suggestions_for_input,
         clipboard::{
             ClipboardMetric, ClipboardSummaryDetails, FileClipboard, FileClipboardOperation,
-            clipboard_item_can_paste, clipboard_item_for_files, clipboard_summary,
-            initialize_clipboard_summary, write_to_clipboard_and_refresh,
+            clipboard_item_for_files, clipboard_summary, initialize_clipboard_summary,
+            write_to_clipboard_and_refresh,
         },
         codebase_summary::{CodebaseLanguageSummary, CodebaseSummary},
         constants::{
@@ -10506,12 +10538,22 @@ mod tests {
         let plain_item = ClipboardItem::new_string("plain text".to_owned());
         let single_token_item = ClipboardItem::new_string("a.txt".to_owned());
 
-        assert!(clipboard_item_can_paste(Some(&explorer_item)));
-        assert!(clipboard_item_can_paste(Some(&image_item)));
-        assert!(clipboard_item_can_paste(Some(&download_item)));
-        assert!(clipboard_item_can_paste(Some(&plain_item)));
-        assert!(!clipboard_item_can_paste(Some(&single_token_item)));
-        assert!(!clipboard_item_can_paste(None));
+        assert!(super::super::clipboard::clipboard_item_can_paste(Some(
+            &explorer_item
+        )));
+        assert!(super::super::clipboard::clipboard_item_can_paste(Some(
+            &image_item
+        )));
+        assert!(super::super::clipboard::clipboard_item_can_paste(Some(
+            &download_item
+        )));
+        assert!(super::super::clipboard::clipboard_item_can_paste(Some(
+            &plain_item
+        )));
+        assert!(!super::super::clipboard::clipboard_item_can_paste(Some(
+            &single_token_item
+        )));
+        assert!(!super::super::clipboard::clipboard_item_can_paste(None));
     }
 
     #[gpui::test]

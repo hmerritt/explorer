@@ -66,6 +66,7 @@ pub(crate) struct WindowsPlatformState {
 struct PlatformCallbacks {
     open_urls: Option<Box<dyn FnMut(Vec<String>)>>,
     quit: Option<Box<dyn FnMut()>>,
+    quit_requested: Option<Rc<dyn Fn() -> bool>>,
     reopen: Option<Box<dyn FnMut()>>,
     app_menu_action: Option<Box<dyn FnMut(&dyn Action)>>,
     will_open_app_menu: Option<Box<dyn FnMut()>>,
@@ -328,8 +329,9 @@ impl Platform for WindowsPlatform {
     }
 
     fn quit(&self) {
+        let inner = self.inner.clone();
         self.foreground_executor()
-            .spawn(async { unsafe { PostQuitMessage(0) } })
+            .spawn(async move { inner.request_quit() })
             .detach();
     }
 
@@ -515,6 +517,10 @@ impl Platform for WindowsPlatform {
             .detach();
     }
 
+    fn on_quit_requested(&self, callback: Rc<dyn Fn() -> bool>) {
+        self.inner.state.borrow_mut().callbacks.quit_requested = Some(callback);
+    }
+
     fn on_quit(&self, callback: Box<dyn FnMut()>) {
         self.inner.state.borrow_mut().callbacks.quit = Some(callback);
     }
@@ -583,6 +589,17 @@ impl Platform for WindowsPlatform {
 
     fn read_from_clipboard(&self) -> Option<ClipboardItem> {
         read_from_clipboard()
+    }
+
+    fn read_from_clipboard_async(&self) -> Task<Option<ClipboardItem>> {
+        self.background_executor().spawn(async {
+            use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
+
+            let before = unsafe { GetClipboardSequenceNumber() };
+            let item = read_from_clipboard();
+            let after = unsafe { GetClipboardSequenceNumber() };
+            if before == after { item } else { None }
+        })
     }
 
     fn write_credentials(&self, url: &str, username: &str, password: &[u8]) -> Task<Result<()>> {
@@ -685,6 +702,13 @@ impl Platform for WindowsPlatform {
 }
 
 impl WindowsPlatformInner {
+    fn request_quit(&self) {
+        let handler = self.state.borrow().callbacks.quit_requested.clone();
+        if handler.is_none_or(|handler| handler()) {
+            unsafe { PostQuitMessage(0) };
+        }
+    }
+
     fn new(context: &mut PlatformWindowCreateContext) -> Result<Rc<Self>> {
         let state = RefCell::new(WindowsPlatformState::new(
             context.directx_devices.take().unwrap(),
@@ -730,7 +754,7 @@ impl WindowsPlatformInner {
                 if self.close_one_window(HWND(lparam.0 as _))
                     && self.quit_on_last_window_closed.get()
                 {
-                    unsafe { PostQuitMessage(0) };
+                    self.request_quit();
                 }
                 Some(0)
             }

@@ -407,7 +407,7 @@ impl X11ClientStatePtr {
         state.cursor_styles.remove(&x_window);
 
         if state.windows.is_empty() {
-            state.common.signal.stop();
+            state.common.request_quit();
         }
     }
 
@@ -2173,6 +2173,16 @@ impl LinuxClient for X11Client {
             .get_any(clipboard::ClipboardKind::Primary)
             .context("X11: Failed to read from clipboard (primary)")
             .log_with_level(log::Level::Debug)
+    }
+
+    fn read_from_clipboard_async(&self) -> crate::Task<Option<crate::ClipboardItem>> {
+        let state = self.0.borrow();
+        let clipboard = state.clipboard.clone();
+        let cached = state.clipboard_item.clone();
+        state
+            .common
+            .background_executor
+            .spawn(async move { clipboard.read_snapshot(cached) })
     }
 
     fn read_from_clipboard(&self) -> Option<crate::ClipboardItem> {

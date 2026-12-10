@@ -1,6 +1,6 @@
 use std::{
     any::{TypeId, type_name},
-    cell::{BorrowMutError, Ref, RefCell, RefMut},
+    cell::{BorrowMutError, Cell, Ref, RefCell, RefMut},
     marker::PhantomData,
     mem,
     ops::{Deref, DerefMut},
@@ -759,6 +759,35 @@ impl App {
         self.platform.quit();
     }
 
+    /// Runs a preparation future before normal explicit or native quit.
+    /// The platform continues dispatching UI events until the future completes.
+    pub fn prepare_to_quit<Fut: Future<Output = ()> + 'static>(
+        &self,
+        prepare: impl FnOnce(AsyncApp) -> Fut + 'static,
+    ) {
+        let prepare = RefCell::new(Some(prepare));
+        let ready = Rc::new(Cell::new(false));
+        let executor = self.foreground_executor.clone();
+        let cx = self.to_async();
+        self.platform.on_quit_requested(Rc::new(move || {
+            if ready.get() {
+                return true;
+            }
+            if let Some(prepare) = prepare.borrow_mut().take() {
+                let cx = cx.clone();
+                let ready = ready.clone();
+                executor
+                    .spawn(async move {
+                        prepare(cx.clone()).await;
+                        ready.set(true);
+                        let _ = cx.update(|cx| cx.quit());
+                    })
+                    .detach();
+            }
+            false
+        }));
+    }
+
     /// Controls whether Windows exits automatically when its final native window closes.
     /// Explicit calls to [`App::quit`] are unaffected. The default is `true`.
     #[cfg(target_os = "windows")]
@@ -1073,6 +1102,11 @@ impl App {
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     pub fn read_from_primary(&self) -> Option<ClipboardItem> {
         self.platform.read_from_primary()
+    }
+
+    /// Reads clipboard data without waiting for its owner on the foreground executor.
+    pub fn read_from_clipboard_async(&self) -> Task<Option<ClipboardItem>> {
+        self.platform.read_from_clipboard_async()
     }
 
     /// Reads data from the platform clipboard.

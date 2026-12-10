@@ -5,7 +5,10 @@ use std::{
 
 use futures::{
     FutureExt, StreamExt,
-    channel::mpsc::{self, UnboundedReceiver},
+    channel::{
+        mpsc::{self, UnboundedReceiver},
+        oneshot,
+    },
 };
 use gpui::{Context, Task};
 use notify::{RecursiveMode, Watcher};
@@ -16,61 +19,62 @@ const WATCH_REFRESH_DEBOUNCE: Duration = Duration::from_millis(1000);
 const POLL_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 
 pub(super) struct DirectoryWatcher {
-    _watcher: Option<notify::RecommendedWatcher>,
+    _stop: Option<oneshot::Sender<()>>,
     _task: Task<()>,
 }
 
 impl DirectoryWatcher {
-    pub(super) fn start(path: PathBuf, cx: &mut Context<ExplorerView>) -> Option<Self> {
-        let (tx, rx) = mpsc::unbounded();
-        let mut watcher =
-            notify::recommended_watcher(move |result: notify::Result<notify::Event>| {
-                if let Ok(event) = result {
-                    let _ = tx.unbounded_send(event.paths);
+    pub(super) fn start(
+        path: PathBuf,
+        generation: u64,
+        cx: &mut Context<ExplorerView>,
+    ) -> Option<Self> {
+        let (events, rx) = mpsc::unbounded();
+        let (ready, registered) = oneshot::channel();
+        let (stop, stopped) = oneshot::channel();
+        let worker_path = path.clone();
+        cx.background_executor()
+            .spawn(async move {
+                let watcher =
+                    notify::recommended_watcher(move |result: notify::Result<notify::Event>| {
+                        if let Ok(event) = result {
+                            let _ = events.unbounded_send(event.paths);
+                        }
+                    })
+                    .and_then(|mut watcher| {
+                        watcher.watch(&worker_path, RecursiveMode::NonRecursive)?;
+                        Ok(watcher)
+                    });
+                if ready.send(watcher.is_ok()).is_ok() && watcher.is_ok() {
+                    let _ = stopped.await;
                 }
+                drop(watcher);
             })
-            .ok()?;
+            .detach();
 
-        watcher.watch(&path, RecursiveMode::NonRecursive).ok()?;
-
-        let task = spawn_watcher_task(path.clone(), rx, cx);
+        let task = watch_after_registration(path, generation, registered, rx, cx);
         Some(Self {
-            _watcher: Some(watcher),
+            _stop: Some(stop),
             _task: task,
         })
     }
 
-    pub(super) fn start_polling(path: PathBuf, cx: &mut Context<ExplorerView>) -> Option<Self> {
-        let task = cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(POLL_REFRESH_INTERVAL).await;
-                let should_continue = this
-                    .update(cx, |explorer, cx| {
-                        if explorer.path() == path
-                            && (!explorer.is_trash_view()
-                                || (explorer.pane_visible
-                                    && !explorer.has_background_operation()
-                                    && explorer.directory_load_task.is_none()))
-                        {
-                            explorer.reload_async_with_entry_metadata_resolution(cx);
-                            cx.notify();
-                        }
-                    })
-                    .is_ok();
-
-                if !should_continue {
-                    break;
-                }
-            }
-        });
+    pub(super) fn start_polling(
+        path: PathBuf,
+        generation: u64,
+        cx: &mut Context<ExplorerView>,
+    ) -> Option<Self> {
+        let task =
+            cx.spawn(async move |this, cx| poll_directory(&this, &path, generation, cx).await);
         Some(Self {
-            _watcher: None,
+            _stop: None,
             _task: task,
         })
     }
 
     pub(super) fn start_portable_events(
         path: PathBuf,
+        generation: u64,
         cx: &mut Context<ExplorerView>,
     ) -> Option<Self> {
         let task = cx.spawn(async move |this, cx| {
@@ -91,7 +95,7 @@ impl DirectoryWatcher {
                 }
                 if this
                     .update(cx, |explorer, cx| {
-                        if explorer.path() == path {
+                        if watches_current_path(explorer, &path, generation) {
                             explorer.reload_async_with_entry_metadata_resolution(cx);
                             cx.notify();
                         }
@@ -103,62 +107,119 @@ impl DirectoryWatcher {
             }
         });
         Some(Self {
-            _watcher: None,
+            _stop: None,
             _task: task,
         })
     }
 }
 
-fn spawn_watcher_task(
-    watched_path: PathBuf,
-    mut rx: UnboundedReceiver<Vec<PathBuf>>,
+fn watch_after_registration(
+    path: PathBuf,
+    generation: u64,
+    registered: oneshot::Receiver<bool>,
+    rx: UnboundedReceiver<Vec<PathBuf>>,
     cx: &mut Context<ExplorerView>,
 ) -> Task<()> {
     cx.spawn(async move |this, cx| {
-        loop {
-            let Some(paths) = rx.next().await else {
-                break;
-            };
-            if !watched_event_paths_are_relevant(&paths, &watched_path) {
-                continue;
-            }
-
-            'debounce: loop {
-                let debounce = cx
-                    .background_executor()
-                    .timer(WATCH_REFRESH_DEBOUNCE)
-                    .fuse();
-                futures::pin_mut!(debounce);
-
-                loop {
-                    futures::select! {
-                        paths = rx.next().fuse() => {
-                            let Some(paths) = paths else {
-                                return;
-                            };
-                            if watched_event_paths_are_relevant(&paths, &watched_path) {
-                                continue 'debounce;
-                            }
-                        }
-                        _ = debounce => break 'debounce,
-                    }
-                }
-            }
-
-            let should_continue = this
-                .update(cx, |explorer, cx| {
-                    if explorer.path() == watched_path {
-                        explorer.reload_async_with_entry_metadata_resolution(cx);
-                        cx.notify();
-                    }
-                })
-                .is_ok();
-
-            if !should_continue {
-                break;
-            }
+        if registered.await == Ok(true) {
+            watch_events(&this, &path, generation, rx, cx).await;
+        } else {
+            poll_directory(&this, &path, generation, cx).await;
         }
     })
+}
+
+fn watches_current_path(view: &ExplorerView, path: &Path, generation: u64) -> bool {
+    view.path() == path && view.directory_watch_generation == generation
+}
+
+async fn poll_directory(
+    this: &gpui::WeakEntity<ExplorerView>,
+    path: &Path,
+    generation: u64,
+    cx: &mut gpui::AsyncApp,
+) {
+    loop {
+        cx.background_executor().timer(POLL_REFRESH_INTERVAL).await;
+        if this
+            .update(cx, |explorer, cx| {
+                if watches_current_path(explorer, path, generation)
+                    && (!explorer.is_trash_view()
+                        || (explorer.pane_visible
+                            && !explorer.has_background_operation()
+                            && explorer.directory_load_task.is_none()))
+                {
+                    explorer.reload_async_with_entry_metadata_resolution(cx);
+                    cx.notify();
+                }
+            })
+            .is_err()
+        {
+            break;
+        }
+    }
+}
+
+#[cfg(test)]
+fn spawn_watcher_task(
+    watched_path: PathBuf,
+    generation: u64,
+    rx: UnboundedReceiver<Vec<PathBuf>>,
+    cx: &mut Context<ExplorerView>,
+) -> Task<()> {
+    cx.spawn(async move |this, cx| watch_events(&this, &watched_path, generation, rx, cx).await)
+}
+
+async fn watch_events(
+    this: &gpui::WeakEntity<ExplorerView>,
+    watched_path: &Path,
+    generation: u64,
+    mut rx: UnboundedReceiver<Vec<PathBuf>>,
+    cx: &mut gpui::AsyncApp,
+) {
+    loop {
+        let Some(paths) = rx.next().await else {
+            break;
+        };
+        if !watched_event_paths_are_relevant(&paths, watched_path) {
+            continue;
+        }
+
+        'debounce: loop {
+            let debounce = cx
+                .background_executor()
+                .timer(WATCH_REFRESH_DEBOUNCE)
+                .fuse();
+            futures::pin_mut!(debounce);
+
+            loop {
+                futures::select! {
+                    paths = rx.next().fuse() => {
+                        let Some(paths) = paths else {
+                            return;
+                        };
+                        if watched_event_paths_are_relevant(&paths, watched_path) {
+                            continue 'debounce;
+                        }
+                    }
+                    _ = debounce => break 'debounce,
+                }
+            }
+        }
+
+        let should_continue = this
+            .update(cx, |explorer, cx| {
+                if watches_current_path(explorer, watched_path, generation) {
+                    explorer.reload_async_with_entry_metadata_resolution(cx);
+                    cx.notify();
+                }
+            })
+            .is_ok();
+
+        if !should_continue {
+            break;
+        }
+    }
 }
 
 fn watched_event_paths_are_relevant(paths: &[PathBuf], watched_path: &Path) -> bool {
@@ -360,6 +421,58 @@ mod tests {
         assert!(view_has_entry(cx, &view, "new.txt"));
     }
 
+    #[gpui::test]
+    fn blocked_registration_allows_ui_actions_and_failure_falls_back_to_polling(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let temp = TempDir::new();
+        let path = temp.path().to_path_buf();
+        let (view, cx) = test_view_entity_at_path(cx, path.clone());
+        let (ready, registered) = oneshot::channel();
+        let (_events, rx) = mpsc::unbounded();
+        cx.update(|_, app| {
+            view.update(app, |view, cx| {
+                view.directory_watcher = Some(DirectoryWatcher {
+                    _stop: None,
+                    _task: watch_after_registration(
+                        path.clone(),
+                        view.directory_watch_generation,
+                        registered,
+                        rx,
+                        cx,
+                    ),
+                });
+            })
+        });
+        cx.run_until_parked();
+
+        fs::write(path.join("recent.txt"), b"data").unwrap();
+        cx.update(|_, app| view.update(app, |view, _| view.set_info_notice("Still responsive")));
+        cx.read_entity(&view, |view, _| assert!(view.operation_notice.is_some()));
+        assert!(!view_has_entry(cx, &view, "recent.txt"));
+
+        ready.send(false).unwrap();
+        cx.run_until_parked();
+        cx.executor().advance_clock(POLL_REFRESH_INTERVAL);
+        cx.run_until_parked();
+        assert!(view_has_entry(cx, &view, "recent.txt"));
+    }
+
+    #[gpui::test]
+    fn superseded_watcher_cannot_refresh_the_same_path(cx: &mut gpui::TestAppContext) {
+        let temp = TempDir::new();
+        let path = temp.path().to_path_buf();
+        let (view, cx) = test_view_entity_at_path(cx, path.clone());
+        let tx = install_test_watcher(cx, &view, path.clone());
+        fs::write(path.join("stale.txt"), b"data").unwrap();
+        cx.update(|_, app| view.update(app, |view, _| view.directory_watch_generation += 1));
+        send_watcher_paths(&tx, vec![path.join("stale.txt")]);
+        cx.run_until_parked();
+        cx.executor().advance_clock(WATCH_REFRESH_DEBOUNCE);
+        cx.run_until_parked();
+        assert!(!view_has_entry(cx, &view, "stale.txt"));
+    }
+
     fn install_test_watcher(
         cx: &mut gpui::VisualTestContext,
         view: &Entity<ExplorerView>,
@@ -369,8 +482,13 @@ mod tests {
         cx.update(|_, app| {
             view.update(app, |view, cx| {
                 view.directory_watcher = Some(DirectoryWatcher {
-                    _watcher: None,
-                    _task: spawn_watcher_task(watched_path, rx, cx),
+                    _stop: None,
+                    _task: spawn_watcher_task(
+                        watched_path,
+                        view.directory_watch_generation,
+                        rx,
+                        cx,
+                    ),
                 });
             });
         });

@@ -653,6 +653,11 @@ pub struct ExternalPaths {
 }
 
 impl ExternalPaths {
+    /// Returns whether both payloads belong to the same native drag session.
+    pub fn is_same_drag(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.native_completion, &other.native_completion)
+    }
+
     /// Create a collection of platform file paths.
     pub fn new(paths: impl IntoIterator<Item = PathBuf>) -> Self {
         Self {

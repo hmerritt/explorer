@@ -184,6 +184,14 @@ impl DirectoryLoadRequest {
         self.load_with(load_entries, Instant::now)
     }
 
+    pub(super) fn load_for_classified_path(self, remote: bool) -> io::Result<Vec<FileEntry>> {
+        if remote {
+            self.load()
+        } else {
+            load_entries(&self.key.path, self.key.visibility)
+        }
+    }
+
     fn load_with(
         mut self,
         loader: impl FnOnce(&Path, EntryVisibility) -> io::Result<Vec<FileEntry>>,

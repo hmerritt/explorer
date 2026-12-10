@@ -491,7 +491,7 @@ impl Inner {
         }
     }
 
-    fn is_owner(&self, selection: ClipboardKind) -> Result<bool> {
+    fn selection_owner(&self, selection: ClipboardKind) -> Result<u32> {
         let current = self
             .server
             .conn
@@ -501,7 +501,11 @@ impl Inner {
             .map_err(into_unknown)?
             .owner;
 
-        Ok(current == self.server.win_id)
+        Ok(current)
+    }
+
+    fn is_owner(&self, selection: ClipboardKind) -> Result<bool> {
+        Ok(self.selection_owner(selection)? == self.server.win_id)
     }
 
     fn query_atom_name(&self, atom: x11rb::protocol::xproto::Atom) -> Result<String> {
@@ -948,6 +952,7 @@ fn serve_requests(context: Arc<Inner>) -> Result<(), Box<dyn std::error::Error>>
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct Clipboard {
     inner: Arc<Inner>,
 }
@@ -1074,6 +1079,24 @@ impl Clipboard {
             format,
         }];
         self.inner.write(data, selection, wait)
+    }
+
+    pub(crate) fn read_snapshot(&self, cached: Option<ClipboardItem>) -> Option<ClipboardItem> {
+        let selection = ClipboardKind::Clipboard;
+        let owner = self.inner.selection_owner(selection).ok()?;
+        if owner == 0 {
+            return None;
+        }
+        let item = if owner == self.inner.server.win_id {
+            cached
+        } else {
+            self.get_any(selection).ok()
+        };
+        if self.inner.selection_owner(selection).ok() == Some(owner) {
+            item
+        } else {
+            None
+        }
     }
 
     pub(crate) fn get_any(&self, selection: ClipboardKind) -> Result<ClipboardItem> {

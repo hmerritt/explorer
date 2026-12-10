@@ -95,6 +95,10 @@ unsafe fn build_classes() {
                 should_handle_reopen as extern "C" fn(&mut Object, Sel, id, bool),
             );
             decl.add_method(
+                sel!(applicationShouldTerminate:),
+                should_terminate as extern "C" fn(&mut Object, Sel, id) -> NSUInteger,
+            );
+            decl.add_method(
                 sel!(applicationWillTerminate:),
                 will_terminate as extern "C" fn(&mut Object, Sel, id),
             );
@@ -168,6 +172,7 @@ pub(crate) struct MacPlatformState {
     reopen: Option<Box<dyn FnMut()>>,
     on_keyboard_layout_change: Option<Box<dyn FnMut()>>,
     quit: Option<Box<dyn FnMut()>>,
+    quit_requested: Option<Rc<dyn Fn() -> bool>>,
     menu_command: Option<Box<dyn FnMut(&dyn Action)>>,
     validate_menu_command: Option<Box<dyn FnMut(&dyn Action) -> bool>>,
     will_open_menu: Option<Box<dyn FnMut()>>,
@@ -209,6 +214,7 @@ impl MacPlatform {
             metadata_pasteboard_type: unsafe { ns_string("zed-metadata") },
             reopen: None,
             quit: None,
+            quit_requested: None,
             menu_command: None,
             validate_menu_command: None,
             will_open_menu: None,
@@ -222,17 +228,17 @@ impl MacPlatform {
         }))
     }
 
-    unsafe fn read_from_pasteboard(&self, pasteboard: *mut Object, kind: id) -> Option<&[u8]> {
+    unsafe fn read_from_pasteboard(pasteboard: id, kind: id) -> Option<Vec<u8>> {
         unsafe {
             let data = pasteboard.dataForType(kind);
             if data == nil {
-                None
-            } else {
-                Some(slice::from_raw_parts(
-                    data.bytes() as *mut u8,
-                    data.length() as usize,
-                ))
+                return None;
             }
+            let length = data.length() as usize;
+            if length == 0 {
+                return Some(Vec::new());
+            }
+            Some(slice::from_raw_parts(data.bytes() as *const u8, length).to_vec())
         }
     }
 
@@ -871,6 +877,10 @@ impl Platform for MacPlatform {
             .detach();
     }
 
+    fn on_quit_requested(&self, callback: Rc<dyn Fn() -> bool>) {
+        self.0.lock().quit_requested = Some(callback);
+    }
+
     fn on_quit(&self, callback: Box<dyn FnMut()>) {
         self.0.lock().quit = Some(callback);
     }
@@ -1108,69 +1118,21 @@ impl Platform for MacPlatform {
     }
 
     fn read_from_clipboard(&self) -> Option<ClipboardItem> {
-        let state = self.0.lock();
-        let pasteboard = state.pasteboard;
+        Self::read_pasteboard(self.0.lock().pasteboard)
+    }
 
-        unsafe {
-            let types: id = pasteboard.types();
-            let string_item = self
-                .read_string_item_from_clipboard(&state, pasteboard, types)
-                .or_else(|| {
-                    let value: id = msg_send![pasteboard, stringForType: ns_string("public.url")];
-                    if value == nil {
-                        None
-                    } else {
-                        Some(ClipboardItem::new_string(
-                            CStr::from_ptr(NSString::UTF8String(value))
-                                .to_string_lossy()
-                                .into_owned(),
-                        ))
-                    }
-                });
-
-            if string_item
-                .as_ref()
-                .is_some_and(|item| item.metadata().is_some())
-            {
-                return string_item;
+    fn read_from_clipboard_async(&self) -> Task<Option<ClipboardItem>> {
+        self.background_executor().spawn(async {
+            unsafe {
+                let pool = NSAutoreleasePool::new(nil);
+                let pasteboard = NSPasteboard::generalPasteboard(nil);
+                let before: NSInteger = msg_send![pasteboard, changeCount];
+                let item = Self::read_pasteboard(pasteboard);
+                let after: NSInteger = msg_send![pasteboard, changeCount];
+                pool.drain();
+                if before == after { item } else { None }
             }
-
-            if let Some(item) = read_files_from_clipboard(pasteboard, types) {
-                return Some(item);
-            }
-
-            let markdown = self
-                .read_utf8_pasteboard_type(pasteboard, types, "net.daringfireball.markdown")
-                .or_else(|| self.read_utf8_pasteboard_type(pasteboard, types, "public.markdown"))
-                .or_else(|| self.read_utf8_pasteboard_type(pasteboard, types, "text/markdown"));
-
-            let mut entries = Vec::new();
-            for format in ImageFormat::iter() {
-                if let Some(item) = try_clipboard_image(pasteboard, format) {
-                    entries.extend(item.into_entries());
-                    break;
-                }
-            }
-
-            if let Some(item) = string_item {
-                entries.extend(item.into_entries());
-            }
-
-            if !entries.is_empty() || markdown.is_some() {
-                let mut item = if entries.is_empty() {
-                    ClipboardItem::new_string(String::new())
-                } else {
-                    ClipboardItem { entries }
-                };
-                if let Some(markdown) = markdown {
-                    item.attach_markdown(markdown);
-                }
-                return Some(item);
-            }
-        }
-
-        // If it didn't contain a string or a supported image type, give up.
-        None
+        })
     }
 
     fn write_credentials(&self, url: &str, username: &str, password: &[u8]) -> Task<Result<()>> {
@@ -1280,12 +1242,73 @@ impl Platform for MacPlatform {
 }
 
 impl MacPlatform {
-    unsafe fn read_string_item_from_clipboard(
-        &self,
-        state: &MacPlatformState,
-        pasteboard: id,
-        types: id,
-    ) -> Option<ClipboardItem> {
+    fn read_pasteboard(pasteboard: id) -> Option<ClipboardItem> {
+        unsafe {
+            let types: id = pasteboard.types();
+            let string_item =
+                Self::read_string_item_from_clipboard(pasteboard, types).or_else(|| {
+                    let value: id = msg_send![pasteboard, stringForType: ns_string("public.url")];
+                    if value == nil {
+                        None
+                    } else {
+                        Some(ClipboardItem::new_string(
+                            CStr::from_ptr(NSString::UTF8String(value))
+                                .to_string_lossy()
+                                .into_owned(),
+                        ))
+                    }
+                });
+
+            if string_item
+                .as_ref()
+                .is_some_and(|item| item.metadata().is_some())
+            {
+                return string_item;
+            }
+
+            if let Some(item) = read_files_from_clipboard(pasteboard, types) {
+                return Some(item);
+            }
+
+            let markdown =
+                Self::read_utf8_pasteboard_type(pasteboard, types, "net.daringfireball.markdown")
+                    .or_else(|| {
+                        Self::read_utf8_pasteboard_type(pasteboard, types, "public.markdown")
+                    })
+                    .or_else(|| {
+                        Self::read_utf8_pasteboard_type(pasteboard, types, "text/markdown")
+                    });
+
+            let mut entries = Vec::new();
+            for format in ImageFormat::iter() {
+                if let Some(item) = try_clipboard_image(pasteboard, format) {
+                    entries.extend(item.into_entries());
+                    break;
+                }
+            }
+
+            if let Some(item) = string_item {
+                entries.extend(item.into_entries());
+            }
+
+            if !entries.is_empty() || markdown.is_some() {
+                let mut item = if entries.is_empty() {
+                    ClipboardItem::new_string(String::new())
+                } else {
+                    ClipboardItem { entries }
+                };
+                if let Some(markdown) = markdown {
+                    item.attach_markdown(markdown);
+                }
+                return Some(item);
+            }
+        }
+
+        // If it didn't contain a string or a supported image type, give up.
+        None
+    }
+
+    unsafe fn read_string_item_from_clipboard(pasteboard: id, types: id) -> Option<ClipboardItem> {
         unsafe {
             let string_type: id = ns_string("public.utf8-plain-text");
 
@@ -1301,16 +1324,15 @@ impl MacPlatform {
             if data.bytes().is_null() {
                 // https://developer.apple.com/documentation/foundation/nsdata/1410616-bytes?language=objc
                 // "If the length of the NSData object is 0, this property returns nil."
-                Some(self.read_string_from_clipboard(state, &[]))
+                Some(Self::read_string_from_clipboard(pasteboard, &[]))
             } else {
                 let bytes = slice::from_raw_parts(data.bytes() as *mut u8, data.length() as usize);
-                Some(self.read_string_from_clipboard(state, bytes))
+                Some(Self::read_string_from_clipboard(pasteboard, bytes))
             }
         }
     }
 
     unsafe fn read_utf8_pasteboard_type(
-        &self,
         pasteboard: id,
         types: id,
         type_name: &str,
@@ -1320,28 +1342,23 @@ impl MacPlatform {
             if !msg_send![types, containsObject: pasteboard_type] {
                 return None;
             }
-            let bytes = self.read_from_pasteboard(pasteboard, pasteboard_type)?;
-            String::from_utf8(bytes.to_vec()).ok()
+            let bytes = Self::read_from_pasteboard(pasteboard, pasteboard_type)?;
+            String::from_utf8(bytes).ok()
         }
     }
 
-    unsafe fn read_string_from_clipboard(
-        &self,
-        state: &MacPlatformState,
-        text_bytes: &[u8],
-    ) -> ClipboardItem {
+    unsafe fn read_string_from_clipboard(pasteboard: id, text_bytes: &[u8]) -> ClipboardItem {
         unsafe {
             let text = String::from_utf8_lossy(text_bytes).to_string();
-            let metadata = self
-                .read_from_pasteboard(state.pasteboard, state.text_hash_pasteboard_type)
+            let metadata = Self::read_from_pasteboard(pasteboard, ns_string("zed-text-hash"))
                 .and_then(|hash_bytes| {
                     let hash_bytes = hash_bytes.try_into().ok()?;
                     let hash = u64::from_be_bytes(hash_bytes);
-                    let metadata = self
-                        .read_from_pasteboard(state.pasteboard, state.metadata_pasteboard_type)?;
+                    let metadata =
+                        Self::read_from_pasteboard(pasteboard, ns_string("zed-metadata"))?;
 
                     if hash == ClipboardString::text_hash(&text) {
-                        String::from_utf8(metadata.to_vec()).ok()
+                        String::from_utf8(metadata).ok()
                     } else {
                         None
                     }
@@ -1626,6 +1643,18 @@ extern "C" fn should_handle_reopen(this: &mut Object, _: Sel, _: id, _: bool) {
         drop(lock);
         callback();
         platform.0.lock().reopen.get_or_insert(callback);
+    }
+}
+
+extern "C" fn should_terminate(this: &mut Object, _: Sel, _: id) -> NSUInteger {
+    const TERMINATE_CANCEL: NSUInteger = 0;
+    const TERMINATE_NOW: NSUInteger = 1;
+    let platform = unsafe { get_mac_platform(this) };
+    let handler = platform.0.lock().quit_requested.clone();
+    if handler.is_none_or(|handler| handler()) {
+        TERMINATE_NOW
+    } else {
+        TERMINATE_CANCEL
     }
 }
 

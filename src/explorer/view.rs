@@ -15,14 +15,14 @@ use std::{
 use std::cell::Cell;
 
 use futures::FutureExt;
-#[cfg(not(test))]
-use futures::StreamExt;
 use gpui::{
     AnyWindowHandle, Context, EventEmitter, FocusHandle, Font, Pixels, Point, Size, Subscription,
     Task, UniformListScrollHandle, Window, point, px, size,
 };
 
-use crate::explorer::sidebar::{SidebarDragIdentity, SidebarSections, sidebar_sections};
+use crate::explorer::sidebar::{
+    SidebarCatalog, SidebarDragIdentity, SidebarSections, sidebar_sections,
+};
 use crate::explorer::{
     address_bar::AddressBarState,
     archive_diagnostics::ArchiveDiagnostics,
@@ -111,6 +111,8 @@ pub struct ExplorerView {
     pub(super) resource_image_leases: RefCell<HashMap<gpui::ImageId, Arc<gpui::RenderImage>>>,
     pub(super) all_entries: Vec<FileEntry>,
     pub(super) directory_load_generation: u64,
+    pub(super) directory_watch_generation: u64,
+    pub(super) clipboard_target_revision: u64,
     pub(super) directory_load_task: Option<Task<()>>,
     pub(super) loading_path: Option<PathBuf>,
     pub(super) hide_live_entries_during_load: bool,
@@ -193,6 +195,7 @@ pub struct ExplorerView {
     pub(super) pending_trash_task: Option<Task<()>>,
     pub(super) pending_deleted_paths: Vec<PathBuf>,
     pub(super) pending_file_conflict: Option<FileConflictBatch>,
+    pub(super) external_drop_hover: super::drag_drop::ExternalDropHover,
     pub(super) pending_drop_task: Option<Task<()>>,
     pub(super) active_file_operation: Option<FileOperationState>,
     pub(super) active_remote_delete: Option<RemoteDeleteState>,
@@ -240,10 +243,8 @@ pub struct ExplorerView {
     pub(super) view_origin: Point<Pixels>,
     pub(super) view_size: Size<Pixels>,
     pub(super) directory_watcher: Option<DirectoryWatcher>,
-    #[allow(dead_code)]
-    pub(super) device_catalog_poll_task: Option<Task<()>>,
-    #[allow(dead_code)]
-    pub(super) portable_hotplug_task: Option<Task<()>>,
+    pub(super) volume_redirect_task: Option<Task<()>>,
+    pub(super) directory_times: (Option<std::time::SystemTime>, Option<std::time::SystemTime>),
     pub(super) sidebar_settings: SidebarSettings,
     pub(super) sidebar_sections: SidebarSections,
     pub(super) sidebar_tree: SidebarTree,
@@ -443,6 +444,43 @@ struct DirectoryLoadState {
 struct DirectoryLoadResult {
     entries: io::Result<Vec<FileEntry>>,
     sidebar_sections: Option<SidebarSections>,
+    directory_facts: Option<DirectoryFacts>,
+}
+
+#[derive(Debug)]
+struct DirectoryFacts {
+    remote: bool,
+    created: Option<std::time::SystemTime>,
+    modified: Option<std::time::SystemTime>,
+}
+
+fn load_directory(path: &Path, request: DirectoryLoadRequest) -> DirectoryLoadResult {
+    let remote = path_is_remote_drive(path);
+    let entries = request.load_for_classified_path(remote);
+    let metadata = if entries.is_ok()
+        && matches!(
+            ExplorerFs::new().classify(path),
+            super::explorer_fs::ExplorerLocation::Local(_)
+        )
+        && !super::trash::is_root(path)
+    {
+        std::fs::metadata(path).ok()
+    } else {
+        None
+    };
+    DirectoryLoadResult {
+        entries,
+        sidebar_sections: None,
+        directory_facts: Some(DirectoryFacts {
+            remote,
+            created: metadata
+                .as_ref()
+                .and_then(|metadata| metadata.created().ok()),
+            modified: metadata
+                .as_ref()
+                .and_then(|metadata| metadata.modified().ok()),
+        }),
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -531,7 +569,7 @@ impl ExplorerView {
         .detach();
     }
 
-    fn start_initial_directory_load(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn start_initial_directory_load(&mut self, cx: &mut Context<Self>) {
         self.reload_async_with_options(
             ReloadMode {
                 cache_policy: crate::explorer::remote_directory_cache::DirectoryLoadPolicy::Cached,
@@ -589,7 +627,7 @@ impl ExplorerView {
         focus_handle: Option<FocusHandle>,
         settings: &ExplorerSettings,
     ) -> Self {
-        let directory_is_remote = path_is_remote_drive(&initial_path);
+        let directory_is_remote = super::remote_fs::is_remote(&initial_path);
         let thumbnail_source_policy = thumbnail_source_policy_for_remote(
             directory_is_remote,
             settings.view.remote_thumbnails,
@@ -608,6 +646,8 @@ impl ExplorerView {
             resource_image_leases: RefCell::new(HashMap::new()),
             all_entries: Vec::new(),
             directory_load_generation: 0,
+            directory_watch_generation: 0,
+            clipboard_target_revision: 0,
             directory_load_task: None,
             loading_path: None,
             hide_live_entries_during_load: false,
@@ -686,6 +726,7 @@ impl ExplorerView {
             pending_trash_task: None,
             pending_deleted_paths: Vec::new(),
             pending_file_conflict: None,
+            external_drop_hover: super::drag_drop::ExternalDropHover::default(),
             pending_drop_task: None,
             active_file_operation: None,
             active_remote_delete: None,
@@ -733,10 +774,14 @@ impl ExplorerView {
             view_origin: point(px(0.0), px(0.0)),
             view_size: size(px(0.0), px(0.0)),
             directory_watcher: None,
-            device_catalog_poll_task: None,
-            portable_hotplug_task: None,
+            volume_redirect_task: None,
+            directory_times: (None, None),
             sidebar_settings: settings.sidebar.clone(),
-            sidebar_sections: sidebar_sections(&settings.sidebar, &filesystem_name),
+            sidebar_sections: if cfg!(test) {
+                sidebar_sections(&settings.sidebar, &filesystem_name)
+            } else {
+                SidebarCatalog::default().sections(&settings.sidebar)
+            },
             sidebar_tree: SidebarTree::default(),
             sidebar_group_view: None,
             shell_shortcut_resolution_generation: 0,
@@ -843,7 +888,7 @@ impl ExplorerView {
 
         if self.is_sidebar_group_view() {
             self.invalidate_recursive_search_cache();
-            self.rebuild_fast_sidebar_sections();
+            self.refresh_sidebar_catalog(cx);
             self.schedule_sidebar_group_capacities(cx);
         } else if visibility_changed {
             self.invalidate_recursive_search_cache();
@@ -874,7 +919,7 @@ impl ExplorerView {
                 self.apply_file_sort_preserving_selection();
             }
             if sidebar_changed || filesystem_name_changed || !folder_size_changed {
-                self.rebuild_fast_sidebar_sections();
+                self.refresh_sidebar_catalog(cx);
             }
         }
         if let Some((columns, sort, mode)) = bin_preferences {
@@ -917,6 +962,9 @@ impl ExplorerView {
     fn reload_inner(&mut self, mode: ReloadMode) {
         let total_started = Instant::now();
         self.cancel_directory_load();
+        self.directory_is_remote = path_is_remote_drive(&self.path);
+        self.thumbnail_source_policy =
+            thumbnail_source_policy_for_remote(self.directory_is_remote, self.remote_thumbnails);
         let selected_paths = self.prepare_directory_reload(mode);
 
         let load_started = Instant::now();
@@ -981,9 +1029,6 @@ impl ExplorerView {
     ) -> Vec<PathBuf> {
         self.sync_trash_view_settings();
         self.cancel_folder_size_task();
-        self.directory_is_remote = path_is_remote_drive(&self.path);
-        self.thumbnail_source_policy =
-            thumbnail_source_policy_for_remote(self.directory_is_remote, self.remote_thumbnails);
         if !mode.preserve_context_menu {
             self.context_menu = None;
         }
@@ -1270,7 +1315,7 @@ impl ExplorerView {
             })
         };
         if mode.rebuild_sidebar {
-            self.rebuild_fast_sidebar_sections();
+            self.refresh_sidebar_catalog(cx);
         }
         let state = DirectoryLoadState {
             path: self.path.clone(),
@@ -1285,12 +1330,9 @@ impl ExplorerView {
             preserve_live_selection,
         };
         let path = state.path.clone();
-        let request = DirectoryLoadRequest::new(
-            &path,
-            self.entry_visibility(),
-            self.directory_is_remote,
-            mode.cache_policy,
-        );
+        let request =
+            DirectoryLoadRequest::new(&path, self.entry_visibility(), true, mode.cache_policy);
+        let load_path = path.clone();
         crate::debug_options::log_nav_timing(
             total_started.elapsed(),
             format_args!("reload.async_start path={path:?} generation={generation}"),
@@ -1304,11 +1346,7 @@ impl ExplorerView {
                 .spawn({
                     async move {
                         let _span = crate::startup_trace::Span::new("directory_load");
-                        let entries = request.load();
-                        DirectoryLoadResult {
-                            entries,
-                            sidebar_sections: None,
-                        }
+                        load_directory(&load_path, request)
                     }
                 })
                 .await;
@@ -1357,7 +1395,7 @@ impl ExplorerView {
             preserve_context_menu: mode.preserve_context_menu,
         });
         if mode.rebuild_sidebar {
-            self.rebuild_fast_sidebar_sections();
+            self.refresh_sidebar_catalog(cx);
         }
         let state = DirectoryLoadState {
             path: self.path.clone(),
@@ -1372,12 +1410,9 @@ impl ExplorerView {
             preserve_live_selection: false,
         };
         let path = state.path.clone();
-        let request = DirectoryLoadRequest::new(
-            &path,
-            self.entry_visibility(),
-            self.directory_is_remote,
-            mode.cache_policy,
-        );
+        let request =
+            DirectoryLoadRequest::new(&path, self.entry_visibility(), true, mode.cache_policy);
+        let load_path = path.clone();
         crate::debug_options::log_nav_timing(
             total_started.elapsed(),
             format_args!("reload.async_start path={path:?} generation={generation}"),
@@ -1389,15 +1424,7 @@ impl ExplorerView {
             let load_started = Instant::now();
             let result = cx
                 .background_executor()
-                .spawn({
-                    async move {
-                        let entries = request.load();
-                        DirectoryLoadResult {
-                            entries,
-                            sidebar_sections: None,
-                        }
-                    }
-                })
+                .spawn(async move { load_directory(&load_path, request) })
                 .await;
             crate::debug_options::log_nav_timing(
                 load_started.elapsed(),
@@ -1435,12 +1462,17 @@ impl ExplorerView {
         self.directory_load_task = Some(task);
     }
 
-    fn rebuild_fast_sidebar_sections(&mut self) {
-        self.replace_sidebar_sections(sidebar_sections(
-            &self.sidebar_settings,
-            &self.filesystem_name,
-        ));
+    fn refresh_sidebar_catalog(&mut self, cx: &mut Context<Self>) {
+        if let Some(catalog) = cx.try_global::<SidebarCatalog>() {
+            self.replace_sidebar_sections(catalog.sections(&self.sidebar_settings));
+        } else if cfg!(test) {
+            self.replace_sidebar_sections(sidebar_sections(
+                &self.sidebar_settings,
+                &self.filesystem_name,
+            ));
+        }
         self.rebuild_active_sidebar_group_items(true);
+        SidebarCatalog::refresh(cx);
     }
 
     fn replace_sidebar_sections(&mut self, sections: SidebarSections) {
@@ -1536,7 +1568,7 @@ impl ExplorerView {
         if self.sidebar_group_view.is_none() {
             return;
         }
-        self.rebuild_fast_sidebar_sections();
+        self.refresh_sidebar_catalog(cx);
         self.schedule_sidebar_group_capacities(cx);
     }
 
@@ -1570,6 +1602,12 @@ impl ExplorerView {
         self.loading_path = None;
         self.hide_live_entries_during_load = false;
 
+        if let Some(facts) = result.directory_facts {
+            self.directory_is_remote = facts.remote;
+            self.thumbnail_source_policy =
+                thumbnail_source_policy_for_remote(facts.remote, self.remote_thumbnails);
+            self.directory_times = (facts.created, facts.modified);
+        }
         if let Some(sidebar_sections) = result.sidebar_sections {
             changed |= self.sidebar_sections != sidebar_sections;
             self.replace_sidebar_sections(sidebar_sections);
@@ -2221,13 +2259,19 @@ impl ExplorerView {
     }
 
     pub(super) fn restart_directory_watcher(&mut self, cx: &mut Context<Self>) -> bool {
+        self.directory_watch_generation = self.directory_watch_generation.wrapping_add(1);
+        let generation = self.directory_watch_generation;
         let started = Instant::now();
         let refresh_driver = ExplorerFs::new().refresh_driver(&self.path);
         self.directory_watcher = match refresh_driver {
-            ExplorerRefreshDriver::Notify => DirectoryWatcher::start(self.path.clone(), cx),
-            ExplorerRefreshDriver::Poll => DirectoryWatcher::start_polling(self.path.clone(), cx),
+            ExplorerRefreshDriver::Notify => {
+                DirectoryWatcher::start(self.path.clone(), generation, cx)
+            }
+            ExplorerRefreshDriver::Poll => {
+                DirectoryWatcher::start_polling(self.path.clone(), generation, cx)
+            }
             ExplorerRefreshDriver::Events => {
-                DirectoryWatcher::start_portable_events(self.path.clone(), cx)
+                DirectoryWatcher::start_portable_events(self.path.clone(), generation, cx)
             }
         };
         let ok = self.directory_watcher.is_some();
@@ -2248,43 +2292,23 @@ impl ExplorerView {
             return;
         }
         self.start_remote_events(cx);
-        #[cfg(test)]
-        let _ = cx;
         #[cfg(not(test))]
         {
-            let poll_task = cx.spawn(async move |this, cx| {
-                loop {
-                    cx.background_executor().timer(Duration::from_secs(2)).await;
-                    let sections = this.update(cx, |explorer, cx| {
-                        explorer.refresh_device_catalog(cx);
-                    });
-                    if sections.is_err() {
-                        break;
-                    }
-                }
-            });
-            self.device_catalog_poll_task = Some(poll_task);
-
-            let hotplug_task = cx.spawn(async move |this, cx| {
-                let Ok(mut events) = mtp_rs::mtp::watch_devices() else {
-                    return;
-                };
-                while events.next().await.is_some() {
-                    if this
-                        .update(cx, |explorer, cx| explorer.refresh_device_catalog(cx))
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-            });
-            self.portable_hotplug_task = Some(hotplug_task);
+            SidebarCatalog::start(cx);
+            self.apply_sidebar_catalog(cx);
+            cx.observe_global::<SidebarCatalog>(|view, cx| view.apply_sidebar_catalog(cx))
+                .detach();
         }
     }
 
-    #[allow(dead_code)]
-    fn refresh_device_catalog(&mut self, cx: &mut Context<Self>) {
-        let sections = sidebar_sections(&self.sidebar_settings, &self.filesystem_name);
+    #[cfg(not(test))]
+    fn apply_sidebar_catalog(&mut self, cx: &mut Context<Self>) {
+        let catalog = cx.global::<SidebarCatalog>();
+        let sections = catalog.sections(&self.sidebar_settings);
+        let disconnected = (!self.is_sidebar_group_view())
+            .then(|| crate::explorer::portable_devices::device_root_for_path(&self.path))
+            .flatten()
+            .filter(|root| catalog.device_disconnected(root));
         if sections != self.sidebar_sections {
             self.replace_sidebar_sections(sections);
             if self.is_sidebar_group_view() {
@@ -2293,20 +2317,7 @@ impl ExplorerView {
             }
             cx.notify();
         }
-
-        if self.is_sidebar_group_view() {
-            return;
-        }
-
-        let Some(root) = crate::explorer::portable_devices::device_root_for_path(&self.path) else {
-            return;
-        };
-        let connected = self
-            .sidebar_sections
-            .drives
-            .iter()
-            .any(|item| item.path == root);
-        if !connected {
+        if let Some(root) = disconnected {
             self.redirect_after_mounted_volume_ejected_with_watcher(&root, cx);
         }
     }
@@ -2965,6 +2976,7 @@ mod tests {
 
     fn test_pending_shell_shortcut(path: &str, target: &str) -> FileEntry {
         FileEntry {
+            regular_file: false,
             path: PathBuf::from(path),
             name: path.to_owned(),
             kind: EntryKind::DirectoryLink(DirectoryLinkKind::ShellShortcut {
@@ -4589,6 +4601,7 @@ mod tests {
                     DirectoryLoadResult {
                         entries: Ok(vec![entry]),
                         sidebar_sections: None,
+                        directory_facts: None,
                     },
                     None,
                     cx,
@@ -4643,6 +4656,7 @@ mod tests {
                     DirectoryLoadResult {
                         entries: Ok(vec![FileEntry::test("new.txt", false, Some(1), None)]),
                         sidebar_sections: None,
+                        directory_facts: None,
                     },
                     None,
                     cx,
@@ -4702,6 +4716,7 @@ mod tests {
                     DirectoryLoadResult {
                         entries: Ok(entries),
                         sidebar_sections: None,
+                        directory_facts: None,
                     },
                     None,
                     cx,
@@ -4782,6 +4797,7 @@ mod tests {
                     DirectoryLoadResult {
                         entries: Ok(vec![FileEntry::test("stale.txt", false, Some(1), None)]),
                         sidebar_sections: None,
+                        directory_facts: None,
                     },
                     None,
                     cx,
@@ -4876,6 +4892,7 @@ mod tests {
                     DirectoryLoadResult {
                         entries: Ok(Vec::new()),
                         sidebar_sections: Some(rebuilt_sidebar.clone()),
+                        directory_facts: None,
                     },
                     None,
                     cx,

@@ -497,8 +497,8 @@ fn load_window_state_from_path(path: &Path) -> Option<StoredWindowState> {
     load_stored_window_state_from_path(path, EXPLORER_WINDOW_STATE_OPTIONS)
 }
 
-#[cfg_attr(test, allow(dead_code))]
-fn save_window_bounds(window_bounds: WindowBounds) {
+#[cfg(not(test))]
+fn save_window_bounds(window_bounds: WindowBounds, cx: &mut App) {
     let Some(state) =
         StoredWindowState::from_window_bounds(window_bounds, EXPLORER_WINDOW_STATE_OPTIONS)
     else {
@@ -508,13 +508,18 @@ fn save_window_bounds(window_bounds: WindowBounds) {
         return;
     };
 
-    let _ = save_window_state_to_path(&path, &state);
+    drop(crate::persistence::save(
+        path,
+        "Unable to save Explorer window state",
+        move |path| save_window_state_to_path(path, &state),
+        cx,
+    ));
 }
 
 #[cfg(not(test))]
 fn observe_explorer_window_bounds(window: &mut Window, cx: &mut Context<Explorer>) {
-    cx.observe_window_bounds(window, |_, window, _| {
-        save_window_bounds(window.window_bounds());
+    cx.observe_window_bounds(window, |_, window, cx| {
+        save_window_bounds(window.window_bounds(), cx);
     })
     .detach();
 }
@@ -780,12 +785,37 @@ fn install_single_instance_server(primary: SingleInstancePrimary, cx: &mut App) 
     cx.set_global(SingleInstanceServer {
         _guard: primary.guard,
     });
+    #[cfg(test)]
     cx.on_app_quit(|cx| {
-        crate::explorer::flush_folder_views(cx);
-        drop(cx.remove_global::<SingleInstanceServer>());
+        if cx.has_global::<SingleInstanceServer>() {
+            drop(cx.remove_global::<SingleInstanceServer>());
+        }
         async {}
     })
     .detach();
+}
+
+fn prepare_application_quit(cx: &App) {
+    cx.prepare_to_quit(finish_application_quit);
+}
+
+async fn finish_application_quit(cx: gpui::AsyncApp) {
+    let folder_views = cx.update(|cx| crate::explorer::flush_folder_views(cx));
+    if let Ok(folder_views) = folder_views {
+        let _ = folder_views.await;
+    }
+    if let Ok(settings) = cx.update(|cx| crate::persistence::finish(cx)) {
+        let _ = settings.await;
+    }
+    let guard = cx.update(|cx| {
+        cx.try_global::<SingleInstanceServer>()?;
+        Some(cx.remove_global::<SingleInstanceServer>())
+    });
+    if let Ok(Some(guard)) = guard {
+        cx.background_executor()
+            .spawn(async move { drop(guard) })
+            .await;
+    }
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -1552,6 +1582,7 @@ fn initialize_application(cx: &mut App, args: Vec<OsString>, write_folder_views:
             $body
         }};
     }
+    crate::persistence::initialize(cx);
     crate::explorer::initialize_folder_views(cx, write_folder_views);
     stage!("fonts", register_embedded_fonts(cx));
     stage!("http_client", crate::http_client::initialize(cx));
@@ -1651,6 +1682,8 @@ pub fn run(args: Vec<OsString>, first_run: bool) {
         if let Some(primary) = single_instance_primary {
             install_single_instance_server(primary, cx);
         }
+
+        prepare_application_quit(cx);
 
         #[cfg(target_os = "macos")]
         start_open_url_request_handler(open_url_requests, cx);
@@ -3249,6 +3282,41 @@ mod tests {
         let replacement = start_single_instance_primary(paths).expect("start replacement primary");
         drop(replacement);
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[gpui::test]
+    async fn quitting_retains_ownership_during_a_parked_write(cx: &mut TestAppContext) {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = single_instance_paths(temp.path());
+        let primary = start_single_instance_primary(paths.clone()).expect("start primary");
+        let (started, writing) = futures::channel::oneshot::channel();
+        let (resume, gate) = std::sync::mpsc::channel();
+        let saved = cx.update(|cx| {
+            crate::persistence::initialize(cx);
+            install_single_instance_server(primary, cx);
+            crate::persistence::save(
+                temp.path().join("settings-test.json"),
+                "Unable to save test settings",
+                move |path| {
+                    started.send(()).unwrap();
+                    gate.recv_timeout(Duration::from_secs(5)).unwrap();
+                    fs::write(path, "latest")
+                },
+                cx,
+            )
+        });
+        // The settings writer is a real thread, independent of GPUI's test clock.
+        cx.executor().allow_parking();
+        writing.await.unwrap();
+        let quitting = cx.spawn(finish_application_quit);
+        cx.run_until_parked();
+        assert!(paths.lock_path.is_file());
+        assert!(paths.endpoint_path.is_file());
+        resume.send(()).unwrap();
+        quitting.await;
+        assert!(!paths.lock_path.exists());
+        assert!(!paths.endpoint_path.exists());
+        saved.await.unwrap().unwrap();
     }
 
     #[test]

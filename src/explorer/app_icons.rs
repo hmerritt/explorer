@@ -2772,6 +2772,7 @@ mod tests {
         let path = location.provider_path();
         let directory = FileEntry::from_provider(path.clone(), "folder".into(), true, None, None);
         let directory_link = FileEntry {
+            regular_file: false,
             path: path.clone(),
             name: "folder".into(),
             kind: crate::explorer::entry::EntryKind::DirectoryLink(

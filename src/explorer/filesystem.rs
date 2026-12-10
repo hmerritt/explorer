@@ -293,6 +293,11 @@ pub(super) fn network_connection_target_for_path(path: &Path) -> Option<NetworkC
         }
     }
 
+    if !path_is_unc(path)
+        && windows_drive_type(path).is_some_and(windows_drive_type_is_explorer_local)
+    {
+        return None;
+    }
     network_connection_target_for_path_from_resources(
         path,
         windows_network_resources(),
