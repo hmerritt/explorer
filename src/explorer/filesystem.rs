@@ -2278,6 +2278,16 @@ pub mod benchmark_support {
 
     pub struct PreparedArchiveExtraction(super::FileOperationJob);
     pub struct PreparedCopyOperation(super::FileOperationJob);
+    pub struct CopyBenchmarkOutcome {
+        summary: super::FileOperationSummary,
+        pub progress_events: usize,
+    }
+
+    impl Drop for CopyBenchmarkOutcome {
+        fn drop(&mut self) {
+            super::cleanup_copy_undo_backups(&self.summary.copy_undo);
+        }
+    }
 
     pub fn load_entries(path: &Path, show_hidden_files: bool) -> Vec<FileEntry> {
         super::load_entries(path, show_hidden_files).expect("load benchmark entries")
@@ -2354,50 +2364,54 @@ pub mod benchmark_support {
         callbacks
     }
 
-    pub fn copy_paths(paths: &[PathBuf], destination: &Path) {
-        let prepared = super::prepare_copy_paths_to_directory(paths, destination)
-            .expect("prepare copy benchmark");
-        let job = match prepared {
+    pub fn copy_paths(
+        paths: &[PathBuf],
+        destination: &Path,
+        verify: bool,
+    ) -> Result<CopyBenchmarkOutcome, String> {
+        execute_prepared_copy(prepare_copy(paths, destination, verify)?)
+    }
+
+    pub fn prepare_copy(
+        paths: &[PathBuf],
+        destination: &Path,
+        verify: bool,
+    ) -> Result<PreparedCopyOperation, String> {
+        let prepared = super::prepare_copy_paths_to_directory_for_paste(paths, destination)?;
+        let mut job = match prepared {
             super::PreparedFileOperation::Ready(job) => job,
             super::PreparedFileOperation::Conflicts(conflicts) => conflicts.into_job(),
         };
-        super::execute_file_operation_with_progress(
-            job,
-            super::ConflictChoice::Replace,
-            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            |_| {},
-        )
-        .expect("execute copy benchmark");
+        job.set_copy_verify(verify);
+        Ok(PreparedCopyOperation(job))
     }
 
-    pub fn prepare_copy(paths: &[PathBuf], destination: &Path) -> PreparedCopyOperation {
-        let prepared = super::prepare_copy_paths_to_directory(paths, destination)
-            .expect("prepare copy benchmark");
-        PreparedCopyOperation(match prepared {
-            super::PreparedFileOperation::Ready(job) => job,
-            super::PreparedFileOperation::Conflicts(conflicts) => conflicts.into_job(),
-        })
-    }
-
-    pub fn execute_prepared_copy(prepared: PreparedCopyOperation) {
-        super::execute_file_operation_with_progress(
+    pub fn execute_prepared_copy(
+        prepared: PreparedCopyOperation,
+    ) -> Result<CopyBenchmarkOutcome, String> {
+        let mut progress_events = 0;
+        let summary = super::execute_file_operation_with_progress(
             prepared.0,
             super::ConflictChoice::Replace,
             std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            |_| {},
+            |_| progress_events += 1,
         )
-        .expect("execute prepared copy benchmark");
+        .map_err(|error| format!("{error:?}"))?;
+        Ok(CopyBenchmarkOutcome {
+            summary,
+            progress_events,
+        })
     }
 
-    pub fn copy_with_cancel_after_progress(paths: &[PathBuf], destination: &Path) -> bool {
-        let prepared = super::prepare_copy_paths_to_directory(paths, destination)
-            .expect("prepare cancellable copy benchmark");
-        let job = match prepared {
-            super::PreparedFileOperation::Ready(job) => job,
-            super::PreparedFileOperation::Conflicts(conflicts) => conflicts.into_job(),
-        };
+    pub fn copy_with_cancel_after_progress(
+        paths: &[PathBuf],
+        destination: &Path,
+        verify: bool,
+    ) -> bool {
+        let job = prepare_copy(paths, destination, verify)
+            .expect("prepare cancellable copy benchmark")
+            .0;
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut requested_cancel = false;
         let result = super::execute_file_operation_with_progress(
@@ -2462,7 +2476,7 @@ pub(super) fn copy_paths_to_directory(
     prepare_copy_paths_to_directory(paths, destination).and_then(run_prepared_file_operation)
 }
 
-#[cfg(any(test, feature = "benchmarks"))]
+#[cfg(test)]
 pub(super) fn prepare_copy_paths_to_directory(
     paths: &[PathBuf],
     destination: &Path,
@@ -3427,7 +3441,7 @@ fn prepare_file_operation(
         steps,
         roots,
         archive_diagnostics: None,
-        copy_verify: true,
+        copy_verify: kind != FileOperationKind::Copy,
     })
 }
 
@@ -8949,38 +8963,63 @@ mod tests {
     }
 
     #[test]
-    fn copy_job_can_disable_final_verification() {
+    fn fresh_copy_defaults_to_no_readback_and_honors_opt_in() {
         let temp = TempDir::new();
         let source = temp.path().join("file.bin");
-        let destination = temp.path().join("destination");
-        fs::create_dir(&destination).expect("create destination");
         let data = vec![19; COPY_BUFFER_SIZE + 128];
         fs::write(&source, &data).expect("create source");
-        let mut job = ready_job(prepare_copy_paths_to_directory(
-            std::slice::from_ref(&source),
-            &destination,
-        ));
-        job.set_copy_verify(false);
-        let mut progress_events = Vec::new();
+        for verify in [None, Some(false), Some(true)] {
+            let destination = temp.path().join(format!("destination-{verify:?}"));
+            fs::create_dir(&destination).expect("create destination");
+            let mut job = ready_job(prepare_copy_paths_to_directory_for_paste(
+                std::slice::from_ref(&source),
+                &destination,
+            ));
+            assert!(!job.copy_verify);
+            let move_job = ready_job(prepare_move_paths_to_directory(
+                std::slice::from_ref(&source),
+                &destination,
+            ));
+            assert!(move_job.copy_verify);
+            if let Some(verify) = verify {
+                job.set_copy_verify(verify);
+            }
+            let mut progress_events = Vec::new();
 
-        execute_file_operation_with_progress(
-            job,
-            ConflictChoice::Replace,
-            Arc::new(AtomicBool::new(false)),
-            Arc::new(AtomicBool::new(false)),
-            |progress| progress_events.push(progress),
-        )
-        .expect("copy without final verification");
+            let copied = destination.join("file.bin");
+            execute_file_operation_with_progress(
+                job,
+                ConflictChoice::Replace,
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicBool::new(false)),
+                |progress| {
+                    if progress.percent() == Some(1.0) {
+                        assert_eq!(progress.phase, FileOperationPhase::Finished);
+                        assert!(copied.is_file());
+                    }
+                    progress_events.push(progress);
+                },
+            )
+            .expect("fresh copy");
 
-        assert_eq!(fs::read(destination.join("file.bin")).unwrap(), data);
-        assert!(
-            progress_events
-                .iter()
-                .all(|progress| progress.phase != FileOperationPhase::Verifying)
-        );
-        let finished = progress_events.last().expect("finished progress");
-        assert_eq!(finished.verified_bytes, 0);
-        assert_eq!(finished.work_total_bytes, data.len() as u64);
+            assert_eq!(fs::read(&copied).unwrap(), data);
+            let verified = verify == Some(true);
+            assert_eq!(
+                progress_events
+                    .iter()
+                    .any(|progress| progress.phase == FileOperationPhase::Verifying),
+                verified,
+            );
+            let finished = progress_events.last().expect("finished progress");
+            assert_eq!(
+                finished.verified_bytes,
+                data.len() as u64 * u64::from(verified)
+            );
+            assert_eq!(
+                finished.work_total_bytes,
+                data.len() as u64 + finished.verified_bytes
+            );
+        }
     }
 
     #[test]

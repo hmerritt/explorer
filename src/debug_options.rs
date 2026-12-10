@@ -282,6 +282,15 @@ pub(crate) fn set_archive_debug_for_benchmark(enabled: bool, verbose: bool) {
 }
 
 #[cfg(feature = "benchmarks")]
+pub(crate) fn set_copy_timings_for_benchmark(enabled: bool) {
+    if enabled {
+        PROCESS_DEBUG_FLAGS.fetch_or(DEBUG_COPY, Ordering::Relaxed);
+    } else {
+        PROCESS_DEBUG_FLAGS.fetch_and(!DEBUG_COPY, Ordering::Relaxed);
+    }
+}
+
+#[cfg(feature = "benchmarks")]
 pub(crate) fn set_copy_fast_for_benchmark(enabled: bool) {
     let mut flags = PROCESS_DEBUG_FLAGS.load(Ordering::Relaxed);
     if enabled {

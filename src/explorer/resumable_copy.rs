@@ -8,7 +8,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use filetime::FileTime;
@@ -35,6 +35,53 @@ const LITERAL_FLUSH_SIZE: usize = RSYNC_CHUNK_SIZE;
 const PARALLEL_COPY_CHUNK_SIZE: usize = 4 * 1024 * 1024;
 const PARALLEL_COPY_PROGRESS_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const PARALLEL_VERIFICATION_MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+#[cfg(feature = "benchmarks")]
+static FRESH_COPY_BUFFER_OVERRIDE: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+#[cfg(feature = "benchmarks")]
+static FRESH_COPY_BATCH_PROGRESS: AtomicBool = AtomicBool::new(false);
+
+#[cfg(feature = "benchmarks")]
+pub fn set_fresh_copy_tuning(buffer_size: Option<usize>, batch_progress: bool) {
+    FRESH_COPY_BUFFER_OVERRIDE.store(buffer_size.unwrap_or(0), Ordering::Relaxed);
+    FRESH_COPY_BATCH_PROGRESS.store(batch_progress, Ordering::Relaxed);
+}
+
+#[derive(Clone, Copy)]
+struct LiteralCopyTuning {
+    buffer_size: usize,
+    batch_progress: bool,
+}
+
+impl LiteralCopyTuning {
+    const STANDARD: Self = Self {
+        buffer_size: RSYNC_IO_BUFFER_SIZE,
+        batch_progress: false,
+    };
+
+    fn fresh(_source_len: u64) -> Self {
+        #[cfg(not(feature = "benchmarks"))]
+        return Self::STANDARD;
+
+        #[cfg(feature = "benchmarks")]
+        {
+            let buffer_size = FRESH_COPY_BUFFER_OVERRIDE
+                .load(Ordering::Relaxed)
+                .max(RSYNC_IO_BUFFER_SIZE);
+            // Avoid paying for a large allocation for each small file in a tree.
+            let buffer_size = buffer_size.min(
+                usize::try_from(_source_len)
+                    .unwrap_or(usize::MAX)
+                    .max(RSYNC_IO_BUFFER_SIZE),
+            );
+            Self {
+                buffer_size,
+                batch_progress: FRESH_COPY_BATCH_PROGRESS.load(Ordering::Relaxed),
+            }
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(super) enum CopyDurability {
@@ -802,17 +849,29 @@ fn write_delta_scratch(
     };
 
     let scan_result = time_copy_stage("writing", scratch, || {
-        scan_source_to_output(
-            source,
-            &signatures,
-            basis_file.as_mut(),
-            &mut output,
-            block_size,
-            cancel,
-            progress,
-            on_progress,
-            &mut stats,
-        )
+        if basis.is_some() {
+            scan_source_to_output(
+                source,
+                &signatures,
+                basis_file.as_mut(),
+                &mut output,
+                block_size,
+                cancel,
+                progress,
+                on_progress,
+                &mut stats,
+            )
+        } else {
+            copy_source_literals_buffered(
+                source,
+                &mut output,
+                cancel,
+                progress,
+                on_progress,
+                &mut stats,
+                LiteralCopyTuning::fresh(source_len),
+            )
+        }
     });
     if let Err(error) = scan_result {
         if options.should_sync() {
@@ -880,7 +939,15 @@ fn scan_source_to_output(
     stats: &mut DeltaCopyStats,
 ) -> io::Result<()> {
     if signatures.is_empty() {
-        return copy_source_literals_buffered(source, output, cancel, progress, on_progress, stats);
+        return copy_source_literals_buffered(
+            source,
+            output,
+            cancel,
+            progress,
+            on_progress,
+            stats,
+            LiteralCopyTuning::STANDARD,
+        );
     }
 
     let mut source = BufferedByteReader::new(File::open(source)?, block_size);
@@ -951,27 +1018,46 @@ fn copy_source_literals_buffered(
     progress: &mut FileOperationProgress,
     on_progress: &mut impl FnMut(FileOperationProgress),
     stats: &mut DeltaCopyStats,
+    tuning: LiteralCopyTuning,
 ) -> io::Result<()> {
     let mut source = File::open(source)?;
-    let mut buffer = vec![0; RSYNC_IO_BUFFER_SIZE];
+    let mut buffer = vec![0; tuning.buffer_size];
+    let mut next_update = None;
+    let mut published_bytes = progress.copied_bytes;
 
-    loop {
+    let result = (|| loop {
         if cancel.load(Ordering::Relaxed) {
-            return Err(cancelled_error());
+            break Err(cancelled_error());
         }
 
         let read = source.read(&mut buffer)?;
         if read == 0 {
-            break;
+            break Ok(());
         }
 
         output.write_all(&buffer[..read])?;
         let written = read as u64;
         stats.literal_bytes = stats.literal_bytes.saturating_add(written);
         progress.add_copied_bytes(written);
+        if !tuning.batch_progress {
+            on_progress(progress.clone());
+            published_bytes = progress.copied_bytes;
+        } else {
+            let now = Instant::now();
+            if next_update.is_none_or(|deadline| now >= deadline) {
+                on_progress(progress.clone());
+                published_bytes = progress.copied_bytes;
+                next_update = Some(now + PARALLEL_COPY_PROGRESS_POLL_INTERVAL);
+            }
+        }
+    })();
+    if progress.copied_bytes != published_bytes {
         on_progress(progress.clone());
     }
-
+    result?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err(cancelled_error());
+    }
     Ok(())
 }
 
@@ -1756,6 +1842,49 @@ mod tests {
     }
 
     #[test]
+    fn batched_literal_copy_publishes_tail_and_keeps_a_prefix_on_cancel() {
+        let temp = TempDir::new();
+        let source = temp.path().join("source");
+        let scratch = temp.path().join("scratch");
+        let data = vec![23; 3 * RSYNC_IO_BUFFER_SIZE + 17];
+        fs::write(&source, &data).unwrap();
+
+        for stop_after_first in [false, true] {
+            let cancel = Arc::new(AtomicBool::new(false));
+            let mut progress = test_progress(data.len() as u64);
+            let mut updates = Vec::new();
+            let result = copy_source_literals_buffered(
+                &source,
+                &mut File::create(&scratch).unwrap(),
+                &cancel,
+                &mut progress,
+                &mut |progress| {
+                    updates.push(progress.copied_bytes);
+                    if stop_after_first {
+                        cancel.store(true, Ordering::Relaxed);
+                    }
+                },
+                &mut DeltaCopyStats::default(),
+                LiteralCopyTuning {
+                    buffer_size: RSYNC_IO_BUFFER_SIZE,
+                    batch_progress: true,
+                },
+            );
+
+            assert_eq!(updates.first(), Some(&(RSYNC_IO_BUFFER_SIZE as u64)));
+            assert!(updates.windows(2).all(|pair| pair[0] < pair[1]));
+            if stop_after_first {
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+                assert_eq!(fs::read(&scratch).unwrap(), data[..RSYNC_IO_BUFFER_SIZE]);
+            } else {
+                result.unwrap();
+                assert_eq!(updates.last(), Some(&(data.len() as u64)));
+                assert_eq!(fs::read(&scratch).unwrap(), data);
+            }
+        }
+    }
+
+    #[test]
     fn rolling_checksum_roll_matches_recomputed_window() {
         let bytes = b"abcdefg";
         let mut rolling = RollingChecksum::new(&bytes[..4]);
@@ -2454,7 +2583,7 @@ mod tests {
         let first_partial_len = fs::metadata(&partial)
             .expect("first partial metadata")
             .len();
-        assert!(first_partial_len > 0);
+        assert!((1..data.len() as u64).contains(&first_partial_len));
 
         let cancel = Arc::new(AtomicBool::new(false));
         let mut progress = test_progress(data.len() as u64);

@@ -1143,7 +1143,9 @@ impl ExplorerView {
             return;
         }
 
-        job.set_copy_verify(self.copy_verify);
+        if let Some(verify) = self.copy_verify {
+            job.set_copy_verify(verify);
+        }
 
         let cancel = Arc::new(AtomicBool::new(false));
         let terminate = Arc::new(AtomicBool::new(false));
@@ -1378,7 +1380,7 @@ impl ExplorerView {
                 Ok(UndoSelection::Clear)
             }
             FileOperationUndo::Move { paths } => {
-                let restored_paths = undo_moved_paths(&paths, self.copy_verify)?;
+                let restored_paths = undo_moved_paths(&paths, self.copy_verify.unwrap_or(true))?;
                 self.remove_cut_paths(&restored_paths);
                 Ok(UndoSelection::Paths(restored_paths))
             }

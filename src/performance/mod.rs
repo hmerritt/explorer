@@ -1,4 +1,5 @@
 //! Opt-in, local performance experiments. None of this module is built into releases.
+mod copy_throughput;
 pub mod fixtures;
 pub mod report;
 mod runner;

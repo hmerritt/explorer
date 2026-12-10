@@ -157,6 +157,7 @@ pub mod benchmark_support {
     pub use super::image_thumbnails::benchmark_support::*;
     pub use super::properties::benchmark_support::*;
     pub use super::recursive_search::benchmark_support::*;
+    pub use super::resumable_copy::set_fresh_copy_tuning;
     pub use super::video_hover_preview::benchmark_support::*;
     pub use super::video_thumbnails::benchmark_support::*;
 

@@ -114,6 +114,12 @@ https://github.com/user-attachments/assets/cf7ca1d4-1609-4270-88e4-0798fad9b38a
 
 Explorer stores settings as JSON and watches the file for changes while the app is running.
 
+Fresh copies skip optional read-back by default. Set `app.copy_verify` to
+`true` to enable it. Existing settings with `copy_verify: true` still enable
+read-back. When the key is omitted, copy-based moves keep their previous
+verification default. Resuming, delta replacement, and rename fallback still
+perform their required checks.
+
 - macOS: `~/.config/explorer/settings.json`
 - Linux: `${XDG_CONFIG_HOME:-~/.config}/explorer/settings.json`
 - Windows: `%USERPROFILE%/.config/explorer/settings.json`
@@ -123,7 +129,6 @@ Minimal example:
 ```json
 {
     "app": {
-        "copy_verify": true,
         "start": "~/Downloads"
     },
     "updater": {

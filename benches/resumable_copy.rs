@@ -1,20 +1,20 @@
 use std::{
     fs,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, Instant},
 };
 
-use criterion::{BatchSize, Criterion, Throughput, criterion_group, criterion_main};
+use criterion::{Bencher, Criterion, Throughput, criterion_group, criterion_main};
 use explorer::benchmark_support::{
     copy_paths, copy_with_cancel_after_progress, set_copy_fast, set_copy_parallelism,
 };
 use filetime::FileTime;
+use tempfile::{Builder, TempDir};
 
 const FIXTURE_VERSION: &str = "resumable-copy-benchmark-v1";
 const LARGE_BYTES: usize = 32 * 1024 * 1024;
 const MANY_SMALL_FILES: usize = 512;
 const SMALL_FILE_BYTES: usize = 4096;
-static OUTPUT_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 struct Fixture {
     root: PathBuf,
@@ -88,14 +88,11 @@ fn deterministic_bytes(len: usize, seed: u8) -> Vec<u8> {
         .collect()
 }
 
-fn fresh_output(root: &Path, name: &str) -> PathBuf {
-    let counter = OUTPUT_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let output = root.join(format!("{name}-{}-{counter}", std::process::id()));
-    if output.exists() {
-        fs::remove_dir_all(&output).expect("remove prior output");
-    }
-    fs::create_dir(&output).expect("create output");
-    output
+fn fresh_output(root: &Path, name: &str) -> TempDir {
+    Builder::new()
+        .prefix(name)
+        .tempdir_in(root)
+        .expect("create sample output")
 }
 
 fn copy_mtime(source: &Path, destination: &Path) {
@@ -107,25 +104,87 @@ fn copy_mtime(source: &Path, destination: &Path) {
     .expect("copy mtime");
 }
 
+fn measure(
+    bencher: &mut Bencher<'_>,
+    source: &Path,
+    verify: bool,
+    setup: impl Fn() -> TempDir,
+    cancel_first: bool,
+) {
+    let source_metadata = fs::metadata(source).expect("fixture metadata");
+    bencher.iter_custom(|iterations| {
+        let mut elapsed = Duration::ZERO;
+        for _ in 0..iterations {
+            let output = setup();
+            let started = Instant::now();
+            if cancel_first {
+                assert!(copy_with_cancel_after_progress(
+                    &[source.to_owned()],
+                    output.path(),
+                    verify,
+                ));
+            }
+            let outcome =
+                copy_paths(&[source.to_owned()], output.path(), verify).expect("benchmark copy");
+            elapsed += started.elapsed();
+
+            let destination = output
+                .path()
+                .join(source.file_name().expect("fixture name"));
+            if source_metadata.is_dir() {
+                assert_eq!(
+                    fs::read_dir(destination)
+                        .expect("inspect copied files")
+                        .count(),
+                    MANY_SMALL_FILES,
+                );
+            } else {
+                assert_eq!(
+                    fs::metadata(destination)
+                        .expect("inspect copied file")
+                        .len(),
+                    source_metadata.len(),
+                );
+            }
+            drop(outcome);
+            output.close().expect("remove sample output");
+        }
+        elapsed
+    });
+}
+
+fn seeded_output(fixture: &Fixture, source: &Path, basis: &Path, match_mtime: bool) -> TempDir {
+    let output = fresh_output(&fixture.root, "basis-");
+    let destination = output
+        .path()
+        .join(source.file_name().expect("fixture name"));
+    fs::copy(basis, &destination).expect("seed basis");
+    if match_mtime {
+        copy_mtime(source, &destination);
+    }
+    output
+}
+
 fn copy_benchmarks(criterion: &mut Criterion) {
     let fixture = Fixture::get();
 
     let mut large = criterion.benchmark_group("resumable_copy/large_file");
     large.throughput(Throughput::Bytes(LARGE_BYTES as u64));
-    for (name, fast) in [("safe", false), ("fast", true)] {
+    for (name, fast, verify) in [
+        ("safe", false, true),
+        ("safe_no_readback", false, false),
+        ("fast", true, false),
+    ] {
         large.bench_function(name, |bencher| {
-            bencher.iter_batched(
-                || {
-                    set_copy_fast(fast);
-                    fresh_output(&fixture.root, name)
-                },
-                |output| {
-                    copy_paths(std::slice::from_ref(&fixture.large), &output);
-                    fs::remove_dir_all(output).expect("remove output");
-                    set_copy_fast(false);
-                },
-                BatchSize::SmallInput,
+            set_copy_fast(fast);
+            measure(
+                bencher,
+                &fixture.large,
+                verify,
+                || fresh_output(&fixture.root, name),
+                false,
             );
+            set_copy_fast(false);
         });
     }
     large.finish();
@@ -134,18 +193,15 @@ fn copy_benchmarks(criterion: &mut Criterion) {
     files.throughput(Throughput::Elements(MANY_SMALL_FILES as u64));
     for (name, parallelism) in [("many_small_1", Some(1)), ("many_small_default", None)] {
         files.bench_function(name, |bencher| {
-            bencher.iter_batched(
-                || {
-                    set_copy_parallelism(parallelism);
-                    fresh_output(&fixture.root, name)
-                },
-                |output| {
-                    copy_paths(std::slice::from_ref(&fixture.many_small), &output);
-                    fs::remove_dir_all(output).expect("remove output");
-                    set_copy_parallelism(None);
-                },
-                BatchSize::SmallInput,
+            set_copy_parallelism(parallelism);
+            measure(
+                bencher,
+                &fixture.many_small,
+                false,
+                || fresh_output(&fixture.root, name),
+                false,
             );
+            set_copy_parallelism(None);
         });
     }
     files.finish();
@@ -153,117 +209,75 @@ fn copy_benchmarks(criterion: &mut Criterion) {
     let mut verify = criterion.benchmark_group("resumable_copy/verify");
     verify.throughput(Throughput::Bytes(LARGE_BYTES as u64));
     verify.bench_function("identical_destination", |bencher| {
-        bencher.iter_batched(
-            || {
-                let output = fresh_output(&fixture.root, "verify-identical-output");
-                let destination = output.join("large.bin");
-                fs::copy(&fixture.large, &destination).expect("seed identical destination");
-                copy_mtime(&fixture.large, &destination);
-                output
-            },
-            |output| {
-                copy_paths(std::slice::from_ref(&fixture.large), &output);
-                fs::remove_dir_all(output).expect("remove output");
-            },
-            BatchSize::SmallInput,
+        measure(
+            bencher,
+            &fixture.large,
+            true,
+            || seeded_output(&fixture, &fixture.large, &fixture.large, true),
+            false,
         );
     });
-    verify.throughput(Throughput::Bytes(LARGE_BYTES as u64));
     verify.bench_function("safe_copy_then_verify", |bencher| {
-        bencher.iter_batched(
-            || {
-                set_copy_fast(false);
-                fresh_output(&fixture.root, "verify-safe-output")
-            },
-            |output| {
-                copy_paths(std::slice::from_ref(&fixture.large), &output);
-                fs::remove_dir_all(output).expect("remove output");
-            },
-            BatchSize::SmallInput,
+        measure(
+            bencher,
+            &fixture.large,
+            true,
+            || fresh_output(&fixture.root, "verify-"),
+            false,
         );
     });
     verify.throughput(Throughput::Bytes(8 * 1024 * 1024));
     verify.bench_function("sparse_mismatch_repair", |bencher| {
-        bencher.iter_batched(
+        measure(
+            bencher,
+            &fixture.same_size_source,
+            true,
             || {
-                let output = fresh_output(&fixture.root, "verify-sparse-output");
-                fs::copy(
+                seeded_output(
+                    &fixture,
+                    &fixture.same_size_source,
                     &fixture.same_size_basis,
-                    output.join("same-size-source.bin"),
+                    false,
                 )
-                .expect("seed sparse mismatch basis");
-                output
             },
-            |output| {
-                copy_paths(std::slice::from_ref(&fixture.same_size_source), &output);
-                fs::remove_dir_all(output).expect("remove output");
-            },
-            BatchSize::SmallInput,
+            false,
         );
     });
     verify.finish();
 
     let mut update = criterion.benchmark_group("resumable_copy/update");
-    update.bench_function("unchanged_quick_skip", |bencher| {
-        bencher.iter_batched(
-            || {
-                let output = fresh_output(&fixture.root, "unchanged-output");
-                let destination = output.join("large.bin");
-                fs::copy(&fixture.large, &destination).expect("seed unchanged destination");
-                copy_mtime(&fixture.large, &destination);
-                output
-            },
-            |output| {
-                copy_paths(std::slice::from_ref(&fixture.large), &output);
-                fs::remove_dir_all(output).expect("remove output");
-            },
-            BatchSize::SmallInput,
-        );
-    });
-    update.bench_function("same_size_delta", |bencher| {
-        bencher.iter_batched(
-            || {
-                let output = fresh_output(&fixture.root, "same-size-output");
-                fs::copy(
-                    &fixture.same_size_basis,
-                    output.join("same-size-source.bin"),
-                )
-                .expect("seed same-size basis");
-                output
-            },
-            |output| {
-                copy_paths(std::slice::from_ref(&fixture.same_size_source), &output);
-                fs::remove_dir_all(output).expect("remove output");
-            },
-            BatchSize::SmallInput,
-        );
-    });
-    update.bench_function("shifted_insert_delta", |bencher| {
-        bencher.iter_batched(
-            || {
-                let output = fresh_output(&fixture.root, "shifted-output");
-                fs::copy(&fixture.shifted_basis, output.join("shifted-source.bin"))
-                    .expect("seed shifted basis");
-                output
-            },
-            |output| {
-                copy_paths(std::slice::from_ref(&fixture.shifted_source), &output);
-                fs::remove_dir_all(output).expect("remove output");
-            },
-            BatchSize::SmallInput,
-        );
-    });
+    for (name, source, basis, match_mtime) in [
+        ("unchanged_quick_skip", &fixture.large, &fixture.large, true),
+        (
+            "same_size_delta",
+            &fixture.same_size_source,
+            &fixture.same_size_basis,
+            false,
+        ),
+        (
+            "shifted_insert_delta",
+            &fixture.shifted_source,
+            &fixture.shifted_basis,
+            false,
+        ),
+    ] {
+        update.bench_function(name, |bencher| {
+            measure(
+                bencher,
+                source,
+                false,
+                || seeded_output(&fixture, source, basis, match_mtime),
+                false,
+            );
+        });
+    }
     update.bench_function("cancel_resume", |bencher| {
-        bencher.iter_batched(
-            || fresh_output(&fixture.root, "cancel-output"),
-            |output| {
-                let cancelled =
-                    copy_with_cancel_after_progress(std::slice::from_ref(&fixture.large), &output);
-                assert!(cancelled);
-                copy_paths(std::slice::from_ref(&fixture.large), &output);
-                fs::remove_dir_all(output).expect("remove output");
-            },
-            BatchSize::SmallInput,
+        measure(
+            bencher,
+            &fixture.large,
+            false,
+            || fresh_output(&fixture.root, "resume-"),
+            true,
         );
     });
     update.finish();

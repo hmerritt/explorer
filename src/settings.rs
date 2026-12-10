@@ -288,12 +288,17 @@ impl Serialize for SerializableAppSettings<'_> {
     where
         S: Serializer,
     {
-        let mut map = serializer.serialize_map(Some(6))?;
+        let mut map = serializer.serialize_map(Some(
+            4 + usize::from(cfg!(target_os = "windows"))
+                + usize::from(self.settings.copy_verify.is_some()),
+        ))?;
         map.serialize_entry(
             "cache_cleanup_interval_days",
             &self.settings.cache_cleanup_interval_days,
         )?;
-        map.serialize_entry("copy_verify", &self.settings.copy_verify)?;
+        if let Some(verify) = self.settings.copy_verify {
+            map.serialize_entry("copy_verify", &verify)?;
+        }
         map.serialize_entry("new_window_behaviour", &self.settings.new_window_behaviour)?;
         #[cfg(target_os = "windows")]
         map.serialize_entry("tray", &self.settings.tray)?;
@@ -819,8 +824,8 @@ pub struct AppSettings {
         deserialize_with = "deserialize_cache_cleanup_interval_days"
     )]
     pub cache_cleanup_interval_days: u32,
-    #[serde(default = "default_copy_verify")]
-    pub copy_verify: bool,
+    #[serde(default, deserialize_with = "deserialize_copy_verify")]
+    pub copy_verify: Option<bool>,
     #[serde(default)]
     pub new_window_behaviour: NewWindowBehaviour,
     /// Keep Explorer available from the Windows notification area after its windows close.
@@ -843,6 +848,12 @@ impl Serialize for AppSettings {
     {
         SerializableAppSettings::with_slash(self, AddressSlash::Forward).serialize(serializer)
     }
+}
+
+fn deserialize_copy_verify<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<bool>, D::Error> {
+    bool::deserialize(deserializer).map(Some)
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
@@ -1268,7 +1279,7 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             cache_cleanup_interval_days: DEFAULT_CACHE_CLEANUP_INTERVAL_DAYS,
-            copy_verify: default_copy_verify(),
+            copy_verify: None,
             new_window_behaviour: NewWindowBehaviour::Focus,
             #[cfg(target_os = "windows")]
             tray: default_tray_enabled(),
@@ -2845,10 +2856,6 @@ fn default_cache_cleanup_interval_days() -> u32 {
     DEFAULT_CACHE_CLEANUP_INTERVAL_DAYS
 }
 
-fn default_copy_verify() -> bool {
-    true
-}
-
 fn default_ytdlp_options() -> Vec<String> {
     vec!["-S".to_owned(), "ext:mp4".to_owned()]
 }
@@ -3515,7 +3522,7 @@ mod tests {
         );
         assert_eq!(settings.view.file_columns.name_width, None);
         assert_eq!(settings.app.start, default_app_start_path());
-        assert!(settings.app.copy_verify);
+        assert_eq!(settings.app.copy_verify, None);
         assert_eq!(settings.app.new_window_behaviour, NewWindowBehaviour::Focus);
         assert_eq!(settings.app.ytdlp_options, ["-S", "ext:mp4"]);
         assert_eq!(
@@ -4007,21 +4014,20 @@ mod tests {
 
     #[test]
     fn app_copy_verify_deserializes_defaults_and_round_trips() {
-        let settings: ExplorerSettings =
-            serde_json::from_str(r#"{"app":{}}"#).expect("deserialize default app settings");
-        assert!(settings.app.copy_verify);
-
-        let settings: ExplorerSettings = serde_json::from_str(r#"{"app":{"copy_verify":true}}"#)
-            .expect("deserialize enabled copy verification");
-        assert!(settings.app.copy_verify);
-
-        let settings: ExplorerSettings = serde_json::from_str(r#"{"app":{"copy_verify":false}}"#)
-            .expect("deserialize disabled copy verification");
-        assert!(!settings.app.copy_verify);
-        assert_eq!(
-            serde_json::to_value(&settings).expect("serialize disabled copy verification")["app"]["copy_verify"],
-            false
-        );
+        for (input, expected) in [
+            (r#"{"app":{}}"#, None),
+            (r#"{"app":{"copy_verify":true}}"#, Some(true)),
+            (r#"{"app":{"copy_verify":false}}"#, Some(false)),
+        ] {
+            let settings: ExplorerSettings = serde_json::from_str(input).expect("read app settings");
+            assert_eq!(settings.app.copy_verify, expected);
+            let serialized = serde_json::to_value(&settings).expect("write app settings");
+            assert_eq!(
+                serialized["app"].get("copy_verify"),
+                expected.map(Value::Bool).as_ref(),
+            );
+        }
+        assert!(serde_json::from_str::<ExplorerSettings>(r#"{"app":{"copy_verify":null}}"#).is_err());
     }
 
     #[test]
@@ -4733,7 +4739,7 @@ mod tests {
             ))
         );
         assert_eq!(document["app"]["new_window_behaviour"], "focus");
-        assert_eq!(document["app"]["copy_verify"], true);
+        assert!(document["app"].get("copy_verify").is_none());
         assert_eq!(
             document["app"]["ytdlp_options"],
             serde_json::json!(["-S", "ext:mp4"])

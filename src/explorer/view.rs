@@ -216,7 +216,7 @@ pub struct ExplorerView {
     pub(super) date_format: String,
     pub(super) filesystem_name: String,
     pub(super) font: Font,
-    pub(super) copy_verify: bool,
+    pub(super) copy_verify: Option<bool>,
     pub(super) show_dotfiles: bool,
     pub(super) show_hidden_files: bool,
     pub(super) show_file_name_extensions: bool,
@@ -3528,7 +3528,7 @@ mod tests {
                 view.apply_settings(
                     &ExplorerSettings {
                         app: crate::settings::AppSettings {
-                            copy_verify: false,
+                            copy_verify: Some(false),
                             ..crate::settings::AppSettings::default()
                         },
                         ..ExplorerSettings::default()
@@ -3539,7 +3539,7 @@ mod tests {
         });
 
         cx.read_entity(&view, |view, _| {
-            assert!(!view.copy_verify);
+            assert_eq!(view.copy_verify, Some(false));
         });
     }
 

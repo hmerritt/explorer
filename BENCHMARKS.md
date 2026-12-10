@@ -363,7 +363,158 @@ The properties benchmark creates a deterministic large directory fixture under
 
 The resumable-copy benchmark creates deterministic large-file, many-small-file,
 same-size edit, shifted insert, and cancel/resume fixtures under
-`target/resumable-copy-benchmark-v1`.
+`target/resumable-copy-benchmark-v1`. Fixture setup, destination checks, undo
+backup removal, and output deletion are outside the timed intervals. Each case
+sets optional read-back explicitly.
+
+## Local copy throughput
+
+Use the `copy-throughput` subcommand for storage comparisons. Pass existing,
+writable directories on the source and destination volumes. The runner generates
+a 4 GiB file, a nested tree of 10,000 4 KiB files, and a mixed tree of 128 files
+between 4 KiB and 16 MiB. It creates and removes its own scratch directories
+and needs free space for one source and one destination of the largest case.
+
+```powershell
+cargo build --locked --release --features benchmarks --bin explorer-bench
+target/release/explorer-bench copy-throughput --source-root C:/scratch --destination-root D:/scratch > copy-cross-drive.json
+target/release/explorer-bench copy-throughput --source-root C:/scratch --destination-root D:/scratch --case large --buffer-kib 1024 --compare-buffer-kib 32 > copy-buffer-comparison.json
+target/release/explorer-bench copy-throughput --source-root C:/scratch --destination-root C:/scratch --case large --buffer-kib 256 --app-only > copy-buffer-256.json
+target/release/explorer-bench copy-throughput --source-root C:/scratch --destination-root C:/scratch --case large --diagnostics 2> copy-stages.log
+cargo bench --locked --features benchmarks --bench resumable_copy -- --test
+```
+
+The benchmark times paste planning and execution through destination
+finalization. Explorer uses normal durability with optional read-back disabled.
+On Windows it alternates Explorer with a headless Shell copy through
+`IFileOperation` and checks for aborted operations. Each engine makes one
+warm-up copy and seven measured copies per workload by default. JSON includes
+each duration, median MiB/s and files/s for measured copies, scratch paths, and
+experiment settings. OS filesystem caching is managed by the host. Compare
+reports from the same machine, drive pair, and build profile. Output shape is
+checked outside each timed interval. The runner measures the file operation
+and counts progress callbacks. A separate Ctrl+C and Ctrl+V check includes the
+window and clipboard path.
+[Windows Shell API documentation](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-ifileoperation-performoperations)
+
+Use `--case large|small|mixed` for a single workload and `--samples N` to change
+the sample count. Use `--buffer-kib 32|256|1024|4096`, `--batch-progress`, or
+`--workers 1|4|8` to sweep one variable while holding the others fixed.
+`--compare-buffer-kib` adds an Explorer control to each round on the same
+fixture, using the requested buffer size. This helps compare buffer sizes
+when drive throughput varies from run to run. Add `--compare-unbatched` with
+`--batch-progress` to compare batched and unbatched progress in the same run.
+`--diagnostics` enables the existing stage logs for one Explorer copy per
+selected workload. Keep diagnostics off when collecting throughput numbers.
+
+### Windows measurements, 2026-12-10
+
+The test host ran Windows build 26300 with NTFS on two NVMe drives (C: and D:)
+and a SATA hard drive (H:). The pre-change baseline used the standard release
+build, with optional read-back disabled for comparison. The buffer trials
+used an optimized build with ThinLTO and compared settings within that build.
+Each baseline median uses seven samples after one warm-up. Raw reports for
+this run are under `target/copy-throughput-runs`. The baseline files start
+with `baseline-nvme-` and `baseline-hdd-mixed`. The interleaved trials start
+with `paired-` and `combined-`, and the desktop recordings are in
+`ui-both.json`.
+
+| Baseline workload | Explorer | Windows Shell |
+| --- | ---: | ---: |
+| C: → C:, 4 GiB | 728 MiB/s | 3,221 MiB/s |
+| C: → C:, small tree | 571 files/s | 314 files/s |
+| C: → C:, mixed tree | 870 MiB/s | 981 MiB/s |
+| C: → D:, 4 GiB | 274 MiB/s | 515 MiB/s |
+| C: → D:, small tree | 1,125 files/s | 278 files/s |
+| C: → D:, mixed tree | 1,755 MiB/s | 845 MiB/s |
+| H: → H:, mixed tree | 52 MiB/s | 1,192 MiB/s |
+
+In three-sample buffer screens, C: → C: measured 446, 542, 652, and
+681 MiB/s at 32 KiB, 256 KiB, 1 MiB, and 4 MiB. D: → D: measured
+144, 275, 264, and 304 MiB/s at the same settings. On C:, batching progress
+with the 32 KiB buffer reduced callback counts from 131,082 to about 90
+and measured 589 MiB/s in a separate run.
+
+The HDD mixed-tree worker sweep measured 44, 46, 48, and 48 MiB/s at
+1, 4, 8, and the host's default 16 workers. The application keeps its existing
+worker policy.
+
+Follow-up runs rotated the candidate and unbatched 32 KiB control through the
+same fixture, with a Shell reference where shown. The individual 256 KiB and
+4 MiB buffer screens, the HDD runs, and the first combined screen had three
+measured samples per engine. Other rows had seven. Changes compare median
+throughput.
+
+| Interleaved workload | Candidate | Candidate MiB/s | Control MiB/s | Shell MiB/s | Change |
+| --- | --- | ---: | ---: | ---: | ---: |
+| C: → C:, 4 GiB | 256 KiB | 563 | 546 | — | +3% |
+| C: → C:, 4 GiB | 1 MiB | 605 | 713 | 2,885 | −15% |
+| C: → C:, 4 GiB | 4 MiB | 745 | 693 | — | +8% |
+| C: → D:, 4 GiB | 1 MiB | 441 | 374 | 358 | +18% |
+| C: → C:, mixed tree | 1 MiB | 687 | 760 | 948 | −10% |
+| C: → D:, mixed tree | 1 MiB | 799 | 795 | 971 | +1% |
+| H: → H:, mixed tree | 1 MiB | 37 | 49 | — | −24% |
+| C: → C:, 4 GiB | 32 KiB with batching | 959 | 887 | 3,965 | +8% |
+| C: → C:, 4 GiB | 4 MiB with batching, three-sample screen | 780 | 704 | — | +11% |
+| C: → C:, 4 GiB | 4 MiB with batching, repeat | 955 | 904 | — | +6% |
+| C: → D:, 4 GiB | 4 MiB with batching | 796 | 690 | — | +15% |
+| C: → C:, mixed tree | 4 MiB with batching | 732 | 727 | — | +1% |
+| H: → H:, mixed tree | 4 MiB with batching | 38 | 47 | — | −20% |
+
+The 1 MiB trial won five of seven large-file rounds on each NVMe drive pair.
+Timing spread was large enough to reverse the same-drive median, and the
+mixed-tree results fell on both the same-drive NVMe and HDD. The paired
+256 KiB and 4 MiB trials fell short of the 10% improvement threshold.
+Batching alone reduced the median 4 GiB callback count from 131,082 to 87.
+
+The application ships the new optional read-back default and retains its 32 KiB
+buffer, progress cadence, and worker policy. The combined change fell below
+the threshold in the same-drive repeat and slowed the HDD mixed tree in all
+three measured pairs. In a 30-sample Criterion comparison on C: with normal
+durability, the 32 MiB fresh-copy estimate rose from 532 MiB/s with read-back
+to 635 MiB/s without it, a 19% throughput increase. The Windows Shell
+comparisons disable optional Explorer read-back.
+
+The 90% large-file target was missed on C: → C:. The final-settings controls
+measured 887 MiB/s against 3,965 MiB/s from Shell, or 22% of Shell throughput.
+On C: → D:, the control measured 374 MiB/s against 358 MiB/s from Shell in the
+interleaved buffer trial. The pre-change trial on those drives measured 53% of
+Shell throughput with the same verification and buffer settings, showing
+substantial run-to-run variation on that route.
+
+Stage diagnostics on C: measured 3.20 s writing and 4.95 s flushing at
+32 KiB, compared with 2.25 s writing and 4.94 s flushing at 256 KiB.
+The cross-drive 32 KiB diagnostic measured 2.07 s writing and 6.05 s
+flushing. Setting the final length took 66–91 ms across all three
+samples. Metadata and the final rename took under 2 ms combined in each
+sample. Explorer waits for its durability flush before publishing the
+destination file.
+
+#### Desktop comparison
+
+Actual Ctrl+C and Ctrl+V copied the 4 GiB fixture in Windows Explorer and
+Explorer. All four outputs matched the source SHA-256. Each timing is one
+interactive paste through destination publication, measured during the wider
+benchmark session.
+
+| Drive pair | Explorer | Windows Explorer |
+| --- | ---: | ---: |
+| C: → C: | 8.96 s | 2.55 s |
+| C: → D: | 63.10 s | 16.16 s |
+
+#### Validation
+
+- Windows `cargo test --locked --all-targets` passed 2,476 tests with six
+  ignored. Coverage includes omitted and explicit settings, fresh copy
+  read-back, cancel/resume, replacement and undo, cross-volume moves, and
+  progress reaching 100% after publication. Correctness tests check bytes
+  independently of throughput runs. All 12 Criterion smoke cases passed.
+- Ubuntu 24.04 under WSL passed 102 copy-related library tests with the
+  benchmark feature enabled. Linux desktop and throughput checks were outside
+  this run.
+- The macOS ARM64 cross-check got past the native C dependencies with Zig.
+  It stopped at `gpui_media`, which generates its macOS SDK bindings on a
+  macOS build host. macOS runtime validation remains outstanding.
 
 ## Archive extraction
 
