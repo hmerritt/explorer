@@ -4,7 +4,7 @@ use std::{
     ffi::OsString,
     fs,
     ops::{Deref, DerefMut, Range},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     rc::Rc,
 };
 
@@ -46,6 +46,7 @@ pub(super) struct AddressBarState {
     pub(super) focus_handle: Option<FocusHandle>,
     pub(super) focus_out: Option<Subscription>,
     pub(super) suggestions: Vec<AddressBarSuggestion>,
+    suggestions_for_exact_folder: bool,
     suggestion_worker: Option<AddressSuggestionWorker>,
     revision: u64,
     commit_task: Option<gpui::Task<()>>,
@@ -62,6 +63,12 @@ struct AddressSuggestionRequest {
     visibility: super::filesystem::EntryVisibility,
     group_view: bool,
     revision: u64,
+}
+
+#[derive(Default)]
+struct AddressSuggestionResults {
+    rows: Vec<AddressBarSuggestion>,
+    exact_folder: bool,
 }
 
 struct AddressSuggestionWorker {
@@ -87,7 +94,7 @@ impl AddressSuggestionWorker {
         scan: impl Fn(AddressSuggestionRequest) -> Fut + 'static,
     ) -> Self
     where
-        Fut: Future<Output = Vec<AddressBarSuggestion>> + Send + 'static,
+        Fut: Future<Output = AddressSuggestionResults> + Send + 'static,
     {
         let (wake, mut requests) = mpsc::channel(0);
         let pending = Rc::new(Cell::new(None::<AddressSuggestionRequest>));
@@ -132,6 +139,7 @@ impl AddressBarState {
             focus_handle,
             focus_out: None,
             suggestions: Vec::new(),
+            suggestions_for_exact_folder: false,
             suggestion_worker: None,
             revision: 0,
             commit_task: None,
@@ -143,17 +151,23 @@ impl AddressBarState {
         }
     }
 
-    fn set_suggestions(&mut self, suggestions: Vec<AddressBarSuggestion>) {
-        self.suggestions = suggestions;
-        if self
+    fn set_suggestions(&mut self, results: AddressSuggestionResults) {
+        self.highlighted_suggestion = self
             .highlighted_suggestion
-            .is_some_and(|index| index >= self.suggestions.len())
+            .and_then(|index| self.suggestions.get(index))
+            .and_then(|highlighted| {
+                results
+                    .rows
+                    .iter()
+                    .position(|row| row.path == highlighted.path)
+            });
+        if self.highlighted_suggestion.is_none()
+            && !(self.suggestions_for_exact_folder && results.exact_folder)
         {
-            self.highlighted_suggestion = None;
-        }
-        if self.highlighted_suggestion.is_none() {
             self.suggestions_scroll_top = 0.0;
         }
+        self.suggestions = results.rows;
+        self.suggestions_for_exact_folder = results.exact_folder;
         self.clamp_suggestions_scroll();
     }
 
@@ -362,7 +376,7 @@ impl ExplorerView {
     ) {
         if let Some(path) = self.highlighted_address_suggestion_path() {
             self.navigate_to_address_suggestion_inline(path, cx);
-        } else {
+        } else if !self.toggle_address_trailing_separator() {
             self.move_address_cursor_right();
         }
         cx.stop_propagation();
@@ -666,7 +680,7 @@ impl ExplorerView {
             if let Some(worker) = &address.suggestion_worker {
                 worker.pending.set(None);
             }
-            address.set_suggestions(Vec::new());
+            address.set_suggestions(AddressSuggestionResults::default());
         }
     }
 
@@ -719,7 +733,7 @@ impl ExplorerView {
         let accepted = address
             .accepted_suggestion_path
             .clone()
-            .filter(|path| self.address_text_for_path(path) == text);
+            .filter(|path| matches_address_path(&text, &self.address_text_for_path(path)));
         let current_path = self.path.clone();
         let revision = address.revision;
         let task = cx.spawn_in(window, async move |this, cx| {
@@ -775,16 +789,16 @@ impl ExplorerView {
 
     fn navigate_to_address_suggestion_inline(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         let address_text = self.address_text_for_path(&path);
-        self.navigate_to_directory_with_watcher(path.clone(), HistoryMode::Record, cx);
         if let Some(address) = self.active_address_bar.as_mut() {
             address.content = address_text;
             address.selected_range = address.content.len()..address.content.len();
             address.selection_reversed = false;
             address.marked_range = None;
             address.reset_history();
-            address.highlighted_suggestion = None;
-            self.refresh_address_suggestions();
         }
+        self.invalidate_address_resolution();
+        // Windows may apply the destination after a background network check.
+        self.navigate_to_directory_with_watcher(path, HistoryMode::Record, cx);
     }
 
     fn move_address_cursor_left(&mut self) {
@@ -809,6 +823,36 @@ impl ExplorerView {
         }
     }
 
+    fn toggle_address_trailing_separator(&mut self) -> bool {
+        let Some(address) = self.active_address_bar.as_mut().filter(|address| {
+            address.selected_range.is_empty()
+                && address.cursor_offset() == address.content.len()
+                && address.marked_range.is_none()
+        }) else {
+            return false;
+        };
+        #[cfg(windows)]
+        let default_slash = self.address_slash;
+        #[cfg(not(windows))]
+        let default_slash = AddressSlash::Forward;
+
+        let Some((range, replacement)) =
+            address_separator_edit(&address.content, &self.path, default_slash)
+        else {
+            return false;
+        };
+        replace_address_text(
+            address,
+            Some(range),
+            replacement,
+            EditableTextEditKind::Replacement,
+        );
+        let end = address.content.len();
+        address.move_to(end);
+        self.refresh_address_suggestions_with_retention(true);
+        true
+    }
+
     fn finish_address_navigation(
         &mut self,
         path: PathBuf,
@@ -828,7 +872,7 @@ impl ExplorerView {
         let address = self.active_address_bar.as_ref()?;
         // Preserve a local completion's destination when editing from a remote location.
         let result = if let Some(path) = address.accepted_suggestion_path.as_ref()
-            && self.address_text_for_path(path) == address.content
+            && matches_address_path(&address.content, &self.address_text_for_path(path))
         {
             resolve_local_address_path(path.clone())
         } else {
@@ -1028,6 +1072,19 @@ impl ExplorerView {
     }
 
     fn refresh_address_suggestions(&mut self) {
+        self.refresh_address_suggestions_with_retention(false);
+    }
+
+    pub(super) fn refresh_address_suggestions_after_navigation(&mut self, cx: &mut Context<Self>) {
+        if let Some(address) = self.active_address_bar.as_mut() {
+            if address.suggestion_worker.is_some() {
+                address.suggestion_worker = Some(AddressSuggestionWorker::start(cx));
+            }
+            self.refresh_address_suggestions();
+        }
+    }
+
+    fn refresh_address_suggestions_with_retention(&mut self, keep_exact_folder_rows: bool) {
         let current_path = self.path.clone();
         let visibility = self.entry_visibility();
         let sidebar_group_view = self.is_sidebar_group_view();
@@ -1036,6 +1093,9 @@ impl ExplorerView {
             address.commit_task = None;
             let text = address.content.clone();
             let revision = address.revision;
+            if !(keep_exact_folder_rows && address.suggestions_for_exact_folder) {
+                address.set_suggestions(AddressSuggestionResults::default());
+            }
             if let Some(worker) = address.suggestion_worker.as_mut() {
                 worker.pending.set(Some(AddressSuggestionRequest {
                     text,
@@ -1045,7 +1105,6 @@ impl ExplorerView {
                     revision,
                 }));
                 let _ = worker.wake.try_send(());
-                address.set_suggestions(Vec::new());
             } else if cfg!(test) {
                 address.set_suggestions(active_location_address_suggestions(
                     &text,
@@ -1111,9 +1170,7 @@ pub(super) fn resolve_shortcut_path(
     let path = expand_address_home_with(&cleaned, &mut env_var)?.unwrap_or_else(|| {
         PathBuf::from(expand_address_environment_variables_with(&cleaned, env_var))
     });
-    if !path.is_absolute()
-        && matches!(path.components().next(), Some(std::path::Component::Prefix(_)))
-    {
+    if !path.is_absolute() && matches!(path.components().next(), Some(Component::Prefix(_))) {
         return Err("Enter a full path to the item.".into());
     }
     std::path::absolute(directory.join(path)).map_err(|error| error.to_string())
@@ -1156,7 +1213,7 @@ fn resolve_address_input_with_env(
     }
 
     if crate::explorer::archive_fs::display_address(current_path)
-        .is_some_and(|address| address == cleaned)
+        .is_some_and(|address| matches_address_path(&cleaned, &address))
     {
         return Ok(current_path.to_path_buf());
     }
@@ -1263,12 +1320,13 @@ fn explorer_visible_address_path(path: PathBuf) -> PathBuf {
     path
 }
 
+#[cfg(test)]
 pub(super) fn folder_suggestions_for_input(
     input: &str,
     current_path: &Path,
     visibility: impl Into<crate::explorer::filesystem::EntryVisibility>,
 ) -> Vec<AddressBarSuggestion> {
-    folder_suggestions_for_input_with_env(input, current_path, visibility, |name| env::var_os(name))
+    scan_address_suggestions(input, current_path, visibility, |name| env::var_os(name)).rows
 }
 
 fn active_location_address_suggestions(
@@ -1276,49 +1334,45 @@ fn active_location_address_suggestions(
     current_path: &Path,
     visibility: impl Into<crate::explorer::filesystem::EntryVisibility>,
     sidebar_group_view: bool,
-) -> Vec<AddressBarSuggestion> {
+) -> AddressSuggestionResults {
     if sidebar_group_view && input.trim().is_empty() {
-        Vec::new()
+        AddressSuggestionResults::default()
     } else {
-        folder_suggestions_for_input(input, current_path, visibility)
+        scan_address_suggestions(input, current_path, visibility, |name| env::var_os(name))
     }
 }
 
-fn folder_suggestions_for_input_with_env(
+fn scan_address_suggestions(
     input: &str,
     current_path: &Path,
     visibility: impl Into<crate::explorer::filesystem::EntryVisibility>,
     mut env_var: impl FnMut(&str) -> Option<OsString>,
-) -> Vec<AddressBarSuggestion> {
+) -> AddressSuggestionResults {
     let cleaned = cleaned_address_input(input);
     let home_path = match expand_address_home_with(&cleaned, &mut env_var) {
         Ok(path) => path,
-        Err(_) => return Vec::new(),
+        Err(_) => return AddressSuggestionResults::default(),
     };
     if home_path.is_none()
         && (cleaned.starts_with("sftp://")
             || super::remote_fs::is_remote(current_path)
             || crate::explorer::portable_devices::is_portable_path(current_path))
     {
-        return Vec::new();
+        return AddressSuggestionResults::default();
     }
     let visibility = visibility.into();
     let expanded = home_path
         .map(PathBuf::into_os_string)
         .unwrap_or_else(|| expand_address_environment_variables_with(&cleaned, env_var));
-    let (parent, prefix) = suggestion_parent_and_prefix(
+    let (parent, prefix, exact_folder) = suggestion_parent_and_prefix(
         Path::new(&expanded),
         cleaned == "~" || has_trailing_separator(&cleaned),
         current_path,
     );
 
-    if !parent.is_dir() {
-        return Vec::new();
-    }
-
     let prefix_lower = prefix.to_lowercase();
     let Ok(entries) = fs::read_dir(&parent) else {
-        return Vec::new();
+        return AddressSuggestionResults::default();
     };
 
     let mut suggestions = entries
@@ -1348,17 +1402,23 @@ fn folder_suggestions_for_input_with_env(
             .cmp(&right.label.to_lowercase())
             .then_with(|| left.label.cmp(&right.label))
     });
-    suggestions
+    AddressSuggestionResults {
+        rows: suggestions,
+        exact_folder,
+    }
+}
+
+fn address_home_suffix(input: &str) -> Option<&str> {
+    input
+        .strip_prefix('~')
+        .filter(|suffix| suffix.is_empty() || suffix.starts_with(std::path::is_separator))
 }
 
 fn expand_address_home_with(
     input: &str,
     mut env_var: impl FnMut(&str) -> Option<OsString>,
 ) -> Result<Option<PathBuf>, String> {
-    let Some(suffix) = input
-        .strip_prefix('~')
-        .filter(|suffix| suffix.is_empty() || suffix.starts_with(std::path::is_separator))
-    else {
+    let Some(suffix) = address_home_suffix(input) else {
         return Ok(None);
     };
 
@@ -1440,9 +1500,9 @@ fn suggestion_parent_and_prefix(
     typed_path: &Path,
     input_has_trailing_separator: bool,
     current_path: &Path,
-) -> (PathBuf, String) {
+) -> (PathBuf, String, bool) {
     if typed_path.as_os_str().is_empty() {
-        return (current_path.to_path_buf(), String::new());
+        return (current_path.to_path_buf(), String::new(), false);
     }
 
     let candidate = if typed_path.is_absolute() {
@@ -1450,52 +1510,56 @@ fn suggestion_parent_and_prefix(
     } else {
         current_path.join(typed_path)
     };
-    if candidate.is_dir() && paths_match_for_address_suggestions(&candidate, current_path) {
-        return (current_path.to_path_buf(), String::new());
+    if candidate.is_dir() {
+        let parent = if candidate == current_path
+            || paths_match_for_address_suggestions(&candidate, current_path)
+        {
+            current_path.to_path_buf()
+        } else {
+            candidate
+        };
+        return (parent, String::new(), true);
     }
-
-    let (parent, prefix) = if input_has_trailing_separator {
-        (typed_path.to_path_buf(), String::new())
-    } else {
-        (
-            typed_path
-                .parent()
-                .unwrap_or_else(|| Path::new(""))
-                .to_path_buf(),
-            typed_path
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_default(),
-        )
-    };
-
-    let parent = if parent.as_os_str().is_empty() {
-        current_path.to_path_buf()
-    } else if parent.is_absolute() {
-        parent
-    } else {
-        current_path.join(parent)
-    };
-
-    (parent, prefix)
+    if input_has_trailing_separator {
+        return (candidate, String::new(), false);
+    }
+    let parent = typed_path.parent().unwrap_or_else(|| Path::new(""));
+    let prefix = typed_path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    (current_path.join(parent), prefix, false)
 }
 
 fn cleaned_address_input(input: &str) -> String {
-    let trimmed = input.trim();
-    let cleaned = strip_address_outer_quotes(trimmed)
-        .unwrap_or(trimmed)
-        .trim();
-
-    normalize_windows_address_separators(cleaned)
+    normalize_windows_address_separators(&input[address_path_range(input)])
 }
 
-fn strip_address_outer_quotes(input: &str) -> Option<&str> {
+fn address_path_range(input: &str) -> Range<usize> {
+    let trimmed = input.trim_start();
+    let mut start = input.len() - trimmed.len();
+    let mut end = start + trimmed.trim_end().len();
+    let quote_width = address_outer_quote_width(&input[start..end]);
+    if quote_width > 0 {
+        start += quote_width;
+        end -= quote_width;
+        start = end - input[start..end].trim_start().len();
+        end = start + input[start..end].trim_end().len();
+    }
+    start..end
+}
+
+fn matches_address_path(input: &str, expected: &str) -> bool {
+    input == expected || input.strip_suffix(std::path::is_separator) == Some(expected)
+}
+
+fn address_outer_quote_width(input: &str) -> usize {
     let bytes = input.as_bytes();
     if input.len() >= 2 {
         let first = bytes[0];
         let last = bytes[bytes.len() - 1];
         if (first == b'"' && last == b'"') || (first == b'\'' && last == b'\'') {
-            return Some(&input[1..input.len() - 1]);
+            return 1;
         }
     }
 
@@ -1508,11 +1572,53 @@ fn strip_address_outer_quotes(input: &str) -> Option<&str> {
             && penultimate == b'\\'
             && ((second == b'"' && last == b'"') || (second == b'\'' && last == b'\''))
         {
-            return Some(&input[2..input.len() - 2]);
+            return 2;
         }
     }
 
-    None
+    0
+}
+
+fn address_separator_edit(
+    input: &str,
+    current_path: &Path,
+    default_slash: AddressSlash,
+) -> Option<(Range<usize>, &'static str)> {
+    let range = address_path_range(input);
+    let path = &input[range.clone()];
+    let native_path = Path::new(path);
+    if path.is_empty()
+        || path == "sftp://"
+        || (path.starts_with("trash:") && super::trash::is_root(native_path))
+        || path.eq_ignore_ascii_case(super::trash::label())
+        || (native_path.parent().is_none()
+            && (native_path.has_root()
+                || matches!(native_path.components().next(), Some(Component::Prefix(_)))))
+    {
+        return None;
+    }
+
+    let remote = path.starts_with("sftp://")
+        || (super::remote_fs::is_remote(current_path)
+            && !path.contains("://")
+            && !(cfg!(windows) && native_path.is_absolute())
+            && address_home_suffix(path).is_none());
+    let portable = path
+        .split_once(is_address_separator)
+        .is_some_and(|(prefix, _)| prefix.eq_ignore_ascii_case("This PC"));
+    let backslash_allowed = !remote && (cfg!(windows) || portable);
+    let is_separator = |ch| ch == '/' || (backslash_allowed && ch == '\\');
+    let end = range.end;
+    if path.ends_with(is_separator) {
+        return Some((end - 1..end, ""));
+    }
+
+    let separator = match path.chars().rfind(|ch| is_separator(*ch)) {
+        Some('\\') => "\\",
+        None if backslash_allowed && default_slash == AddressSlash::Back => "\\",
+        _ => "/",
+    };
+    Some((end..end, separator))
 }
 
 fn normalize_windows_address_separators(input: &str) -> String {
@@ -1792,8 +1898,17 @@ mod tests {
         view::ExplorerView,
     };
     use crate::settings::AddressSlash;
-    use gpui::{ClipboardItem, Modifiers, MouseButton, TestAppContext};
+    use gpui::{AppContext, ClipboardItem, Modifiers, MouseButton, TestAppContext};
     use std::{ffi::OsString, fs};
+
+    fn folder_suggestions_for_input_with_env(
+        input: &str,
+        current_path: &Path,
+        visibility: impl Into<crate::explorer::filesystem::EntryVisibility>,
+        env_var: impl FnMut(&str) -> Option<OsString>,
+    ) -> Vec<AddressBarSuggestion> {
+        scan_address_suggestions(input, current_path, visibility, env_var).rows
+    }
 
     fn env_path<'a>(
         name: &'static str,
@@ -1818,6 +1933,69 @@ mod tests {
             r"\\server\share\folder"
         );
         assert_eq!(cleaned_address_input(r#"C:\Users"Ada"#), r#"C:\Users"Ada"#);
+    }
+
+    #[test]
+    fn address_separator_edits_preserve_quotes_and_path_style() {
+        for (input, with_separator) in [
+            ("  ' child path  '  ", "  ' child path/  '  "),
+            (r#"\"child path\""#, r#"\"child path/\""#),
+            ("sftp://example.com/résumé", "sftp://example.com/résumé/"),
+            (r"This PC\Phone\Documents", r"This PC\Phone\Documents\"),
+        ] {
+            assert_address_separator_edit(input, with_separator, AddressSlash::Forward);
+        }
+
+        #[cfg(windows)]
+        for (input, with_separator, default_slash) in [
+            (r"E:\sandbox\vm", r"E:\sandbox\vm\", AddressSlash::Forward),
+            ("E:/sandbox/vm", "E:/sandbox/vm/", AddressSlash::Back),
+            ("child", r"child\", AddressSlash::Back),
+        ] {
+            assert_address_separator_edit(input, with_separator, default_slash);
+        }
+
+        #[cfg(not(windows))]
+        assert_address_separator_edit(r"/tmp/child\", r"/tmp/child\/", AddressSlash::Forward);
+    }
+
+    fn assert_address_separator_edit(
+        input: &str,
+        with_separator: &str,
+        default_slash: AddressSlash,
+    ) {
+        for (before, after) in [(input, with_separator), (with_separator, input)] {
+            let (range, replacement) =
+                address_separator_edit(before, Path::new("."), default_slash)
+                    .expect("separator edit");
+            let mut actual = before.to_owned();
+            actual.replace_range(range, replacement);
+            assert_eq!(actual, after);
+        }
+    }
+
+    #[test]
+    fn address_separator_edits_protect_roots_and_empty_input() {
+        let protected = [
+            "",
+            "   ",
+            "'  '",
+            "/",
+            "//",
+            "trash:///",
+            super::super::trash::label(),
+        ];
+        #[cfg(windows)]
+        let protected = protected
+            .into_iter()
+            .chain(["E:", "E:/", r"E:\", r"\\server\share\"]);
+
+        for input in protected {
+            assert_eq!(
+                address_separator_edit(input, Path::new("."), AddressSlash::Forward),
+                None
+            );
+        }
     }
 
     #[test]
@@ -2307,21 +2485,36 @@ mod tests {
         let temp = TempDir::new();
         fs::create_dir(temp.path().join("child")).expect("create child");
 
-        assert!(active_location_address_suggestions("", temp.path(), true, true).is_empty());
-        assert!(active_location_address_suggestions("   ", temp.path(), true, true).is_empty());
+        assert!(
+            active_location_address_suggestions("", temp.path(), true, true)
+                .rows
+                .is_empty()
+        );
+        assert!(
+            active_location_address_suggestions("   ", temp.path(), true, true)
+                .rows
+                .is_empty()
+        );
 
         let typed = active_location_address_suggestions("ch", temp.path(), true, true);
         assert_eq!(
             typed
+                .rows
                 .iter()
                 .map(|suggestion| suggestion.label.as_str())
                 .collect::<Vec<_>>(),
             vec!["child"]
         );
 
-        assert!(active_location_address_suggestions("", temp.path(), true, true).is_empty());
+        assert!(
+            active_location_address_suggestions("", temp.path(), true, true)
+                .rows
+                .is_empty()
+        );
         assert_eq!(
-            active_location_address_suggestions("", temp.path(), true, false).len(),
+            active_location_address_suggestions("", temp.path(), true, false)
+                .rows
+                .len(),
             1
         );
     }
@@ -2453,6 +2646,7 @@ mod tests {
             view.active_address_bar.as_ref().unwrap().content,
             view.address_text_for_path(&child)
         );
+        assert!(view.toggle_address_trailing_separator());
         assert_eq!(
             view.address_commit_target(),
             Some(explorer_visible_address_path(
@@ -2475,6 +2669,27 @@ mod tests {
         fs::remove_dir(&child).expect("remove completed folder");
         assert_eq!(view.address_commit_target(), None);
         assert!(view.operation_notice.is_some());
+    }
+
+    #[test]
+    fn address_commit_keeps_the_current_archive_folder_after_separator_toggle() {
+        let temp = TempDir::new();
+        let source = temp.path().join("sample.zip");
+        let mut zip = zip::ZipWriter::new(fs::File::create(&source).unwrap());
+        zip.add_directory("folder/", zip::write::FileOptions::default())
+            .unwrap();
+        zip.finish().unwrap();
+        let root = super::super::archive_fs::mount(&source).unwrap();
+        let folder = super::super::archive_fs::list_dir(&root)
+            .unwrap()
+            .remove(0)
+            .path;
+        let mut view = ExplorerView::new(folder.clone());
+        let text = view.address_text_for_path(&folder);
+        set_active_address(&mut view, &text);
+
+        assert!(view.toggle_address_trailing_separator());
+        assert_eq!(view.address_commit_target(), Some(folder));
     }
 
     #[cfg(windows)]
@@ -2548,22 +2763,30 @@ mod tests {
     }
 
     #[test]
-    fn folder_suggestions_use_typed_parent_and_trailing_separator() {
+    fn folder_suggestions_use_complete_paths_with_or_without_trailing_separator() {
         let temp = TempDir::new();
         let parent = temp.path().join("parent");
         fs::create_dir(&parent).expect("create parent");
         fs::create_dir(parent.join("child-a")).expect("create child a");
         fs::create_dir(parent.join("child-b")).expect("create child b");
+        fs::create_dir(temp.path().join("parent-other")).expect("create sibling");
 
-        let suggestions = folder_suggestions_for_input(
-            &format!("parent{}", std::path::MAIN_SEPARATOR),
-            temp.path(),
-            true,
-        );
-
-        assert_eq!(suggestions.len(), 2);
-        assert_eq!(suggestions[0].label, "child-a");
-        assert_eq!(suggestions[1].label, "child-b");
+        let absolute = format_address_path(&parent, AddressSlash::Forward);
+        for path in ["parent", &absolute] {
+            for input in [path.to_owned(), format!("{path}/")] {
+                let results = active_location_address_suggestions(&input, temp.path(), true, false);
+                assert!(results.exact_folder, "{input}");
+                assert_eq!(
+                    results
+                        .rows
+                        .into_iter()
+                        .map(|row| row.path)
+                        .collect::<Vec<_>>(),
+                    [parent.join("child-a"), parent.join("child-b")],
+                    "{input}",
+                );
+            }
+        }
     }
 
     #[test]
@@ -2609,8 +2832,10 @@ mod tests {
         fs::create_dir(alpha.join("inside")).expect("create inside");
         fs::create_dir(temp.path().join("apricot")).expect("create apricot");
 
-        let suggestions = folder_suggestions_for_input("a", temp.path(), true);
-        let labels = suggestions
+        let results = active_location_address_suggestions("a", temp.path(), true, false);
+        assert!(!results.exact_folder);
+        let labels = results
+            .rows
             .iter()
             .map(|suggestion| suggestion.label.as_str())
             .collect::<Vec<_>>();
@@ -2806,10 +3031,13 @@ mod tests {
                             if let Some(parked) = parked {
                                 let _ = parked.await;
                             }
-                            vec![AddressBarSuggestion {
-                                label: request.text,
-                                path: request.path,
-                            }]
+                            AddressSuggestionResults {
+                                rows: vec![AddressBarSuggestion {
+                                    label: request.text,
+                                    path: request.path,
+                                }],
+                                exact_folder: false,
+                            }
                         }
                     }));
                 view.active_address_bar = Some(editor);
@@ -2980,6 +3208,180 @@ mod tests {
         assert_eq!(address.selected_range, 1..1);
     }
 
+    #[gpui::test]
+    fn address_right_toggles_after_either_arrow_opens_a_suggestion(cx: &mut TestAppContext) {
+        let temp = TempDir::new();
+        let child = temp.path().join("child");
+        let nested = child.join("nested");
+        fs::create_dir_all(&nested).unwrap();
+        #[cfg(windows)]
+        let _network_guard = {
+            use crate::explorer::filesystem::{
+                NetworkConnectionTarget, network_connection_test_guard,
+                set_network_connection_targets_for_test, set_network_connector_for_test,
+            };
+
+            let guard = network_connection_test_guard();
+            set_network_connection_targets_for_test(Some(vec![NetworkConnectionTarget {
+                label: "Test folder".to_owned(),
+                remote_name: child.display().to_string(),
+                local_name: None,
+            }]));
+            set_network_connector_for_test(Some(|_, _| Ok(())));
+            guard
+        };
+        let (view, cx) = test_view_entity_at_path(cx, temp.path().to_path_buf());
+
+        for open_with_left in [false, true] {
+            cx.update(|_, app| {
+                view.update(app, |view, cx| {
+                    view.navigate_to_directory(temp.path().to_path_buf(), HistoryMode::Record);
+                    let mut address = AddressBarState::new(".".to_owned(), None);
+                    address.move_to(1);
+                    address.suggestion_worker = Some(AddressSuggestionWorker::start_with(
+                        cx,
+                        |request| async move {
+                            // Leave a refresh for the previous folder in flight during navigation.
+                            if request.text != "." {
+                                return std::future::pending().await;
+                            }
+                            active_location_address_suggestions(
+                                &request.text,
+                                &request.path,
+                                request.visibility,
+                                request.group_view,
+                            )
+                        },
+                    ));
+                    view.active_address_bar = Some(address);
+                    view.refresh_address_suggestions();
+                });
+            });
+            cx.run_until_parked();
+
+            cx.update(|window, app| {
+                view.update(app, |view, cx| {
+                    view.handle_address_right(&AddressRight, window, cx);
+                    assert_eq!(
+                        view.active_address_bar.as_ref().unwrap().suggestions[0].path,
+                        child
+                    );
+                });
+            });
+            cx.run_until_parked();
+
+            cx.update(|window, app| {
+                view.update(app, |view, cx| {
+                    view.handle_address_suggestion_down(&AddressSuggestionDown, window, cx);
+                    if open_with_left {
+                        view.handle_address_left(&AddressLeft, window, cx);
+                    } else {
+                        view.handle_address_right(&AddressRight, window, cx);
+                    }
+                    #[cfg(windows)]
+                    assert_eq!(view.path, temp.path());
+                });
+            });
+            cx.run_until_parked();
+
+            let text = format_address_path(&child, AddressSlash::Forward);
+            let with_separator = format!("{text}/");
+            let assert_address = |view: &ExplorerView, expected: &str| {
+                let address = view.active_address_bar.as_ref().expect("address edit");
+                assert_eq!(view.path, child);
+                assert_eq!(address.content, expected);
+                assert_eq!(address.selected_range, expected.len()..expected.len());
+                assert_eq!(address.highlighted_suggestion, None);
+                assert_eq!(address.suggestions[0].path, nested);
+            };
+            cx.read_entity(&view, |view, _| assert_address(view, &text));
+
+            for expected in [&with_separator, &text, &with_separator] {
+                cx.update(|window, app| {
+                    view.update(app, |view, cx| {
+                        view.handle_address_right(&AddressRight, window, cx);
+                        // Check before the refresh can complete.
+                        assert_address(view, expected);
+                    });
+                });
+                cx.run_until_parked();
+                cx.read_entity(&view, |view, _| {
+                    assert_address(view, expected);
+                    assert!(
+                        view.active_address_bar
+                            .as_ref()
+                            .unwrap()
+                            .suggestions_for_exact_folder
+                    );
+                });
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn address_right_toggles_at_the_end_through_key_bindings(cx: &mut TestAppContext) {
+        cx.update(|app| app.bind_keys(crate::app::platform_key_bindings()));
+        let temp = TempDir::new();
+        let child = temp.path().join("child");
+        let nested = child.join("nested");
+        fs::create_dir_all(&nested).unwrap();
+        let (view, cx) = test_view_entity_at_path(cx, temp.path().to_path_buf());
+        cx.update(|window, app| {
+            view.update(app, |view, cx| {
+                assert!(view.start_address_bar_edit(window, cx));
+                view.replace_address_text_in_range(None, "child");
+                view.select_active_address_text();
+                cx.notify();
+            });
+        });
+
+        let (undo, redo) = if cfg!(target_os = "macos") {
+            ("cmd-z", "cmd-shift-z")
+        } else {
+            ("ctrl-z", "ctrl-y")
+        };
+        for (keys, expected) in [
+            ("right", "child"),
+            ("left right", "child"),
+            ("right", "child/"),
+            ("right", "child"),
+            (undo, "child/"),
+            (undo, "child"),
+            (redo, "child/"),
+        ] {
+            cx.simulate_keystrokes(keys);
+            cx.read_entity(&view, |view, _| {
+                let address = view.active_address_bar.as_ref().expect("address edit");
+                assert_eq!(address.content, expected);
+                assert_eq!(address.selected_range, expected.len()..expected.len());
+                assert_eq!(address.suggestions[0].path, nested);
+                assert_eq!(view.path, temp.path());
+            });
+        }
+
+        cx.simulate_keystrokes("enter");
+        cx.read_entity(&view, |view, _| {
+            assert_eq!(
+                view.path,
+                explorer_visible_address_path(fs::canonicalize(&child).unwrap())
+            );
+            assert!(!view.address_bar_is_editing());
+        });
+    }
+
+    #[test]
+    fn address_separator_toggle_preserves_active_composition() {
+        let mut view = ExplorerView::new(PathBuf::from("root"));
+        let text = "child";
+        set_active_address(&mut view, text);
+        view.active_address_bar.as_mut().unwrap().marked_range = Some(0..text.len());
+
+        assert!(!view.toggle_address_trailing_separator());
+        let address = view.active_address_bar.as_ref().unwrap();
+        assert_eq!(address.marked_range, Some(0..text.len()));
+        assert_eq!(address.content, text);
+    }
+
     #[test]
     fn captured_address_suggestion_path_can_navigate_after_edit_clears() {
         let temp = TempDir::new();
@@ -3084,7 +3486,8 @@ mod tests {
     #[test]
     fn ctrl_backspace_refreshes_address_suggestions() {
         let temp = TempDir::new();
-        fs::create_dir(temp.path().join("child")).expect("create child");
+        fs::create_dir_all(temp.path().join("child/nested"))
+            .expect("create child and nested folder");
 
         let mut view = ExplorerView::new(temp.path().to_path_buf());
         let mut address = AddressBarState::new("child missing".to_owned(), None);
@@ -3102,7 +3505,7 @@ mod tests {
                 .iter()
                 .map(|suggestion| suggestion.label.as_str())
                 .collect::<Vec<_>>(),
-            vec!["child"]
+            vec!["nested"]
         );
     }
 

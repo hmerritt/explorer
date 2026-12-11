@@ -216,6 +216,9 @@ impl ExplorerView {
         );
 
         if path == self.path && !self.is_sidebar_group_view() {
+            if let Some(cx) = cx.as_deref_mut() {
+                self.refresh_address_suggestions_after_navigation(cx);
+            }
             let reload_started = Instant::now();
             if select_after_load.is_empty() {
                 if let Some(cx) = cx.as_deref_mut() {
@@ -296,6 +299,9 @@ impl ExplorerView {
         }
         self.sidebar_group_view = None;
         self.path = path;
+        if let Some(cx) = cx.as_deref_mut() {
+            self.refresh_address_suggestions_after_navigation(cx);
+        }
         self.sync_trash_view_settings();
         self.clear_git_entry_status();
         if !self.is_trash_view() {
