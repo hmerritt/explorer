@@ -37,6 +37,31 @@ cargo run --locked --release --features benchmarks --bin explorer-bench -- run -
 cargo run --locked --release --features benchmarks --bin explorer-bench -- run --output target/performance-before
 ```
 
+### First directory open
+
+```powershell
+target/release/explorer-bench.exe run --preset full --filter ui/directory_open
+target/release/explorer-bench.exe run --preset full --directory 'E:/path/to/folder' --expected-entries 16
+target/release/explorer-bench.exe run --preset full --directory 'E:/path/to/folder' --expected-entries 16 --diagnostic
+```
+
+Each case opens a 16-file fixture or the supplied directory from an unrelated
+starting folder. The reopen cases visit the target and leave it before timing
+the return. The expected count is the number visible with dotfiles and hidden
+attributes disabled. The runner does not enumerate an override to establish
+its expected count. It writes settings and outputs under the benchmark output
+root.
+
+Rows-ready time ends when the matching directory generation has applied the
+listing and its view state. Submission time ends with the first newly drawn
+scene containing that folder's rows (or its empty state). These runs measure
+the first visit in an application process with normal OS caching. A cold-volume
+observation requires its own run and cache conditions in the measurement notes.
+Diagnostic runs use five samples and write `trace.json` files with timings for
+the Windows connection check, enumeration and metadata, saved-view wait,
+sorting, and application of the listing. Headline timings use the full preset
+without diagnostic tracing.
+
 Each run creates a fresh `run-<timestamp>-<pid>` directory under
 `target/performance` (or `--output`). It contains `summary.json`, `report.md`, raw
 `samples.jsonl`, per-worker requests/results/logs, and original Criterion
@@ -97,7 +122,7 @@ when the `benchmarks` feature is disabled.
 
 ### Fixtures and isolation
 
-Generated fixtures live under `target/performance-fixtures-v1`, or the Cargo
+Generated fixtures live under `target/performance-fixtures-v2`, or the Cargo
 target directory selected by `CARGO_TARGET_DIR`. They are created before UI
 process launch and outside measured Criterion regions. Folder fixtures include
 numbered, Unicode, hidden, and long names, different file types, varied sizes

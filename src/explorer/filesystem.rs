@@ -1812,7 +1812,10 @@ fn load_entries_with_options(
 
     let total_started = Instant::now();
     let read_dir_started = Instant::now();
-    let directory_entries = match fs::read_dir(path) {
+    let directory_entries = match {
+        let _span = crate::startup_trace::Span::new("directory_read_dir");
+        fs::read_dir(path)
+    } {
         Ok(entries) => {
             crate::debug_options::log_nav_timing(
                 read_dir_started.elapsed(),
@@ -1832,13 +1835,16 @@ fn load_entries_with_options(
     let mut entries = Vec::new();
     let scan_started = Instant::now();
     let timings_enabled = crate::debug_options::nav_timings_enabled();
-    let stats = collect_visible_entries(
-        directory_entries,
-        options,
-        timings_enabled,
-        &mut entries,
-        |_| true,
-    );
+    let stats = {
+        let _span = crate::startup_trace::Span::new("directory_scan_entry_metadata");
+        collect_visible_entries(
+            directory_entries,
+            options,
+            timings_enabled,
+            &mut entries,
+            |_| true,
+        )
+    };
     crate::debug_options::log_nav_timing(
         stats.filter_elapsed,
         format_args!(
@@ -2093,6 +2099,7 @@ fn visible_directory_entry_candidate(
         return DirectoryEntryCandidate::Hidden;
     }
 
+    #[cfg(not(target_os = "windows"))]
     if options.visibility.show_hidden_attributes {
         return DirectoryEntryCandidate::Visible {
             path,
@@ -2100,12 +2107,13 @@ fn visible_directory_entry_candidate(
         };
     }
 
-    let Ok(link_metadata) = fs::symlink_metadata(&path) else {
+    let Ok(link_metadata) = directory_entry_link_metadata(entry, &path) else {
         return DirectoryEntryCandidate::Skipped;
     };
 
-    if has_macos_hidden_flag_with_metadata(&path, &link_metadata)
-        || has_windows_hidden_attribute_with_metadata(&path, &link_metadata)
+    if !options.visibility.show_hidden_attributes
+        && (has_macos_hidden_flag_with_metadata(&path, &link_metadata)
+            || has_windows_hidden_attribute_with_metadata(&path, &link_metadata))
     {
         return DirectoryEntryCandidate::Hidden;
     }
@@ -2114,6 +2122,21 @@ fn visible_directory_entry_candidate(
         path,
         link_metadata: Some(link_metadata),
     }
+}
+
+#[cfg(target_os = "windows")]
+fn directory_entry_link_metadata(entry: &fs::DirEntry, path: &Path) -> io::Result<fs::Metadata> {
+    // Windows returns ordinary entry metadata with the directory enumeration.
+    // Keep the path-based lookup for reparse points before resolving the target.
+    match entry.metadata() {
+        Ok(metadata) if !super::entry::is_filesystem_directory_link(&metadata) => Ok(metadata),
+        _ => fs::symlink_metadata(path),
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn directory_entry_link_metadata(_: &fs::DirEntry, path: &Path) -> io::Result<fs::Metadata> {
+    fs::symlink_metadata(path)
 }
 
 fn materialize_visible_entry(
@@ -8417,6 +8440,25 @@ mod tests {
         );
 
         set_windows_file_attributes(&hidden, FILE_ATTRIBUTE_NORMAL);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn local_listing_preserves_file_size_and_modification_time() {
+        let temp = TempDir::new();
+        let file = temp.path().join("video.vob");
+        fs::write(&file, b"video fixture").unwrap();
+        let timestamp = filetime::FileTime::from_unix_time(1_700_000_000, 0);
+        filetime::set_file_mtime(&file, timestamp).unwrap();
+        for show_hidden in [false, true] {
+            let entries = load_entries(temp.path(), show_hidden).unwrap();
+            assert_eq!(entries, [FileEntry::from_path(file.clone()).unwrap()]);
+            assert_eq!(entries[0].size, Some(13));
+            assert_eq!(
+                entries[0].modified,
+                Some(std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000))
+            );
+        }
     }
 
     #[test]

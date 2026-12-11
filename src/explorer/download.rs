@@ -290,7 +290,7 @@ struct YtDlpChild {
 }
 
 #[cfg(target_os = "windows")]
-struct WindowsJob(OwnedHandle);
+pub(crate) struct WindowsJob(OwnedHandle);
 
 impl YtDlpProcessControl {
     fn new() -> Self {
@@ -409,9 +409,9 @@ impl YtDlpChild {
 
 #[cfg(target_os = "windows")]
 impl WindowsJob {
-    fn new() -> Result<Self, String> {
+    pub(crate) fn new() -> Result<Self, String> {
         let handle = unsafe { CreateJobObjectW(None, PCWSTR::null()) }
-            .map_err(|error| format!("Could not create a yt-dlp process job: {error}"))?;
+            .map_err(|error| format!("Could not create a Windows process job: {error}"))?;
         let job = Self(unsafe { OwnedHandle::from_raw_handle(handle.0) });
         let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
@@ -423,14 +423,14 @@ impl WindowsJob {
                 size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
             )
         }
-        .map_err(|error| format!("Could not configure the yt-dlp process job: {error}"))?;
+        .map_err(|error| format!("Could not configure the Windows process job: {error}"))?;
         Ok(job)
     }
 
-    fn assign(&self, child: &Child) -> Result<(), String> {
+    pub(crate) fn assign(&self, child: &Child) -> Result<(), String> {
         let process = HANDLE(child.as_raw_handle());
         unsafe { AssignProcessToJobObject(self.handle(), process) }
-            .map_err(|error| format!("Could not track the yt-dlp process tree: {error}"))
+            .map_err(|error| format!("Could not track the Windows process tree: {error}"))
     }
 
     fn terminate(&self) -> windows::core::Result<()> {

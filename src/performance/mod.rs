@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-pub const SCENARIO_VERSION: u32 = 1;
+pub const SCENARIO_VERSION: u32 = 2;
 pub const CONFIG_ENV: &str = "EXPLORER_BENCH_CONFIG_ROOT";
 
 pub(crate) fn config_root() -> Option<&'static Path> {
@@ -36,6 +36,12 @@ pub struct Scenario {
     pub view: String,
     pub cache: String,
     pub video: bool,
+}
+
+impl Scenario {
+    fn is_directory_open(&self) -> bool {
+        matches!(self.flow.as_str(), "first_open" | "reopen")
+    }
 }
 
 pub fn scenarios(full: bool) -> Vec<Scenario> {
@@ -92,6 +98,18 @@ pub fn scenarios(full: bool) -> Vec<Scenario> {
         }
     }
     for view in ["details", "large_icons"] {
+        if full {
+            for (flow, cache) in [("first_open", "application_first"), ("reopen", "reopened")] {
+                result.push(Scenario {
+                    id: format!("ui/directory_open/{view}/{flow}"),
+                    flow: flow.into(),
+                    entries: fixtures::SMALL_DIRECTORY_ENTRIES,
+                    view: view.into(),
+                    cache: cache.into(),
+                    video: false,
+                });
+            }
+        }
         for flow in [
             "image_viewer",
             "hover_image",

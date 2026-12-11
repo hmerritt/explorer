@@ -202,6 +202,7 @@ impl ExplorerView {
             self.clipboard_target_revision = self.clipboard_target_revision.wrapping_add(1);
             self.directory_watcher = None;
             self.directory_times = (None, None);
+            self.clear_repository_metadata();
         }
         let _timing_batch = crate::debug_options::NavTimingBatch::start();
         let total_started = Instant::now();
@@ -418,8 +419,7 @@ impl ExplorerView {
         self.clear_selection();
         self.read_error = None;
         self.clear_operation_notice();
-        self.codebase_summary = None;
-        self.git_status = None;
+        self.clear_repository_metadata();
         self.clear_git_entry_status();
         self.scroll_to_top();
         self.sidebar_group_view = Some(SidebarGroupViewState::new(kind, &self.sidebar_sections));
@@ -502,6 +502,9 @@ impl ExplorerView {
                 None => {
                     cx.background_executor()
                         .spawn(async move {
+                            let _span = crate::startup_trace::Span::new(
+                                "directory_windows_connection_check",
+                            );
                             crate::explorer::filesystem::network_connection_target_for_path(
                                 &lookup_path,
                             )
@@ -535,6 +538,7 @@ impl ExplorerView {
             let result = cx
                 .background_executor()
                 .spawn(async move {
+                    let _span = crate::startup_trace::Span::new("directory_windows_connect");
                     let parent =
                         parent.map(|parent| windows::Win32::Foundation::HWND(parent as *mut _));
                     crate::explorer::filesystem::connect_network_target(&target, parent)
@@ -772,6 +776,7 @@ impl ExplorerView {
                 }
                 self.directory_load_generation = self.directory_load_generation.wrapping_add(1);
                 self.directory_watch_generation = self.directory_watch_generation.wrapping_add(1);
+                self.clear_repository_metadata();
                 self.clipboard_target_revision = self.clipboard_target_revision.wrapping_add(1);
                 self.directory_load_task = None;
                 self.loading_path = None;

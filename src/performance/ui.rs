@@ -32,6 +32,14 @@ pub(super) struct WorkerRequest {
     pub fixture_root: PathBuf,
     pub output: PathBuf,
     pub scroll_seconds: f64,
+    #[serde(default)]
+    pub directory: Option<DirectoryOverride>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct DirectoryOverride {
+    pub path: PathBuf,
+    pub entries: usize,
 }
 
 thread_local! { static ACTIVE: RefCell<Weak<RefCell<Driver>>> = const { RefCell::new(Weak::new()) }; }
@@ -94,6 +102,7 @@ struct Expected {
     image: bool,
     scroll_direction: Option<bool>, // true = down
     scroll_start: f32,
+    directory_frame: bool,
 }
 
 impl Expected {
@@ -112,6 +121,7 @@ impl Expected {
             image: false,
             scroll_direction: None,
             scroll_start: 0.,
+            directory_frame: false,
         }
     }
     fn matches(&self, state: &UiSnapshot) -> bool {
@@ -178,6 +188,7 @@ struct Pending {
     frames: Vec<BenchmarkFrame>,
     scroll_events: usize,
     refresh_requested: bool,
+    rows_ready_at: Option<Instant>,
 }
 
 struct Driver {
@@ -200,6 +211,26 @@ fn program(request: &WorkerRequest) -> VecDeque<Step> {
     };
     let scenario = &request.scenario;
     let flow = scenario.flow.as_str();
+    if scenario.is_directory_open() {
+        let start = fixture.mixed(0);
+        let (target, entries) = request.directory.as_ref().map_or_else(
+            || (fixture.small_directory(), scenario.entries),
+            |directory| (directory.path.clone(), directory.entries),
+        );
+        let mut steps = VecDeque::from([Step::new("idle", start.clone(), 0, false)]);
+        let mut open = Step::navigate(target, entries, true);
+        open.expected.directory_frame = true;
+        if flow == "reopen" {
+            let mut warmup = open.clone();
+            warmup.measured = false;
+            steps.push_back(warmup);
+            let mut leave = Step::navigate(start, 0, false);
+            leave.expected.directory_frame = true;
+            steps.push_back(leave);
+        }
+        steps.push_back(open);
+        return steps;
+    }
     let base = fixture.mixed(scenario.entries);
     let mut initial = base.clone();
     let mut initial_count = scenario.entries;
@@ -377,6 +408,11 @@ pub(super) fn run(request: WorkerRequest) -> Result<(), String> {
     if !super::scenarios(true).contains(&request.scenario)
         || !request.scroll_seconds.is_finite()
         || !(0.1..=10.).contains(&request.scroll_seconds)
+        || request.directory.as_ref().is_some_and(|directory| {
+            !request.scenario.is_directory_open()
+                || !directory.path.is_absolute()
+                || directory.path == request.fixture_root.join("mixed-0")
+        })
     {
         return Err("invalid worker scenario or scroll duration".into());
     }
@@ -395,10 +431,12 @@ pub(super) fn run(request: WorkerRequest) -> Result<(), String> {
     }));
     ACTIVE.with(|slot| *slot.borrow_mut() = Rc::downgrade(&driver));
     let initial_path = driver.borrow().steps.front().unwrap().expected.path.clone();
+    crate::startup_trace::initialize();
     crate::app::run_benchmark(initial_path, {
         let driver = driver.clone();
         move |tabs, window, cx| install(driver, tabs, window, cx)
     });
+    crate::startup_trace::flush();
     if !driver.borrow().finished {
         return Err("application exited before scenario completed".into());
     }
@@ -471,17 +509,44 @@ fn submission_callback(driver: Weak<RefCell<Driver>>, image: bool) -> impl FnMut
             return;
         };
         let mut state = driver.borrow_mut();
-        if state
+        if let Some(pending) = state
             .pending
             .as_ref()
-            .is_some_and(|p| p.step.expected.image == image)
+            .filter(|p| p.step.expected.image == image)
         {
+            let expected = &pending.step.expected;
+            if frame.tag == pending.tag
+                && expected.directory_frame
+                && (pending.rows_ready_at.is_none()
+                    || (expected.entries > 0
+                        && !state
+                            .entry_bounds
+                            .keys()
+                            .any(|path| path.parent() == Some(expected.path.as_path()))))
+            {
+                return;
+            }
             if frame.tag == 1 && frame.drew_scene && !state.ready_sent {
                 state.ready_sent = true;
                 println!("{READY_LINE}");
                 let _ = std::io::stdout().flush();
             }
             state.frame_queue.push_back(frame);
+        }
+    }
+}
+
+pub(crate) fn directory_rows_ready(path: &Path, generation: u64) {
+    let Some(driver) = active() else {
+        return;
+    };
+    if let Some(pending) = driver.borrow_mut().pending.as_mut() {
+        let expected = &pending.step.expected;
+        if expected.directory_frame
+            && expected.path == path
+            && expected.generation == Some(generation)
+        {
+            pending.rows_ready_at.get_or_insert_with(Instant::now);
         }
     }
 }
@@ -529,6 +594,11 @@ fn start_step(
     };
     let old = adapter::snapshot(tabs, cx, false);
     step.expected.scroll_start = old.scroll_top;
+    if step.expected.directory_frame {
+        // These steps always navigate to a different path. Windows can begin
+        // the load asynchronously after checking whether it needs credentials.
+        step.expected.generation = Some(old.generation.wrapping_add(1));
+    }
     let operation = step.operation.clone();
     let target = step.target.clone();
     let tag = driver.borrow().next_tag;
@@ -542,6 +612,7 @@ fn start_step(
             frames: Vec::new(),
             scroll_events: 0,
             refresh_requested: false,
+            rows_ready_at: None,
         });
     }
     let result = match operation.as_str() {
@@ -559,7 +630,17 @@ fn start_step(
     };
     let current = adapter::snapshot(tabs, cx, false);
     if let Some(pending) = &mut driver.borrow_mut().pending {
-        pending.step.expected.generation = Some(current.generation);
+        if !pending.step.expected.directory_frame {
+            pending.step.expected.generation = Some(match operation.as_str() {
+                "idle" => current.generation.max(1),
+                "open" | "navigate" | "back" | "forward" | "up"
+                    if current.generation == old.generation =>
+                {
+                    old.generation.wrapping_add(1)
+                }
+                _ => current.generation,
+            });
+        }
     }
     if let Err(error) = result {
         driver.borrow_mut().error = Some(error);
@@ -694,6 +775,9 @@ fn sample(pending: &Pending) -> Sample {
         .iter()
         .position(|frame| frame.submitted_at >= pending.started);
     Sample {
+        action_to_rows_ms: pending
+            .rows_ready_at
+            .map(|ready| ready.duration_since(pending.started).as_secs_f64() * 1000.),
         action_to_submission_ms: pending.frames.last().map_or(0., |f| {
             f.submitted_at.duration_since(pending.started).as_secs_f64() * 1000.
         }),
@@ -828,6 +912,7 @@ mod tests {
                 fixture_root: PathBuf::from("fixtures"),
                 output: PathBuf::from("sample"),
                 scroll_seconds: 2.,
+                directory: None,
             };
             let steps = program(&request);
             assert_eq!(steps.iter().filter(|s| s.measured).count(), 1);
@@ -838,6 +923,38 @@ mod tests {
             if request.scenario.flow == "forward" {
                 assert_eq!(steps.back().unwrap().expected.entries, 24);
             }
+        }
+    }
+
+    #[test]
+    fn directory_open_measures_the_requested_path_after_optional_reopen_setup() {
+        let target = PathBuf::from("custom").join("VIDEO_TS");
+        for scenario in super::super::scenarios(true)
+            .into_iter()
+            .filter(Scenario::is_directory_open)
+        {
+            let reopen = scenario.flow == "reopen";
+            let request = WorkerRequest {
+                scenario,
+                fixture_root: PathBuf::from("fixtures"),
+                output: PathBuf::from("sample"),
+                scroll_seconds: 2.,
+                directory: Some(DirectoryOverride {
+                    path: target.clone(),
+                    entries: 17,
+                }),
+            };
+            let steps = program(&request);
+            assert_eq!(steps.len(), if reopen { 4 } else { 2 });
+            assert_ne!(steps[0].expected.path, target);
+            if reopen {
+                assert_eq!(steps[1].expected.path, target);
+                assert_eq!(steps[2].expected.path, steps[0].expected.path);
+            }
+            let measured = steps.back().unwrap();
+            assert!(measured.expected.directory_frame);
+            assert_eq!(measured.expected.path, target);
+            assert_eq!(measured.expected.entries, 17);
         }
     }
 
@@ -858,6 +975,7 @@ mod tests {
             fixture_root: temp.path().join("fixtures"),
             output: temp.path().join("sample"),
             scroll_seconds: 2.,
+            directory: None,
         };
         let config = temp.path().join("isolated");
         fs::create_dir(&config).unwrap();

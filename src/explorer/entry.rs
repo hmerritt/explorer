@@ -329,7 +329,7 @@ fn is_filesystem_directory_link(link_metadata: &Metadata) -> bool {
 }
 
 #[cfg(target_os = "windows")]
-fn is_filesystem_directory_link(link_metadata: &Metadata) -> bool {
+pub(super) fn is_filesystem_directory_link(link_metadata: &Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
     use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
@@ -588,7 +588,11 @@ mod tests {
             return;
         }
 
-        let entry = FileEntry::from_path(link).expect("entry");
+        let entry = super::super::filesystem::load_entries(temp.path(), false)
+            .expect("list directory")
+            .into_iter()
+            .find(|entry| entry.path == link)
+            .expect("entry");
 
         assert!(matches!(
             entry.kind,
@@ -619,6 +623,11 @@ mod tests {
         create_shell_shortcut(&shortcut, &target).expect("create shortcut");
 
         let entry = FileEntry::from_path(shortcut.clone()).expect("entry");
+        assert!(
+            super::super::filesystem::load_entries(temp.path(), false)
+                .expect("list directory")
+                .contains(&entry)
+        );
 
         assert!(matches!(
             entry.kind,

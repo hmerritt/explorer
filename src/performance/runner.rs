@@ -47,7 +47,7 @@ fn worker_timeout(
         None
     }
 }
-const HELP: &str = "explorer-bench list [--preset quick|full] [--filter ID]\nexplorer-bench run [--preset quick|full] [--filter ID] [--output DIRECTORY]\nexplorer-bench compare BEFORE AFTER [--allow-incompatible]\nexplorer-bench startup --help\nexplorer-bench copy-throughput --help\n\nBuild/run with: cargo run --locked --release --features benchmarks --bin explorer-bench -- COMMAND\nRun creates a new timestamped directory beneath --output (default target/performance).";
+const HELP: &str = "explorer-bench list [--preset quick|full] [--filter ID]\nexplorer-bench run [--preset quick|full] [--filter ID] [--output DIRECTORY] [--diagnostic]\nexplorer-bench run --preset full [--filter ui/directory_open] --directory PATH --expected-entries N\nexplorer-bench compare BEFORE AFTER [--allow-incompatible]\nexplorer-bench startup --help\nexplorer-bench copy-throughput --help\n\nBuild/run with: cargo run --locked --release --features benchmarks --bin explorer-bench -- COMMAND\nRun creates a new timestamped directory beneath --output (default target/performance).";
 
 pub fn main() -> Result<(), String> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
@@ -117,6 +117,8 @@ struct Options {
     preset: String,
     filter: String,
     output: PathBuf,
+    directory: Option<super::ui::DirectoryOverride>,
+    diagnostic: bool,
 }
 impl Options {
     fn matches(&self, id: &str) -> bool {
@@ -128,9 +130,17 @@ fn options(args: &[String]) -> Result<Options, String> {
         preset: "quick".into(),
         filter: String::new(),
         output: target_dir().join("performance"),
+        directory: None,
+        diagnostic: false,
     };
+    let mut directory = None;
+    let mut expected_entries = None;
     let mut args = args.iter();
     while let Some(key) = args.next() {
+        if key == "--diagnostic" {
+            options.diagnostic = true;
+            continue;
+        }
         let value = args
             .next()
             .ok_or_else(|| format!("missing value for {key}"))?;
@@ -138,11 +148,34 @@ fn options(args: &[String]) -> Result<Options, String> {
             "--preset" if value == "quick" || value == "full" => options.preset = value.clone(),
             "--filter" => options.filter = value.clone(),
             "--output" => options.output = value.into(),
+            "--directory" => {
+                directory = Some(std::path::absolute(value).map_err(|error| error.to_string())?);
+            }
+            "--expected-entries" => {
+                expected_entries =
+                    Some(value.parse().map_err(|_| {
+                        "--expected-entries requires a nonnegative integer".to_owned()
+                    })?);
+            }
             _ => {
                 return Err(format!(
                     "unknown option or invalid value: {key} {value}\n{HELP}"
                 ));
             }
+        }
+    }
+    match (directory, expected_entries) {
+        (Some(path), Some(entries)) if options.preset == "full" => {
+            if options.filter.is_empty() {
+                options.filter = "ui/directory_open".into();
+            }
+            options.directory = Some(super::ui::DirectoryOverride { path, entries });
+        }
+        (None, None) => {}
+        _ => {
+            return Err(
+                "--directory and --expected-entries require each other and --preset full".into(),
+            );
         }
     }
     Ok(options)
@@ -251,6 +284,14 @@ fn run(options: Options, scenarios: Vec<Scenario>, suites: Vec<&str>) -> Result<
         return Err("UI timing runs require --release; use list/compare with any profile".into());
     }
     let full = options.preset == "full";
+    if options.directory.is_some()
+        && (scenarios
+            .iter()
+            .any(|scenario| !scenario.is_directory_open())
+            || !suites.is_empty())
+    {
+        return Err("--directory requires a filter matching only directory-open scenarios".into());
+    }
     fs::create_dir_all(&options.output).map_err(|e| e.to_string())?;
     let root = options.output.join(format!(
         "run-{}-{}",
@@ -271,6 +312,17 @@ fn run(options: Options, scenarios: Vec<Scenario>, suites: Vec<&str>) -> Result<
         cases: BTreeMap::new(),
         incomplete_coverage: false,
     };
+    if let Some(directory) = &options.directory {
+        report
+            .metadata
+            .insert("directory".into(), directory.path.display().to_string());
+        report
+            .metadata
+            .insert("expected_entries".into(), directory.entries.to_string());
+    }
+    if options.diagnostic {
+        report.metadata.insert("diagnostic".into(), "true".into());
+    }
     println!("Results: {}", root.display());
     let video =
         report.metadata["ffmpeg"] != "unavailable" && report.metadata["ffprobe"] != "unavailable";
@@ -292,7 +344,13 @@ fn run(options: Options, scenarios: Vec<Scenario>, suites: Vec<&str>) -> Result<
             return Err(error);
         }
     };
-    let (warmups, measured) = if full { (3, 30) } else { (1, 5) };
+    let (warmups, measured) = if options.diagnostic {
+        (0, 5)
+    } else if full {
+        (3, 30)
+    } else {
+        (1, 5)
+    };
     for (index, scenario) in scenarios.iter().enumerate() {
         println!("[{}/{}] {}", index + 1, scenarios.len(), scenario.id);
         let case_root = root
@@ -311,8 +369,9 @@ fn run(options: Options, scenarios: Vec<Scenario>, suites: Vec<&str>) -> Result<
                     fixture_root: fixtures.root.clone(),
                     output: sample_root.clone(),
                     scroll_seconds: if full { 5. } else { 2. },
+                    directory: options.directory.clone(),
                 };
-                let (result, startup_ms) = match worker(&request) {
+                let (result, startup_ms) = match worker(&request, options.diagnostic) {
                     Ok(result) => result,
                     Err(error) => {
                         case.errors.push(format!("iteration {sample}: {error}"));
@@ -555,7 +614,10 @@ fn collect_criterion(
     Ok(found)
 }
 
-fn worker(request: &WorkerRequest) -> Result<(WorkerResult, Option<f64>), String> {
+fn worker(
+    request: &WorkerRequest,
+    diagnostic: bool,
+) -> Result<(WorkerResult, Option<f64>), String> {
     let request_path = request.output.join("request.json");
     fs::write(
         &request_path,
@@ -570,12 +632,24 @@ fn worker(request: &WorkerRequest) -> Result<(WorkerResult, Option<f64>), String
         .arg("worker")
         .arg(&request_path)
         .env(super::CONFIG_ENV, &config)
+        .env_remove("EXPLORER_STARTUP_TRACE")
         .stdout(Stdio::piped())
         .stderr(Stdio::from(
             fs::File::create(request.output.join("stderr.log")).map_err(|e| e.to_string())?,
         ));
+    if diagnostic {
+        command.env("EXPLORER_STARTUP_TRACE", request.output.join("trace.json"));
+    }
+    #[cfg(target_os = "windows")]
+    let job = crate::explorer::benchmark_support::WindowsJob::new()?;
     let started = Instant::now();
     let mut child = command.spawn().map_err(|e| e.to_string())?;
+    #[cfg(target_os = "windows")]
+    if let Err(error) = job.assign(&child) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(error);
+    }
     let stdout = child.stdout.take().unwrap();
     let (sender, receiver) = mpsc::channel();
     let stdout_path = request.output.join("stdout.log");
@@ -608,6 +682,10 @@ fn worker(request: &WorkerRequest) -> Result<(WorkerResult, Option<f64>), String
         thread::sleep(Duration::from_millis(10));
     };
     let completed_at = Instant::now();
+    // A worker can submit the first rows while FFmpeg is still generating
+    // thumbnails. Close its process job before waiting for inherited pipes.
+    #[cfg(target_os = "windows")]
+    drop(job);
     if timeout.is_none() {
         let _ = reader.join();
     }

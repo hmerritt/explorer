@@ -6,6 +6,8 @@ pub const REPORT_VERSION: u32 = 1;
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct Sample {
     pub action_to_submission_ms: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_to_rows_ms: Option<f64>,
     pub cpu_frame_work_ms: Vec<f64>,
     pub renderer_submission_ms: Vec<f64>,
     pub submission_intervals_ms: Vec<f64>,
@@ -59,6 +61,8 @@ pub struct Case {
     pub errors: Vec<String>,
     pub skipped: Option<String>,
     pub action_to_submission: Distribution,
+    #[serde(default)]
+    pub action_to_rows: Distribution,
     pub cpu_frame_work: Distribution,
     pub renderer_submission: Distribution,
     pub submission_intervals: Distribution,
@@ -70,6 +74,7 @@ impl Case {
     pub fn summarize(&mut self) {
         self.action_to_submission =
             distribution(self.samples.iter().map(|s| s.action_to_submission_ms));
+        self.action_to_rows = distribution(self.samples.iter().filter_map(|s| s.action_to_rows_ms));
         self.cpu_frame_work = distribution(
             self.samples
                 .iter()
@@ -123,7 +128,7 @@ impl Report {
             );
         }
         markdown.push_str("Action-to-submission excludes OS input delivery and physical display latency. Startup includes process launch and notification transport. CPU frame work excludes renderer submission. Submission intervals include compositor scheduling and repeat presentations; they are not GPU execution times.\n\n");
-        markdown.push_str("| Scenario | Samples | Median ms | p95 ms | CPU frame median ms | Interval p95 ms | Status |\n|---|---:|---:|---:|---:|---:|---|\n");
+        markdown.push_str("| Scenario | Samples | Submission median ms | Submission p95 ms | Rows ready median ms | Rows ready p95 ms | CPU frame median ms | Interval p95 ms | Status |\n|---|---:|---:|---:|---:|---:|---:|---:|---|\n");
         for (id, case) in &self.cases {
             if case.criterion_estimates.is_some() {
                 continue;
@@ -136,11 +141,13 @@ impl Report {
                 }
             });
             markdown.push_str(&format!(
-                "| {} | {} | {} | {} | {} | {} | {} |\n",
+                "| {} | {} | {} | {} | {} | {} | {} | {} | {} |\n",
                 id,
                 case.action_to_submission.count,
                 number(case.action_to_submission.median_ms),
                 number(case.action_to_submission.p95_ms),
+                number(case.action_to_rows.median_ms),
+                number(case.action_to_rows.p95_ms),
                 number(case.cpu_frame_work.median_ms),
                 number(case.submission_intervals.p95_ms),
                 status.replace('|', "\\|").replace('\n', " ")
@@ -225,6 +232,9 @@ pub fn incompatibilities(before: &Report, after: &Report) -> Vec<String> {
         "refresh_rate",
         "ffmpeg",
         "ffprobe",
+        "directory",
+        "expected_entries",
+        "diagnostic",
     ] {
         if before.metadata.get(key) != after.metadata.get(key) {
             differences.push(key.into());
@@ -286,6 +296,16 @@ pub fn compare(before: &Report, after: &Report, allow: bool) -> Result<String, S
                 "action p95",
                 left.action_to_submission.p95_ms,
                 right.action_to_submission.p95_ms,
+            ),
+            (
+                "rows ready median",
+                left.action_to_rows.median_ms,
+                right.action_to_rows.median_ms,
+            ),
+            (
+                "rows ready p95",
+                left.action_to_rows.p95_ms,
+                right.action_to_rows.p95_ms,
             ),
             (
                 "CPU frame median",

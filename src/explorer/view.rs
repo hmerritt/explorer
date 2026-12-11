@@ -27,7 +27,9 @@ use crate::explorer::{
     address_bar::AddressBarState,
     archive_diagnostics::ArchiveDiagnostics,
     clipboard::ClipboardDownload,
-    codebase_summary::{CodebaseSummary, find_git_repository_root, scan_codebase_summary},
+    codebase_summary::{
+        CodebaseSummary, codebase_summary_for_repository, find_git_repository_root,
+    },
     context_menu::ContextMenuState,
     download::{ActiveRemoteDownload, DownloadNoticeRow, YtDlpProcessControl},
     drag_drop::DropIndicator,
@@ -255,11 +257,10 @@ pub struct ExplorerView {
     pub(super) folder_size_task: Option<Task<()>>,
     pub(super) folder_size_cancel: Option<Arc<AtomicBool>>,
     pub(super) codebase_summary: Option<CodebaseSummary>,
-    pub(super) codebase_summary_generation: u64,
-    pub(super) codebase_summary_task: Option<Task<()>>,
     pub(super) git_status: Option<GitRepositoryStatus>,
-    pub(super) git_status_generation: u64,
-    pub(super) git_status_task: Option<Task<()>>,
+    repository_metadata_task: Option<Task<()>>,
+    #[cfg(test)]
+    pause_repository_discovery: Option<futures::channel::oneshot::Receiver<()>>,
     pub(super) git_entry_status: Option<GitEntryStatusSnapshot>,
     pub(super) git_entry_status_generation: u64,
     pub(super) git_entry_status_task: Option<Task<()>>,
@@ -790,11 +791,10 @@ impl ExplorerView {
             folder_size_task: None,
             folder_size_cancel: None,
             codebase_summary: None,
-            codebase_summary_generation: 0,
-            codebase_summary_task: None,
             git_status: None,
-            git_status_generation: 0,
-            git_status_task: None,
+            repository_metadata_task: None,
+            #[cfg(test)]
+            pause_repository_discovery: None,
             git_entry_status: None,
             git_entry_status_generation: 0,
             git_entry_status_task: None,
@@ -1091,7 +1091,10 @@ impl ExplorerView {
         let mut entries = entries;
 
         let sort_started = Instant::now();
-        sort_entries(&mut entries, self.file_sort);
+        {
+            let _span = crate::startup_trace::Span::new("directory_sort");
+            sort_entries(&mut entries, self.file_sort);
+        }
         crate::debug_options::log_nav_timing(
             sort_started.elapsed(),
             format_args!(
@@ -1360,7 +1363,10 @@ impl ExplorerView {
                 ),
             );
 
-            folder_preferences::wait_for_folder_views(folder_views_ready).await;
+            {
+                let _span = crate::startup_trace::Span::new("directory_wait_for_saved_view");
+                folder_preferences::wait_for_folder_views(folder_views_ready).await;
+            }
             let _ = this.update(cx, |explorer, cx| {
                 if explorer.apply_directory_load_result(state, result, None, cx) {
                     cx.notify();
@@ -1436,7 +1442,10 @@ impl ExplorerView {
                 ),
             );
 
-            folder_preferences::wait_for_folder_views(folder_views_ready).await;
+            {
+                let _span = crate::startup_trace::Span::new("directory_wait_for_saved_view");
+                folder_preferences::wait_for_folder_views(folder_views_ready).await;
+            }
             let _ = cx.update(|cx| {
                 // Resolve ownership when the load completes: the live view may
                 // have moved to another window while the filesystem was loading.
@@ -1572,6 +1581,10 @@ impl ExplorerView {
         self.schedule_sidebar_group_capacities(cx);
     }
 
+    fn is_current_directory_load(&self, path: &Path, generation: u64) -> bool {
+        self.directory_load_generation == generation && self.path == path
+    }
+
     fn apply_directory_load_result(
         &mut self,
         state: DirectoryLoadState,
@@ -1579,7 +1592,7 @@ impl ExplorerView {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.directory_load_generation != state.generation || self.path != state.path {
+        if !self.is_current_directory_load(&state.path, state.generation) {
             return false;
         }
         self.refresh_folder_view(cx);
@@ -1653,6 +1666,7 @@ impl ExplorerView {
             changed |= self.refresh_search_after_external_change(cx);
         }
         if state.schedule_metadata {
+            let _span = crate::startup_trace::Span::new("directory_schedule_metadata");
             changed |= self.schedule_entry_metadata_resolution(cx);
         }
         if state.restart_watcher {
@@ -1669,6 +1683,9 @@ impl ExplorerView {
                 cx.set_global(super::trash_ui::TrashRevision(revision));
             }
         }
+
+        #[cfg(feature = "benchmarks")]
+        crate::performance::ui::directory_rows_ready(&self.path, state.generation);
 
         changed || self.content_branch() != previous_content_branch
     }
@@ -1778,8 +1795,7 @@ impl ExplorerView {
         }
         self.schedule_pending_shell_shortcut_resolution(cx);
         let mut changed = self.schedule_folder_sizes(cx);
-        changed |= self.schedule_codebase_summary(cx);
-        changed |= self.schedule_git_status(cx);
+        changed |= self.schedule_repository_metadata(cx);
         changed |= self.schedule_git_entry_status(cx);
         changed
     }
@@ -1872,97 +1888,115 @@ impl ExplorerView {
         }));
     }
 
-    pub(super) fn schedule_codebase_summary(&mut self, cx: &mut Context<Self>) -> bool {
-        self.codebase_summary_generation = self.codebase_summary_generation.wrapping_add(1);
-        let generation = self.codebase_summary_generation;
-        let path = self.path.clone();
-        if super::remote_fs::is_remote(&path)
-            || crate::explorer::portable_devices::is_portable_path(&path)
-            || path_is_wsl_unc_root(&path)
-        {
-            let changed = self.codebase_summary.take().is_some();
-            self.codebase_summary_task = None;
-            return changed;
-        }
-        let Some(repo_root) = find_git_repository_root(&path) else {
-            let changed = self.codebase_summary.take().is_some();
-            self.codebase_summary_task = None;
-            return changed;
-        };
-
-        let mut changed = false;
-        if self
-            .codebase_summary
-            .as_ref()
-            .is_none_or(|summary| summary.repo_root != repo_root)
-        {
-            changed = self.codebase_summary.take().is_some();
-        }
-
-        let task = cx.spawn(async move |this, cx| {
-            let output_task = cx
-                .background_executor()
-                .spawn(async move { scan_codebase_summary(&path) });
-            let summary = output_task.await;
-
-            let _ = this.update(cx, |explorer, cx| {
-                if explorer.codebase_summary_generation != generation {
-                    return;
-                }
-
-                explorer.codebase_summary = summary;
-                explorer.codebase_summary_task = None;
-                cx.notify();
-            });
-        });
-        self.codebase_summary_task = Some(task);
-        changed
+    pub(super) fn clear_repository_metadata(&mut self) -> bool {
+        self.repository_metadata_task = None;
+        let had_summary = self.codebase_summary.take().is_some();
+        let had_status = self.git_status.take().is_some();
+        had_summary || had_status
     }
 
-    pub(super) fn schedule_git_status(&mut self, cx: &mut Context<Self>) -> bool {
-        self.git_status_generation = self.git_status_generation.wrapping_add(1);
-        let generation = self.git_status_generation;
+    fn schedule_repository_metadata(&mut self, cx: &mut Context<Self>) -> bool {
         let path = self.path.clone();
         if super::remote_fs::is_remote(&path)
             || crate::explorer::portable_devices::is_portable_path(&path)
             || path_is_wsl_unc_root(&path)
         {
-            let changed = self.git_status.take().is_some();
-            self.git_status_task = None;
-            return changed;
+            return self.clear_repository_metadata();
         }
-        let Some(repo_root) = find_git_repository_root(&path) else {
-            let changed = self.git_status.take().is_some();
-            self.git_status_task = None;
-            return changed;
-        };
 
+        let generation = self.directory_load_generation;
+        let probe_path = path.clone();
+        #[cfg(test)]
+        let wait = self.pause_repository_discovery.take();
+        let probe = cx.background_executor().spawn(async move {
+            #[cfg(test)]
+            if let Some(wait) = wait {
+                let _ = wait.await;
+            }
+            find_git_repository_root(&probe_path)
+        });
+        self.repository_metadata_task = Some(cx.spawn(async move |this, cx| {
+            let root = probe.await;
+            let current = this.update(cx, |view, cx| {
+                if !view.is_current_directory_load(&path, generation) {
+                    return false;
+                }
+                let Some(root) = root.as_ref() else {
+                    if view.clear_repository_metadata() {
+                        cx.notify();
+                    }
+                    return false;
+                };
+                if view.discard_other_repository_metadata(root) {
+                    cx.notify();
+                }
+                true
+            });
+            if !matches!(current, Ok(true)) {
+                return;
+            }
+            let Some(root) = root else { return };
+
+            // Publish branch status independently of the codebase scan.
+            let status_path = path.clone();
+            let status = cx
+                .background_executor()
+                .spawn(async move { scan_git_repository_status(&status_path) });
+            let summary = cx
+                .background_executor()
+                .spawn(async move { codebase_summary_for_repository(root) });
+            let mut status_cx = cx.clone();
+            futures::join!(
+                async {
+                    let status = status.await;
+                    let _ = this.update(&mut status_cx, |view, cx| {
+                        if view.is_current_directory_load(&path, generation)
+                            && view.git_status != status
+                        {
+                            view.git_status = status;
+                            cx.notify();
+                        }
+                    });
+                },
+                async {
+                    let summary = Some(summary.await);
+                    let _ = this.update(cx, |view, cx| {
+                        if view.is_current_directory_load(&path, generation)
+                            && view.codebase_summary != summary
+                        {
+                            view.codebase_summary = summary;
+                            cx.notify();
+                        }
+                    });
+                },
+            );
+            let _ = this.update(cx, |view, _| {
+                if view.is_current_directory_load(&path, generation) {
+                    view.repository_metadata_task = None;
+                }
+            });
+        }));
+        false
+    }
+
+    fn discard_other_repository_metadata(&mut self, root: &Path) -> bool {
         let mut changed = false;
         if self
             .git_status
             .as_ref()
-            .is_none_or(|status| status.repo_root != repo_root)
+            .is_some_and(|status| status.repo_root != root)
         {
-            changed = self.git_status.take().is_some();
+            self.git_status = None;
+            changed = true;
         }
-
-        let task = cx.spawn(async move |this, cx| {
-            let output_task = cx
-                .background_executor()
-                .spawn(async move { scan_git_repository_status(&path) });
-            let status = output_task.await;
-
-            let _ = this.update(cx, |explorer, cx| {
-                if explorer.git_status_generation != generation {
-                    return;
-                }
-
-                explorer.git_status = status;
-                explorer.git_status_task = None;
-                cx.notify();
-            });
-        });
-        self.git_status_task = Some(task);
+        if self
+            .codebase_summary
+            .as_ref()
+            .is_some_and(|summary| summary.repo_root != root)
+        {
+            self.codebase_summary = None;
+            changed = true;
+        }
         changed
     }
 
@@ -4519,6 +4553,90 @@ mod tests {
                 assert_eq!(view.entries.len(), 1);
                 assert_eq!(view.entries[0].name, "file.txt");
             });
+        });
+    }
+
+    #[gpui::test]
+    fn first_directory_rows_are_visible_while_git_discovery_is_pending(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let temp = crate::explorer::test_support::TempDir::new();
+        let path = temp.path().to_path_buf();
+        git2::Repository::init(&path).unwrap();
+        std::fs::write(path.join("lib.rs"), "pub fn sample() {}\n").unwrap();
+
+        let (resume, wait) = futures::channel::oneshot::channel();
+        let (view, cx) = cx.add_window_view({
+            let path = path.clone();
+            move |window, cx| {
+                let focus = cx.focus_handle();
+                focus.focus(window);
+                let mut view = ExplorerView::new_unloaded_with_settings_for_test(
+                    path,
+                    Some(focus),
+                    &test_explorer_settings(),
+                );
+                view.pause_repository_discovery = Some(wait);
+                view.reload_for_navigation_async(Vec::new(), false, cx);
+                view
+            }
+        });
+        cx.run_until_parked();
+        cx.read_entity(&view, |view, _| {
+            assert_eq!(view.content_branch(), ExplorerContentBranch::List);
+            assert!(view.entries.iter().any(|entry| entry.name == "lib.rs"));
+            assert!(view.repository_metadata_task.is_some());
+            assert!(view.codebase_summary.is_none());
+        });
+
+        resume.send(()).unwrap();
+        cx.run_until_parked();
+        cx.read_entity(&view, |view, _| {
+            assert_eq!(view.codebase_summary.as_ref().unwrap().repo_root, path);
+            assert!(view.repository_metadata_task.is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn superseded_git_discovery_cannot_publish_after_navigation(cx: &mut gpui::TestAppContext) {
+        let temp = crate::explorer::test_support::TempDir::new();
+        let repo = temp.path().join("repo");
+        let other = temp.path().join("other");
+        git2::Repository::init(&repo).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        std::fs::write(repo.join("lib.rs"), "pub fn sample() {}\n").unwrap();
+        std::fs::write(other.join("file.txt"), "other").unwrap();
+        let (resume, wait) = futures::channel::oneshot::channel();
+        let (view, cx) = cx.add_window_view(move |window, cx| {
+            let focus = cx.focus_handle();
+            focus.focus(window);
+            let mut view = ExplorerView::new_unloaded_with_settings_for_test(
+                repo,
+                Some(focus),
+                &test_explorer_settings(),
+            );
+            view.pause_repository_discovery = Some(wait);
+            view.reload_for_navigation_async(Vec::new(), false, cx);
+            view
+        });
+        cx.run_until_parked();
+        cx.update(|_, app| {
+            view.update(app, |view, cx| {
+                assert!(view.repository_metadata_task.is_some());
+                view.navigate_to_directory_with_watcher(
+                    other.clone(),
+                    crate::explorer::navigation::HistoryMode::Record,
+                    cx,
+                );
+            });
+        });
+        let _ = resume.send(());
+        cx.run_until_parked();
+        cx.read_entity(&view, |view, _| {
+            assert_eq!(view.path(), other.as_path());
+            assert_eq!(names(&view.entries), ["file.txt"]);
+            assert!(view.codebase_summary.is_none());
+            assert!(view.git_status.is_none());
         });
     }
 

@@ -23,27 +23,26 @@ pub(super) struct CodebaseLanguageSummary {
     pub(super) color: u32,
 }
 
+#[cfg(test)]
 pub(super) fn scan_codebase_summary(path: &Path) -> Option<CodebaseSummary> {
-    let repo_root = find_git_repository_root(path)?;
-    let (total_code, languages) = language_summary_for_repository(&repo_root);
-    Some(CodebaseSummary {
-        repo_root,
-        total_code,
-        languages,
-    })
+    find_git_repository_root(path).map(codebase_summary_for_repository)
 }
 
 pub(super) fn scan_direct_codebase_summary(path: &Path) -> Option<CodebaseSummary> {
-    let repo_root = direct_git_repository_root(path)?;
+    direct_git_repository_root(path).map(codebase_summary_for_repository)
+}
+
+pub(super) fn codebase_summary_for_repository(repo_root: PathBuf) -> CodebaseSummary {
     let (total_code, languages) = language_summary_for_repository(&repo_root);
-    Some(CodebaseSummary {
+    CodebaseSummary {
         repo_root,
         total_code,
         languages,
-    })
+    }
 }
 
 pub(super) fn find_git_repository_root(path: &Path) -> Option<PathBuf> {
+    let _span = crate::startup_trace::Span::new("git_root_discovery");
     let mut current = path;
     loop {
         if current.join(".git").is_dir() {

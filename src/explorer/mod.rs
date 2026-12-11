@@ -146,6 +146,8 @@ pub(crate) use tooltip::explorer_tooltip;
 #[cfg(feature = "benchmarks")]
 pub mod benchmark_support {
     pub(crate) use super::benchmark_ui::*;
+    #[cfg(target_os = "windows")]
+    pub(crate) use super::download::WindowsJob;
     pub use super::filesystem::benchmark_support::{
         copy_paths, copy_with_cancel_after_progress, execute_prepared_archive_extraction,
         execute_prepared_copy, extract_archives, extract_archives_with_progress, list_archive,

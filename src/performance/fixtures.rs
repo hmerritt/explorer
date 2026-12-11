@@ -5,7 +5,8 @@ use std::{
     process::Command,
 };
 
-pub const FIXTURE_VERSION: &str = "performance-fixtures-v1";
+pub const FIXTURE_VERSION: &str = "performance-fixtures-v2";
+pub(super) const SMALL_DIRECTORY_ENTRIES: usize = 16;
 
 #[derive(Clone, Debug)]
 pub struct Fixtures {
@@ -18,6 +19,10 @@ impl Fixtures {
     }
     pub fn media(&self, kind: &str) -> PathBuf {
         self.root.join(kind)
+    }
+
+    pub(super) fn small_directory(&self) -> PathBuf {
+        self.root.join("directory-open")
     }
 
     pub fn ensure(parent: &Path, video: bool) -> Result<Self, String> {
@@ -152,6 +157,13 @@ impl Fixtures {
                 return Err(format!("empty media fixture: {folder}/{name}"));
             }
         }
+        if fs::read_dir(self.small_directory())
+            .map_err(|error| error.to_string())?
+            .count()
+            != SMALL_DIRECTORY_ENTRIES
+        {
+            return Err("small directory fixture has changed".into());
+        }
         Ok(())
     }
 }
@@ -178,6 +190,14 @@ fn canonical_fixture_path(path: &Path) -> Result<PathBuf, String> {
 }
 
 fn create(root: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let small = root.join("directory-open");
+    fs::create_dir(&small)?;
+    for i in 0..SMALL_DIRECTORY_ENTRIES {
+        fs::write(
+            small.join(format!("file-{i:02}.txt")),
+            b"directory fixture\n",
+        )?;
+    }
     for count in [0, 100, 1_000, 10_000] {
         let folder = root.join(format!("mixed-{count}"));
         fs::create_dir(&folder)?;
