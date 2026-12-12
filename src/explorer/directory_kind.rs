@@ -1,7 +1,5 @@
 use crate::explorer::filesystem::{
-    local_drive_roots, macos_applications_dir, macos_bin_dir, user_desktop_dir, user_documents_dir,
-    user_downloads_dir, user_home_dir, user_music_dir, user_pictures_dir, user_videos_dir,
-    windows_local_os_drive_root, wsl_drive_roots,
+    macos_applications_dir, macos_bin_dir, user_home_dir, windows_local_os_drive_root,
 };
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -22,87 +20,159 @@ pub enum DirectoryKind {
     DriveWsl,
 }
 
-static SPECIAL_DIRS: OnceLock<Vec<(PathBuf, DirectoryKind)>> = OnceLock::new();
-
-pub(super) fn preload_directory_kinds() {
-    SPECIAL_DIRS.get_or_init(discover_directory_kinds);
+#[derive(Default)]
+pub(super) struct DirectoryKinds {
+    known_folders: OnceLock<Vec<(PathBuf, DirectoryKind)>>,
+    drives: OnceLock<Vec<(PathBuf, DirectoryKind)>>,
 }
 
-fn discover_directory_kinds() -> Vec<(PathBuf, DirectoryKind)> {
+pub(super) static DIRECTORY_KINDS: DirectoryKinds = DirectoryKinds {
+    known_folders: OnceLock::new(),
+    drives: OnceLock::new(),
+};
+
+impl DirectoryKinds {
+    pub(super) fn preload_known_folders(
+        &self,
+        discover: impl FnOnce() -> Vec<(PathBuf, DirectoryKind)>,
+    ) {
+        self.known_folders.get_or_init(discover);
+    }
+
+    pub(super) fn preload_drives(&self, roots: &[PathBuf], wsl_roots: &[PathBuf]) {
+        self.drives.get_or_init(|| {
+            let mut drives = Vec::new();
+            if let Some(root) = windows_local_os_drive_root() {
+                drives.push((root, DirectoryKind::DriveWindows));
+            }
+            drives.extend(
+                roots
+                    .iter()
+                    .map(|root| (root.clone(), DirectoryKind::Drive)),
+            );
+            drives.extend(
+                wsl_roots
+                    .iter()
+                    .map(|root| (root.clone(), DirectoryKind::DriveWsl)),
+            );
+            drives
+        });
+    }
+
+    // Renderers must never wait for either background scan.
+    pub(super) fn resolve(&self, path: &Path) -> Option<DirectoryKind> {
+        self.drives
+            .get()
+            .into_iter()
+            .chain(self.known_folders.get())
+            .flatten()
+            .find(|(p, _)| p == path)
+            .map(|(_, kind)| *kind)
+    }
+}
+
+pub(super) fn discover_known_folders() -> Vec<(PathBuf, DirectoryKind)> {
     let home = user_home_dir();
-    let mut dirs = Vec::new();
+    let mut folders = Vec::new();
+    if let Some(path) = &home {
+        folders.push((path.clone(), DirectoryKind::Home));
+    }
 
-        #[cfg(target_os = "windows")]
-        if let Some(root) = windows_local_os_drive_root() {
-            dirs.push((root.clone(), DirectoryKind::DriveWindows));
-        }
+    #[cfg(target_os = "windows")]
+    let user_folders = {
+        use crate::explorer::filesystem::known_folder_path_with_flags;
+        use windows::Win32::UI::Shell::{
+            FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_Music,
+            FOLDERID_Pictures, FOLDERID_Videos, KF_FLAG_DONT_VERIFY,
+        };
 
-        for root in local_drive_roots() {
-            dirs.push((root.clone(), DirectoryKind::Drive));
-        }
-        for root in wsl_drive_roots() {
-            dirs.push((root.clone(), DirectoryKind::DriveWsl));
-        }
+        // Resolve redirected paths without probing each target. Pins check existence separately.
+        [
+            (FOLDERID_Desktop, DirectoryKind::Desktop),
+            (FOLDERID_Documents, DirectoryKind::Documents),
+            (FOLDERID_Downloads, DirectoryKind::Downloads),
+            (FOLDERID_Pictures, DirectoryKind::Pictures),
+            (FOLDERID_Videos, DirectoryKind::Videos),
+            (FOLDERID_Music, DirectoryKind::Music),
+        ]
+        .map(|(id, kind)| (known_folder_path_with_flags(&id, KF_FLAG_DONT_VERIFY), kind))
+    };
 
-        if let Some(p) = &home {
-            dirs.push((p.clone(), DirectoryKind::Home));
-        }
-        if let Some(p) = user_desktop_dir(home.as_deref()) {
-            dirs.push((p, DirectoryKind::Desktop));
-        }
-        if let Some(p) = user_documents_dir(home.as_deref()) {
-            dirs.push((p, DirectoryKind::Documents));
-        }
-        if let Some(p) = user_downloads_dir(home.as_deref()) {
-            dirs.push((p, DirectoryKind::Downloads));
-        }
-        if let Some(p) = user_pictures_dir(home.as_deref()) {
-            dirs.push((p, DirectoryKind::Pictures));
-        }
-        if let Some(p) = user_videos_dir(home.as_deref()) {
-            dirs.push((p, DirectoryKind::Videos));
-        }
-        if let Some(p) = user_music_dir(home.as_deref()) {
-            dirs.push((p, DirectoryKind::Music));
-        }
+    #[cfg(not(target_os = "windows"))]
+    let user_folders = {
+        use crate::explorer::filesystem::{
+            user_desktop_dir, user_documents_dir, user_downloads_dir, user_music_dir,
+            user_pictures_dir, user_videos_dir,
+        };
 
-        if let Some(p) = macos_applications_dir() {
-            dirs.push((p, DirectoryKind::Applications));
+        let home = home.as_deref();
+        [
+            (user_desktop_dir(home), DirectoryKind::Desktop),
+            (user_documents_dir(home), DirectoryKind::Documents),
+            (user_downloads_dir(home), DirectoryKind::Downloads),
+            (user_pictures_dir(home), DirectoryKind::Pictures),
+            (user_videos_dir(home), DirectoryKind::Videos),
+            (user_music_dir(home), DirectoryKind::Music),
+        ]
+    };
+    for (path, kind) in user_folders.into_iter().chain([
+        (macos_applications_dir(), DirectoryKind::Applications),
+        (macos_bin_dir(home.as_deref()), DirectoryKind::Bin),
+    ]) {
+        if let Some(path) = path {
+            folders.push((path, kind));
         }
-        if let Some(p) = macos_bin_dir(home.as_deref()) {
-            dirs.push((p, DirectoryKind::Bin));
-        }
-
-    dirs
+    }
+    folders
 }
 
 pub fn resolve_directory_kind(path: &Path) -> Option<DirectoryKind> {
-    #[cfg(test)]
-    preload_directory_kinds();
-
-    SPECIAL_DIRS
-        .get()?
-        .iter()
-        .find(|(p, _)| p == path)
-        .map(|(_, k)| *k)
+    DIRECTORY_KINDS.resolve(path)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::explorer::test_support::TempDir;
-    use std::fs;
 
     #[test]
-    fn test_resolve_directory_kind() {
-        let temp = TempDir::new();
-        let home = temp.path().join("home");
-        let desktop = home.join("Desktop");
-        fs::create_dir_all(&desktop).unwrap();
+    fn folder_and_drive_scans_publish_independently() {
+        let kinds = DirectoryKinds::default();
+        let drive = PathBuf::from("drive");
+        let wsl = PathBuf::from("wsl");
+        kinds.preload_drives(std::slice::from_ref(&drive), std::slice::from_ref(&wsl));
+        assert_eq!(kinds.resolve(&drive), Some(DirectoryKind::Drive));
+        assert_eq!(kinds.resolve(&wsl), Some(DirectoryKind::DriveWsl));
+        assert!(kinds.known_folders.get().is_none());
 
-        // We can't easily mock user_home_dir without environment manipulation,
-        // but we can test that it returns None for unknown paths.
-        assert_eq!(resolve_directory_kind(temp.path()), None);
-        assert_eq!(resolve_directory_kind(&home), None);
+        kinds.preload_known_folders(|| vec![(drive.clone(), DirectoryKind::Documents)]);
+        kinds.preload_known_folders(|| panic!("known folders should only be scanned once"));
+        assert_eq!(kinds.resolve(&drive), Some(DirectoryKind::Drive));
+        assert_eq!(kinds.resolve(&drive.join("Documents")), None);
+    }
+
+    #[test]
+    fn known_folders_match_platform_paths() {
+        use crate::explorer::filesystem::{
+            user_desktop_dir, user_documents_dir, user_downloads_dir, user_music_dir,
+            user_pictures_dir, user_videos_dir,
+        };
+
+        let folders = discover_known_folders();
+        let home = user_home_dir();
+        let home = home.as_deref();
+        for (path, kind) in [
+            (user_desktop_dir(home), DirectoryKind::Desktop),
+            (user_documents_dir(home), DirectoryKind::Documents),
+            (user_downloads_dir(home), DirectoryKind::Downloads),
+            (user_pictures_dir(home), DirectoryKind::Pictures),
+            (user_videos_dir(home), DirectoryKind::Videos),
+            (user_music_dir(home), DirectoryKind::Music),
+            (macos_applications_dir(), DirectoryKind::Applications),
+            (macos_bin_dir(home), DirectoryKind::Bin),
+        ] {
+            if let Some(path) = path {
+                assert!(folders.contains(&(path, kind)), "missing {kind:?}");
+            }
+        }
     }
 }

@@ -98,13 +98,18 @@ pub(crate) fn user_home_dir() -> Option<PathBuf> {
 
 #[cfg(target_os = "windows")]
 fn known_folder_path(folder_id: &windows::core::GUID) -> Option<PathBuf> {
-    use windows::Win32::{
-        System::Com::CoTaskMemFree,
-        UI::Shell::{KNOWN_FOLDER_FLAG, SHGetKnownFolderPath},
-    };
+    known_folder_path_with_flags(folder_id, windows::Win32::UI::Shell::KF_FLAG_DEFAULT)
+}
+
+#[cfg(target_os = "windows")]
+pub(super) fn known_folder_path_with_flags(
+    folder_id: &windows::core::GUID,
+    flags: windows::Win32::UI::Shell::KNOWN_FOLDER_FLAG,
+) -> Option<PathBuf> {
+    use windows::Win32::{System::Com::CoTaskMemFree, UI::Shell::SHGetKnownFolderPath};
 
     unsafe {
-        let known_folder = SHGetKnownFolderPath(folder_id, KNOWN_FOLDER_FLAG(0), None).ok()?;
+        let known_folder = SHGetKnownFolderPath(folder_id, flags, None).ok()?;
         let path = known_folder.to_string().ok().map(PathBuf::from);
         CoTaskMemFree(Some(known_folder.as_ptr().cast()));
         path

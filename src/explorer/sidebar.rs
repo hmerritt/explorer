@@ -7,6 +7,7 @@ use std::{
 
 use gpui::{App, BorrowAppContext, Global};
 
+use crate::explorer::directory_kind::{DIRECTORY_KINDS, DirectoryKinds, discover_known_folders};
 #[cfg(target_os = "windows")]
 use crate::explorer::entry::shell_shortcut_target;
 use crate::explorer::filesystem::{
@@ -16,9 +17,7 @@ use crate::explorer::filesystem::{
 use crate::explorer::portable_devices::{
     PortableDeviceRoot, discover_portable_device_roots, portable_device_roots,
 };
-use crate::explorer::{
-    DirectoryKind, drive_display_label, local_drive_roots, resolve_directory_kind, wsl_drive_roots,
-};
+use crate::explorer::{DirectoryKind, drive_display_label, local_drive_roots, wsl_drive_roots};
 use crate::settings::{
     SidebarHiddenItem, SidebarOrderItem, SidebarSettings, expand_configured_path,
 };
@@ -59,7 +58,10 @@ pub(super) fn sidebar_sections(
     filesystem_name: &str,
 ) -> SidebarSections {
     let _span = crate::startup_trace::Span::new("sidebar_discovery");
-    let (network_roots, drive_roots) = local_drive_roots()
+    let roots = local_drive_roots();
+    let wsl_roots = wsl_drive_roots();
+    DIRECTORY_KINDS.preload_drives(&roots, &wsl_roots);
+    let (network_roots, drive_roots) = roots
         .into_iter()
         .partition(|path| path_is_remote_drive(path));
     let google_drive_visible = !settings
@@ -74,7 +76,7 @@ pub(super) fn sidebar_sections(
         network_drives(),
         google_drive_item(google_drive_visible),
         onedrive_item(onedrive_visible),
-        wsl_drive_roots(),
+        wsl_roots,
         portable_device_roots(),
     );
     append_remote_items(&mut sections, settings, super::remote_fs::site_is_connected);
@@ -250,12 +252,14 @@ fn scan_sidebar_part(
 ) -> Option<SidebarSections> {
     Some(match part {
         Discovery::Pins => SidebarSections {
-            user_directories: configured_sidebar_items(&settings.pinned, &filesystem_name),
+            user_directories: configured_sidebar_items(&settings.pinned, filesystem_name),
             ..SidebarSections::default()
         },
         Discovery::Mounts => {
-            super::directory_kind::preload_directory_kinds();
-            let (network_roots, drive_roots) = local_drive_roots()
+            let roots = local_drive_roots();
+            let wsl_roots = wsl_drive_roots();
+            DIRECTORY_KINDS.preload_drives(&roots, &wsl_roots);
+            let (network_roots, drive_roots) = roots
                 .into_iter()
                 .partition(|path| path_is_remote_drive(path));
             let mut network = network_drive_items_from_roots(network_roots, &filesystem_name);
@@ -271,7 +275,7 @@ fn scan_sidebar_part(
             SidebarSections {
                 drives: drive_items_from_roots(drive_roots, &filesystem_name),
                 network_drives: network,
-                wsl_drives: wsl_drive_items_from_roots(wsl_drive_roots()),
+                wsl_drives: wsl_drive_items_from_roots(wsl_roots),
                 ..SidebarSections::default()
             }
         }
@@ -485,6 +489,22 @@ fn configured_sidebar_items(
     configured_items: &[PathBuf],
     filesystem_name: &str,
 ) -> Vec<SidebarItem> {
+    configured_sidebar_items_with(
+        configured_items,
+        filesystem_name,
+        &DIRECTORY_KINDS,
+        discover_known_folders,
+    )
+}
+
+fn configured_sidebar_items_with(
+    configured_items: &[PathBuf],
+    filesystem_name: &str,
+    kinds: &DirectoryKinds,
+    discover: impl FnOnce() -> Vec<(PathBuf, DirectoryKind)>,
+) -> Vec<SidebarItem> {
+    // Classify the first snapshot even when mount discovery hasn't finished.
+    kinds.preload_known_folders(discover);
     configured_items
         .iter()
         .enumerate()
@@ -493,7 +513,7 @@ fn configured_sidebar_items(
             if !path.is_dir() {
                 return None;
             }
-            let kind = sidebar_item_kind_for_path(&path);
+            let kind = sidebar_item_kind(kinds.resolve(&path));
             let label = sidebar_item_label_for_path(&path, kind, filesystem_name);
             Some(SidebarItem {
                 label,
@@ -505,8 +525,8 @@ fn configured_sidebar_items(
         .collect()
 }
 
-fn sidebar_item_kind_for_path(path: &Path) -> SidebarItemKind {
-    match resolve_directory_kind(path) {
+fn sidebar_item_kind(kind: Option<DirectoryKind>) -> SidebarItemKind {
+    match kind {
         Some(DirectoryKind::Drive) => SidebarItemKind::Drive,
         Some(DirectoryKind::DriveWindows) => SidebarItemKind::DriveWindows,
         Some(DirectoryKind::DriveWsl) => SidebarItemKind::DriveWsl,
@@ -759,6 +779,85 @@ mod tests {
     use crate::explorer::test_support::TempDir;
     use crate::settings::{RemoteSidebarItem, SidebarGroupKind, SidebarSettings};
     use std::fs;
+
+    #[gpui::test]
+    fn first_pins_have_known_folder_icons_while_mounts_are_stalled(cx: &mut gpui::TestAppContext) {
+        use futures::channel::oneshot;
+
+        let temp = TempDir::new();
+        let downloads = temp.path().join("Downloads");
+        let documents = temp.path().join("redirected").join("Work");
+        let pictures = temp.path().join("Pictures");
+        let custom = temp.path().join("other").join("Downloads");
+        let pins = vec![
+            downloads.clone(),
+            custom,
+            documents.clone(),
+            pictures.clone(),
+        ];
+        for path in &pins {
+            fs::create_dir_all(path).unwrap();
+        }
+
+        let kinds = DirectoryKinds::default();
+        assert_eq!(kinds.resolve(&downloads), None);
+        let (release, gate) = oneshot::channel();
+        cx.update(|cx| {
+            let mut settings = crate::settings::ExplorerSettings::default();
+            settings.sidebar.pinned = pins;
+            cx.set_global(crate::settings::SettingsState::for_test(settings));
+            cx.set_global(SidebarCatalog::default());
+            SidebarCatalog::refresh_part_with(Discovery::Mounts, cx, |_, _| async move {
+                gate.await.unwrap();
+                None
+            });
+            SidebarCatalog::refresh_part_with(Discovery::Pins, cx, |settings, name| async move {
+                let user_directories =
+                    configured_sidebar_items_with(&settings.pinned, &name, &kinds, || {
+                        vec![
+                            (downloads, DirectoryKind::Downloads),
+                            (documents, DirectoryKind::Documents),
+                            (pictures, DirectoryKind::Pictures),
+                        ]
+                    });
+                Some(SidebarSections {
+                    user_directories,
+                    ..Default::default()
+                })
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let catalog = cx.global::<SidebarCatalog>();
+            assert!(catalog.running[Discovery::Mounts as usize].get());
+            let sections =
+                catalog.sections(&cx.global::<crate::settings::SettingsState>().value.sidebar);
+            let items = sections.user_directories;
+            assert_eq!(
+                items
+                    .iter()
+                    .map(|item| (item.label.as_str(), item.kind))
+                    .collect::<Vec<_>>(),
+                [
+                    (
+                        "Downloads",
+                        SidebarItemKind::Directory(DirectoryKind::Downloads)
+                    ),
+                    ("Downloads", SidebarItemKind::CustomDirectory),
+                    (
+                        "Documents",
+                        SidebarItemKind::Directory(DirectoryKind::Documents)
+                    ),
+                    (
+                        "Pictures",
+                        SidebarItemKind::Directory(DirectoryKind::Pictures)
+                    ),
+                ]
+            );
+        });
+        release.send(()).unwrap();
+        cx.run_until_parked();
+    }
 
     #[gpui::test]
     fn stalled_pins_keep_their_snapshot_while_mount_discovery_completes(
