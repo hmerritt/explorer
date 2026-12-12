@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use futures::AsyncReadExt;
+use futures::{AsyncReadExt, FutureExt, StreamExt, channel::mpsc, stream::FuturesUnordered};
 use gpui::{App, BorrowAppContext, Context, Global, RenderImage};
 use serde::{Deserialize, Serialize};
 
@@ -17,7 +17,10 @@ use crate::{
     settings::{ConfigPlatform, config_dir_for},
 };
 
-const NATIVE_ICON_LOAD_INTERVAL: Duration = Duration::from_millis(16);
+const DISK_READ_LIMIT: usize = 4;
+const EXTRACT_LIMIT: usize = if cfg!(target_os = "windows") { 4 } else { 1 };
+const WRITE_BATCH_LIMIT: usize = 64;
+const URL_ICON_LOAD_INTERVAL: Duration = Duration::from_millis(16);
 const URL_ICON_RETRY_INTERVAL: Duration = Duration::from_secs(30);
 const NATIVE_ICON_CACHE_VERSION: &str = "native-icons-v1";
 const URL_ICON_CACHE_VERSION: &str = "url-icons-v1";
@@ -91,7 +94,9 @@ impl UrlIconCache {
 
 pub(crate) fn initialize(cx: &mut App) {
     super::image_memory::initialize(cx);
-    cx.set_global(NativeIconCache::new());
+    let cache = NativeIconCache::new();
+    cache.inner.borrow_mut().store.start_writer(cx);
+    cx.set_global(cache);
     cx.set_global(UrlIconCache::new());
 }
 
@@ -140,6 +145,11 @@ enum WindowsIconRequest {
 struct NativeIconCacheInner {
     states: HashMap<String, NativeIconState>,
     pending: VecDeque<String>,
+    disk_pending: VecDeque<String>,
+    refresh: VecDeque<NativeIconLoadJob>,
+    // Each view replaces its token at the beginning of its next render.
+    demand: HashMap<String, Vec<std::rc::Weak<()>>>,
+    wake: Option<mpsc::Sender<()>>,
     loader_running: bool,
     next_load_id: u64,
     store: DiskIconStore,
@@ -192,6 +202,10 @@ impl NativeIconCacheInner {
     fn clear_memory(&mut self) {
         // next_load_id remains monotonic so old completions cannot match new jobs.
         self.pending = VecDeque::new();
+        self.disk_pending = VecDeque::new();
+        self.refresh = VecDeque::new();
+        self.demand = HashMap::new();
+        self.wake = None;
         self.loader_running = false;
         self.retention.clear();
         for state in std::mem::take(&mut self.states).into_values() {
@@ -205,6 +219,10 @@ impl NativeIconCacheInner {
         Self {
             states: HashMap::new(),
             pending: VecDeque::new(),
+            disk_pending: VecDeque::new(),
+            refresh: VecDeque::new(),
+            demand: HashMap::new(),
+            wake: None,
             loader_running: false,
             next_load_id: 0,
             store,
@@ -213,63 +231,137 @@ impl NativeIconCacheInner {
         }
     }
 
+    #[cfg(test)]
     fn icon_for_request(&mut self, request: NativeIconRequest) -> (Option<Arc<RenderImage>>, bool) {
+        self.request_icon(request, &Default::default())
+    }
+
+    fn request_icon(
+        &mut self,
+        request: NativeIconRequest,
+        token: &std::rc::Rc<()>,
+    ) -> (Option<Arc<RenderImage>>, bool) {
+        let state = self.states.get(&request.key);
         self.retention.touch(&request.key);
-        if let Some(state) = self.states.get(&request.key) {
+        if matches!(
+            state,
+            Some(NativeIconState::Ready(_) | NativeIconState::Failed(_))
+        ) {
+            return (state.and_then(NativeIconState::icon), false);
+        }
+        let consumers = self.demand.entry(request.key.clone()).or_default();
+        consumers.retain(|consumer| consumer.strong_count() > 0);
+        let consumer = std::rc::Rc::downgrade(token);
+        if !consumers.iter().any(|other| other.ptr_eq(&consumer)) {
+            consumers.push(consumer);
+        }
+        if let Some(state) = state {
             return (state.icon(), false);
         }
 
-        self.pending.push_back(request.key.clone());
+        let queue = if self.store.icon_hash(&request.key).is_some() {
+            &mut self.disk_pending
+        } else {
+            &mut self.pending
+        };
+        queue.push_back(request.key.clone());
         self.states.insert(
             request.key.clone(),
             NativeIconState::Pending {
-                request: request.clone(),
+                request,
                 queued_at: Instant::now(),
             },
         );
-
-        (None, self.start_loader())
-    }
-
-    fn start_loader(&mut self) -> bool {
-        if self.loader_running || self.pending.is_empty() {
-            return false;
+        if let Some(wake) = &mut self.wake {
+            // One outstanding signal is enough to refill both lanes.
+            let _ = wake.try_send(());
         }
-
+        let start = !self.loader_running;
         self.loader_running = true;
-        true
+        (None, start)
     }
 
-    fn next_load_job(&mut self) -> Option<NativeIconLoadJob> {
-        while let Some(key) = self.pending.pop_front() {
-            let Some(NativeIconState::Pending { request, queued_at }) = self.states.remove(&key)
-            else {
-                continue;
-            };
+    fn visible(&self, key: &str) -> bool {
+        self.demand
+            .get(key)
+            .is_some_and(|views| views.iter().any(|view| view.strong_count() > 0))
+    }
 
-            let stale_hash = self.store.icon_hash(&request.key).map(ToOwned::to_owned);
-            let cache_dir = self.store.cache_dir().map(Path::to_path_buf);
-            let load_id = self.next_load_id;
-            self.next_load_id = self.next_load_id.wrapping_add(1);
-            self.states.insert(
-                key,
-                NativeIconState::Loading {
-                    load_id,
-                    icon: None,
-                },
-            );
-
-            return Some(NativeIconLoadJob {
-                request,
+    fn begin_job(&mut self, key: String) -> NativeIconLoadJob {
+        let Some(NativeIconState::Pending { request, queued_at }) = self.states.remove(&key) else {
+            unreachable!("queued icons must have a pending request");
+        };
+        let stale_hash = self.store.icon_hash(&key).map(ToOwned::to_owned);
+        let cache_dir = self.store.cache_dir().map(Path::to_path_buf);
+        let load_id = self.next_load_id;
+        self.next_load_id = self.next_load_id.wrapping_add(1);
+        self.states.insert(
+            key,
+            NativeIconState::Loading {
                 load_id,
-                queued_at,
-                cache_dir,
-                stale_hash,
-            });
+                icon: None,
+            },
+        );
+        NativeIconLoadJob {
+            request,
+            load_id,
+            queued_at,
+            cache_dir,
+            stale_hash,
         }
+    }
 
-        self.loader_running = false;
-        None
+    fn next_disk_jobs(&mut self) -> Option<Vec<NativeIconLoadJob>> {
+        let index = self
+            .disk_pending
+            .iter()
+            .position(|key| self.visible(key))
+            .unwrap_or(0);
+        let first = self.disk_pending.remove(index)?;
+        let hash = self.store.icon_hash(&first);
+        let mut keys = vec![first];
+        // Read and decode a shared blob once. Bound even a very large group of
+        // identical shortcuts so publishing it cannot monopolize the UI thread.
+        self.disk_pending.retain(|key| {
+            if keys.len() < WRITE_BATCH_LIMIT && self.store.icon_hash(key) == hash {
+                keys.push(key.clone());
+                false
+            } else {
+                true
+            }
+        });
+        Some(keys.into_iter().map(|key| self.begin_job(key)).collect())
+    }
+
+    fn next_extraction(&mut self) -> Option<NativeIconLoadJob> {
+        if let Some(index) = self.pending.iter().position(|key| self.visible(key)) {
+            let key = self.pending.remove(index)?;
+            return Some(self.begin_job(key));
+        }
+        if let Some(index) = self
+            .refresh
+            .iter()
+            .position(|job| self.visible(&job.request.key))
+        {
+            return self.refresh.remove(index);
+        }
+        if let Some(key) = self.pending.pop_front() {
+            return Some(self.begin_job(key));
+        }
+        self.refresh.pop_front()
+    }
+
+    #[cfg(test)]
+    fn next_load_job(&mut self) -> Option<NativeIconLoadJob> {
+        let key = self
+            .pending
+            .pop_front()
+            .or_else(|| self.disk_pending.pop_front())?;
+        Some(self.begin_job(key))
+    }
+
+    fn current(&self, job: &NativeIconLoadJob) -> bool {
+        matches!(self.states.get(&job.request.key), Some(NativeIconState::Loading { load_id, .. }) if *load_id == job.load_id)
     }
 
     #[cfg(test)]
@@ -314,15 +406,23 @@ impl NativeIconCacheInner {
         load_id: u64,
         bytes: Option<Vec<u8>>,
     ) -> bool {
-        let prepared = prepare_native_icon(request.size, bytes);
-        self.finish_prepared_request(request, load_id, prepared)
+        let prepared = bytes
+            .and_then(|b| decode_png(&b))
+            .and_then(|image| normalize_native_icon(request.size, image))
+            .map(|pixels| PreparedIcon {
+                image: render_icon(pixels.clone()),
+                pixels: Some(pixels),
+            });
+        let accepted = self.finish_prepared_request(request, load_id, prepared);
+        self.store.flush_for_test();
+        accepted
     }
 
     fn finish_prepared_request(
         &mut self,
         request: NativeIconRequest,
         load_id: u64,
-        prepared: Option<(Vec<u8>, Arc<RenderImage>)>,
+        prepared: Option<PreparedIcon>,
     ) -> bool {
         let stale_icon = match self.states.remove(&request.key) {
             Some(NativeIconState::Loading {
@@ -335,13 +435,18 @@ impl NativeIconCacheInner {
             }
             None => return false,
         };
+        self.demand.remove(&request.key);
         let state = match prepared {
-            Some((bytes, icon)) => {
-                self.store.write_mapping(&request.key, &bytes);
-                if let Some(stale) = stale_icon {
+            Some(PreparedIcon { image, pixels }) => {
+                if let Some(pixels) = pixels {
+                    self.store.queue_write(request.key.clone(), Some(pixels));
+                }
+                if let Some(stale) = stale_icon
+                    && !Arc::ptr_eq(&stale, &image)
+                {
                     self.retired_images.push(stale);
                 }
-                NativeIconState::Ready(icon)
+                NativeIconState::Ready(image)
             }
             None => NativeIconState::Failed(stale_icon),
         };
@@ -365,6 +470,8 @@ impl NativeIconCacheInner {
                 .is_some_and(|icon| Arc::strong_count(icon) > 1)
         });
         for key in keys {
+            self.demand.remove(&key);
+            self.refresh.retain(|job| job.request.key != key);
             if let Some(state) = self.states.remove(&key) {
                 if let Some(icon) = state.icon() {
                     self.retired_images.push(icon);
@@ -387,7 +494,10 @@ impl NativeIconCacheInner {
         self.pending.retain(|key| !keys.contains(key));
         changed |= self.pending.len() != before_pending_len;
 
+        self.disk_pending.retain(|key| !keys.contains(key));
+        self.refresh.retain(|job| !keys.contains(&job.request.key));
         for key in &keys {
+            self.demand.remove(key);
             self.retention.remove(key);
             if let Some(state) = self.states.remove(key) {
                 if let Some(icon) = state.icon() {
@@ -396,7 +506,10 @@ impl NativeIconCacheInner {
                 changed = true;
             }
         }
-        changed |= self.store.remove_mappings(keys.iter().map(String::as_str));
+        for key in keys {
+            changed |= self.store.icon_hash(&key).is_some();
+            self.store.queue_write(key, None);
+        }
 
         changed
     }
@@ -489,6 +602,12 @@ impl UrlIconCacheInner {
     }
 }
 
+#[cfg(feature = "benchmarks")]
+pub(crate) fn native_icon_writes_pending(cx: &App) -> bool {
+    let inner = cx.global::<NativeIconCache>().inner.borrow();
+    inner.store.writing || !inner.store.writes.is_empty()
+}
+
 pub(super) fn trim_memory(cx: &mut App) {
     let images = cx
         .try_global::<NativeIconCache>()
@@ -568,6 +687,9 @@ impl ExplorerView {
         size: NativeIconSize,
         cx: &mut Context<Self>,
     ) -> Option<Arc<RenderImage>> {
+        if !self.resolve_icons {
+            return None;
+        }
         self.native_icon_for_request(native_icon_request_for_entry(entry, size), cx)
             .map(|image| self.retain_rendered_image(image))
     }
@@ -588,6 +710,9 @@ impl ExplorerView {
         size: NativeIconSize,
         cx: &mut Context<Self>,
     ) -> Option<Arc<RenderImage>> {
+        if !self.resolve_icons {
+            return None;
+        }
         self.native_icon_for_request(native_icon_request_for_path(path, size), cx)
     }
 
@@ -630,7 +755,12 @@ impl ExplorerView {
 
         let (icon, should_start_loader) = cx
             .try_global::<NativeIconCache>()
-            .map(|cache| cache.inner.borrow_mut().icon_for_request(request))
+            .map(|cache| {
+                cache
+                    .inner
+                    .borrow_mut()
+                    .request_icon(request, &self.icon_demand)
+            })
             .unwrap_or((None, false));
 
         if should_start_loader {
@@ -641,89 +771,267 @@ impl ExplorerView {
     }
 }
 
-fn start_native_icon_loader(cx: &mut Context<ExplorerView>) {
-    let cache_session = super::image_memory::session(cx);
-    cx.spawn(async move |_, cx| {
-        let mut timings = IconTimingBatch::start();
+struct PreparedIcon {
+    image: Arc<RenderImage>,
+    // Only changed images need encoding. The writer owns these pixels.
+    pixels: Option<image::RgbaImage>,
+}
 
-        loop {
-            let job = cx
-                .update(|cx| {
-                    cx.try_global::<NativeIconCache>()
-                        .filter(|_| super::image_memory::session(cx) == cache_session)
-                        .and_then(|cache| cache.inner.borrow_mut().next_load_job())
-                })
-                .ok()
-                .flatten();
-            let Some(job) = job else {
+fn prepare_pixels(
+    size: NativeIconSize,
+    pixels: image::RgbaImage,
+    stale: Option<Arc<RenderImage>>,
+) -> Option<PreparedIcon> {
+    let pixels = normalize_native_icon(size, pixels)?;
+    if let Some(stale) = stale
+        && stale.size(0).width.0 == pixels.width() as i32
+        && stale.size(0).height.0 == pixels.height() as i32
+        && stale.as_bytes(0).is_some_and(|bgra| {
+            bgra.chunks_exact(4)
+                .zip(pixels.pixels())
+                .all(|(old, new)| old == [new[2], new[1], new[0], new[3]])
+        })
+    {
+        return Some(PreparedIcon {
+            image: stale,
+            pixels: None,
+        });
+    }
+    Some(PreparedIcon {
+        image: render_icon(pixels.clone()),
+        pixels: Some(pixels),
+    })
+}
+
+enum IconCompletion {
+    Disk {
+        jobs: Vec<(NativeIconLoadJob, Option<Arc<RenderImage>>)>,
+        read: Duration,
+        decode: Duration,
+    },
+    Fresh {
+        job: NativeIconLoadJob,
+        prepared: Option<PreparedIcon>,
+        extract: Duration,
+        prepare: Duration,
+    },
+}
+
+fn read_icon_group(jobs: Vec<NativeIconLoadJob>) -> IconCompletion {
+    let started = Instant::now();
+    let first = &jobs[0];
+    let bytes = first.stale_hash.as_deref().and_then(|hash| {
+        read_cached_icon_by_hash(first.cache_dir.as_deref(), hash)
+            .filter(|bytes| icon_content_hash(bytes) == hash)
+    });
+    let read = started.elapsed();
+    let started = Instant::now();
+    let pixels = bytes.and_then(|bytes| decode_png(&bytes));
+    // Per-key render handles keep the retention cache's strong-count lease
+    // check independent of the number of shortcuts using this blob.
+    let mut pixels = pixels;
+    let last = jobs.len() - 1;
+    let jobs = jobs
+        .into_iter()
+        .enumerate()
+        .map(|(index, job)| {
+            let icon = if index == last {
+                pixels.take()
+            } else {
+                pixels.clone()
+            };
+            (job, icon.map(render_icon))
+        })
+        .collect();
+    IconCompletion::Disk {
+        jobs,
+        read,
+        decode: started.elapsed(),
+    }
+}
+
+#[derive(Default)]
+struct IconWorkers {
+    disk: usize,
+    fresh: usize,
+}
+
+impl IconWorkers {
+    fn fill(
+        &mut self,
+        cache: &mut NativeIconCacheInner,
+        executor: &gpui::BackgroundExecutor,
+        tasks: &FuturesUnordered<gpui::Task<IconCompletion>>,
+        timings: &mut IconTimingBatch,
+    ) {
+        while self.disk < DISK_READ_LIMIT {
+            let Some(jobs) = cache.next_disk_jobs() else {
                 break;
             };
-
-            let request_started = timings.now();
+            self.disk += 1;
+            tasks.push(executor.spawn(async move { read_icon_group(jobs) }));
+        }
+        while self.fresh < EXTRACT_LIMIT {
+            let Some(job) = cache.next_extraction() else {
+                break;
+            };
+            let stale = cache
+                .states
+                .get(&job.request.key)
+                .and_then(NativeIconState::icon);
             timings.record_request();
             timings.record_queue_wait(job.queued_at.elapsed());
-
-            if let Some(stale_hash) = job.stale_hash.clone() {
-                let cache_dir = job.cache_dir.clone();
-                let key = job.request.key.clone();
-                let stale_read_started = timings.now();
-                let stale_task = cx.background_executor().spawn(async move {
-                    read_cached_icon_by_hash(cache_dir.as_deref(), &stale_hash)
-                        .and_then(image_from_png_bytes)
-                });
-
-                let stale_bytes = stale_task.await;
-                let stale_hit = stale_bytes.is_some();
-                timings.record_stale_disk_read(stale_read_started, stale_hit);
-
-                if let Some(bytes) = stale_bytes {
-                    let stale_publish_started = timings.now();
-                    let load_id = job.load_id;
-                    let published = cx
-                        .update_global::<NativeIconCache, _>(|cache, cx| {
-                            if super::image_memory::session(cx) != cache_session {
-                                return false;
-                            }
-                            cache
-                                .inner
-                                .borrow_mut()
-                                .publish_prepared_stale_icon(&key, load_id, bytes)
-                        })
-                        .ok()
-                        .unwrap_or(false);
-                    timings.record_stale_publish(stale_publish_started, published);
+            self.fresh += 1;
+            tasks.push(executor.spawn(async move {
+                let started = Instant::now();
+                let pixels = load_platform_icon(&job.request);
+                let extract = started.elapsed();
+                let started = Instant::now();
+                let prepared =
+                    pixels.and_then(|pixels| prepare_pixels(job.request.size, pixels, stale));
+                IconCompletion::Fresh {
+                    job,
+                    prepared,
+                    extract,
+                    prepare: started.elapsed(),
                 }
+            }));
+        }
+    }
+
+    fn commit(
+        &mut self,
+        cache: &mut NativeIconCacheInner,
+        result: IconCompletion,
+        timings: &mut IconTimingBatch,
+    ) -> bool {
+        let mut changed = false;
+        match result {
+            IconCompletion::Disk { jobs, read, decode } => {
+                self.disk -= 1;
+                if timings.enabled {
+                    timings.stale_disk_read.record(read);
+                    timings.decode.record(decode);
+                }
+                for (job, icon) in jobs {
+                    if !cache.current(&job) {
+                        continue;
+                    }
+                    let key = &job.request.key;
+                    timings.record_stale_disk_read(icon.is_some());
+                    if let Some(icon) = icon {
+                        let start = timings.now();
+                        let bytes = super::image_memory::image_bytes(&icon);
+                        let published = cache.publish_prepared_stale_icon(key, job.load_id, icon);
+                        if published {
+                            changed = true;
+                            cache.retention.insert(key.clone(), bytes);
+                            timings.record_available();
+                        }
+                        timings.record_stale_publish(start, published);
+                    }
+                    cache.refresh.push_back(job);
+                }
+                cache.trim();
+            }
+            IconCompletion::Fresh {
+                job,
+                prepared,
+                extract,
+                prepare,
+            } => {
+                self.fresh -= 1;
+                if timings.enabled {
+                    timings.platform_extract.record(extract);
+                    timings.prepare.record(prepare);
+                }
+                timings.record_platform_extract(prepared.is_some());
+                let started = timings.now();
+                let first = prepared.is_some()
+                    && cache
+                        .states
+                        .get(&job.request.key)
+                        .and_then(NativeIconState::icon_ref)
+                        .is_none();
+                let replaced = prepared.as_ref().is_some_and(|icon| icon.pixels.is_some());
+                if cache.finish_prepared_request(job.request, job.load_id, prepared) {
+                    changed = replaced;
+                    if first {
+                        timings.record_available();
+                    }
+                }
+                timings.record_fresh_commit(started);
+                timings.record_request_total(Some(job.queued_at));
+            }
+        }
+        changed
+    }
+}
+
+fn start_native_icon_loader(cx: &mut Context<ExplorerView>) {
+    let session = super::image_memory::session(cx);
+    let (sender, mut wake) = mpsc::channel(1);
+    cx.global::<NativeIconCache>().inner.borrow_mut().wake = Some(sender);
+    cx.spawn(async move |_, cx| {
+        let mut timings = IconTimingBatch::start();
+        let mut workers = IconWorkers::default();
+        let mut tasks = FuturesUnordered::new();
+        loop {
+            let running = cx
+                .update(|cx| {
+                    if super::image_memory::session(cx) != session {
+                        return false;
+                    }
+                    let mut cache = cx.global::<NativeIconCache>().inner.borrow_mut();
+                    workers.fill(&mut cache, cx.background_executor(), &tasks, &mut timings);
+                    if tasks.is_empty() {
+                        cache.loader_running = false;
+                        cache.wake = None;
+                        return false;
+                    }
+                    true
+                })
+                .unwrap_or(false);
+            if !running {
+                break;
             }
 
-            let request = job.request.clone();
-            let platform_extract_started = timings.now();
-            let load_task = cx.background_executor().spawn(async move {
-                prepare_native_icon(request.size, load_platform_icon_png_bytes(&request))
-            });
-            let icon = load_task.await;
-            let fresh_ok = icon.is_some();
-            timings.record_platform_extract(platform_extract_started, fresh_ok);
-
-            let fresh_commit_started = timings.now();
-            let _committed = cx.update_global::<NativeIconCache, _>(|cache, cx| {
-                if super::image_memory::session(cx) != cache_session {
-                    return;
+            // New cached rows must not wait for a busy Shell worker to finish.
+            let first = futures::select_biased! {
+                result = tasks.next().fuse() => result,
+                signal = wake.next().fuse() => {
+                    if signal.is_none() { break; }
+                    continue;
                 }
-                cache
-                    .inner
-                    .borrow_mut()
-                    .finish_prepared_request(job.request, job.load_id, icon);
-                let images = std::mem::take(&mut cache.inner.borrow_mut().retired_images);
-                super::image_memory::retire(images, cx);
-            });
-            timings.record_fresh_commit(fresh_commit_started);
-            timings.record_request_total(request_started);
-
-            cx.background_executor()
-                .timer(NATIVE_ICON_LOAD_INTERVAL)
-                .await;
+            };
+            let Some(first) = first else { break };
+            let mut results = vec![first];
+            while let Some(Some(result)) = tasks.next().now_or_never() {
+                results.push(result);
+            }
+            if cx
+                .update(|cx| {
+                    if super::image_memory::session(cx) != session {
+                        return;
+                    }
+                    let mut inner = cx.global::<NativeIconCache>().inner.borrow_mut();
+                    let mut changed = false;
+                    for result in results {
+                        changed |= workers.commit(&mut inner, result, &mut timings);
+                    }
+                    let images = std::mem::take(&mut inner.retired_images);
+                    drop(inner);
+                    super::image_memory::retire(images, cx);
+                    if changed {
+                        // Notify all views once for this group of completed images.
+                        cx.update_global::<NativeIconCache, _>(|_, _| {});
+                    }
+                })
+                .is_err()
+            {
+                break;
+            }
         }
-
         timings.finish();
     })
     .detach();
@@ -765,9 +1073,7 @@ fn start_url_icon_loader(cx: &mut Context<ExplorerView>) {
             });
             let _ = view.update(cx, |_, cx| cx.notify());
 
-            cx.background_executor()
-                .timer(NATIVE_ICON_LOAD_INTERVAL)
-                .await;
+            cx.background_executor().timer(URL_ICON_LOAD_INTERVAL).await;
         }
     })
     .detach();
@@ -839,6 +1145,10 @@ struct IconTimingBatch {
     queue_wait: IconStageTimingStats,
     stale_disk_read: IconStageTimingStats,
     stale_publish: IconStageTimingStats,
+    decode: IconStageTimingStats,
+    prepare: IconStageTimingStats,
+    first_available: Option<Duration>,
+    last_available: Option<Duration>,
     platform_extract: IconStageTimingStats,
     fresh_commit: IconStageTimingStats,
     request_total: IconStageTimingStats,
@@ -867,6 +1177,14 @@ impl IconTimingBatch {
         self.enabled.then(Instant::now)
     }
 
+    fn record_available(&mut self) {
+        if let Some(started) = self.batch_started {
+            let elapsed = started.elapsed();
+            self.first_available.get_or_insert(elapsed);
+            self.last_available = Some(elapsed);
+        }
+    }
+
     fn record_request(&mut self) {
         if self.enabled {
             self.requests += 1;
@@ -879,14 +1197,11 @@ impl IconTimingBatch {
         }
     }
 
-    fn record_stale_disk_read(&mut self, started: Option<Instant>, hit: bool) {
+    fn record_stale_disk_read(&mut self, hit: bool) {
         if !self.enabled {
             return;
         }
 
-        if let Some(started) = started {
-            self.stale_disk_read.record(started.elapsed());
-        }
         if hit {
             self.stale_hits += 1;
         } else {
@@ -907,14 +1222,11 @@ impl IconTimingBatch {
         }
     }
 
-    fn record_platform_extract(&mut self, started: Option<Instant>, ok: bool) {
+    fn record_platform_extract(&mut self, ok: bool) {
         if !self.enabled {
             return;
         }
 
-        if let Some(started) = started {
-            self.platform_extract.record(started.elapsed());
-        }
         if ok {
             self.fresh_ok += 1;
         } else {
@@ -971,6 +1283,15 @@ impl IconTimingBatch {
             self.fresh_ok,
             self.failed
         )];
+        if let (Some(first), Some(last)) = (self.first_available, self.last_available) {
+            lines.push(format!(
+                "first_available={} last_available={}",
+                format_icon_timing_duration(first),
+                format_icon_timing_duration(last)
+            ));
+        }
+        push_icon_stage_line(&mut lines, "decode", &self.decode, "");
+        push_icon_stage_line(&mut lines, "prepare", &self.prepare, "");
         push_icon_stage_line(&mut lines, "queue_wait", &self.queue_wait, "");
         push_icon_stage_line(
             &mut lines,
@@ -1391,25 +1712,19 @@ fn native_icon_cache_key_source_path(key: &str) -> Option<PathBuf> {
     }
 }
 
-fn load_platform_icon_png_bytes(request: &NativeIconRequest) -> Option<Vec<u8>> {
+fn load_platform_icon(request: &NativeIconRequest) -> Option<image::RgbaImage> {
     match &request.source {
         #[cfg(target_os = "linux")]
-        PlatformIconRequest::Linux(source) => load_linux_icon_png_bytes(source, request.size),
-        #[cfg(all(test, not(target_os = "linux")))]
-        PlatformIconRequest::Linux(_) => None,
-        #[cfg(target_os = "macos")]
-        PlatformIconRequest::Mac(source) => load_macos_icon_png_bytes(source, request.size),
-        #[cfg(all(test, not(target_os = "macos")))]
-        PlatformIconRequest::Mac(_) => None,
-        #[cfg(target_os = "windows")]
-        PlatformIconRequest::Windows(source) => {
-            load_windows_shell_icon_png_bytes(source, request.size)
+        PlatformIconRequest::Linux(source) => {
+            decode_png(&load_linux_icon_png_bytes(source, request.size)?)
         }
-        #[cfg(all(test, not(target_os = "windows")))]
-        PlatformIconRequest::Windows(_) => None,
+        #[cfg(target_os = "macos")]
+        PlatformIconRequest::Mac(source) => {
+            decode_png(&load_macos_icon_png_bytes(source, request.size)?)
+        }
+        #[cfg(target_os = "windows")]
+        PlatformIconRequest::Windows(source) => load_windows_shell_icon(source, request.size),
         #[cfg(test)]
-        PlatformIconRequest::Test => None,
-        #[allow(unreachable_patterns)]
         _ => None,
     }
 }
@@ -1516,19 +1831,35 @@ fn linux_svg_to_png(bytes: &[u8], size: NativeIconSize) -> Option<Vec<u8>> {
 }
 
 #[cfg(target_os = "windows")]
-fn load_windows_shell_icon_png_bytes(
+fn load_windows_shell_icon(
     request: &WindowsIconRequest,
     size: NativeIconSize,
-) -> Option<Vec<u8>> {
-    load_windows_image_list_icon_png_bytes(request, size)
-        .or_else(|| load_windows_file_info_icon_png_bytes(request, size))
+) -> Option<image::RgbaImage> {
+    use windows::Win32::{
+        Foundation::RPC_E_CHANGED_MODE,
+        System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize},
+    };
+    // Shell calls and COM teardown must stay on the same worker thread.
+    struct Apartment;
+    impl Drop for Apartment {
+        fn drop(&mut self) {
+            unsafe { CoUninitialize() };
+        }
+    }
+    let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    if hr.is_err() && hr != RPC_E_CHANGED_MODE {
+        return None;
+    }
+    let _apartment = hr.is_ok().then(|| Apartment);
+    load_windows_image_list_icon(request, size)
+        .or_else(|| load_windows_file_info_icon(request, size))
 }
 
 #[cfg(target_os = "windows")]
-fn load_windows_image_list_icon_png_bytes(
+fn load_windows_image_list_icon(
     request: &WindowsIconRequest,
     size: NativeIconSize,
-) -> Option<Vec<u8>> {
+) -> Option<image::RgbaImage> {
     use std::{mem, os::windows::ffi::OsStrExt};
     use windows::{
         Win32::{
@@ -1599,7 +1930,7 @@ fn load_windows_image_list_icon_png_bytes(
             continue;
         }
 
-        let bytes = unsafe { hicon_to_png_bytes(icon, size.source_pixels() as i32) };
+        let bytes = unsafe { hicon_to_rgba(icon, size.source_pixels() as i32) };
         let _ = unsafe { DestroyIcon(icon) };
         if bytes.is_some() {
             return bytes;
@@ -1610,10 +1941,10 @@ fn load_windows_image_list_icon_png_bytes(
 }
 
 #[cfg(target_os = "windows")]
-fn load_windows_file_info_icon_png_bytes(
+fn load_windows_file_info_icon(
     request: &WindowsIconRequest,
     size: NativeIconSize,
-) -> Option<Vec<u8>> {
+) -> Option<image::RgbaImage> {
     use std::{mem, os::windows::ffi::OsStrExt};
     use windows::{
         Win32::{
@@ -1665,7 +1996,7 @@ fn load_windows_file_info_icon_png_bytes(
         return None;
     }
 
-    let bytes = unsafe { hicon_to_png_bytes(info.hIcon, size.source_pixels() as i32) };
+    let bytes = unsafe { hicon_to_rgba(info.hIcon, size.source_pixels() as i32) };
     let _ = unsafe { DestroyIcon(info.hIcon) };
     bytes
 }
@@ -1680,19 +2011,19 @@ fn windows_extension_probe_name(extension: &str) -> String {
 }
 
 #[cfg(target_os = "windows")]
-unsafe fn hicon_to_png_bytes(
+unsafe fn hicon_to_rgba(
     hicon: windows::Win32::UI::WindowsAndMessaging::HICON,
     size: i32,
-) -> Option<Vec<u8>> {
+) -> Option<image::RgbaImage> {
     let transparent = unsafe { draw_hicon_to_bgra(hicon, size, [0, 0, 0, 0])? };
 
     if transparent.chunks_exact(4).any(|pixel| pixel[3] != 0) {
-        return bgra_to_png_bytes(transparent, size as u32, size as u32);
+        return bgra_to_rgba(transparent, size as u32, size as u32);
     }
 
     let black = unsafe { draw_hicon_to_bgra(hicon, size, [0, 0, 0, 255])? };
     let white = unsafe { draw_hicon_to_bgra(hicon, size, [255, 255, 255, 255])? };
-    inferred_alpha_png_bytes(&black, &white, size as u32, size as u32)
+    inferred_alpha(&black, &white, size as u32, size as u32)
 }
 
 #[cfg(target_os = "windows")]
@@ -1754,12 +2085,7 @@ unsafe fn draw_hicon_to_bgra(
 }
 
 #[cfg(target_os = "windows")]
-fn inferred_alpha_png_bytes(
-    black: &[u8],
-    white: &[u8],
-    width: u32,
-    height: u32,
-) -> Option<Vec<u8>> {
+fn inferred_alpha(black: &[u8], white: &[u8], width: u32, height: u32) -> Option<image::RgbaImage> {
     let mut rgba = Vec::with_capacity(black.len());
 
     for (black, white) in black.chunks_exact(4).zip(white.chunks_exact(4)) {
@@ -1778,27 +2104,16 @@ fn inferred_alpha_png_bytes(
         }
     }
 
-    rgba_to_png_bytes(rgba, width, height)
+    image::RgbaImage::from_raw(width, height, rgba)
 }
 
 #[cfg(target_os = "windows")]
-fn bgra_to_png_bytes(mut bgra: Vec<u8>, width: u32, height: u32) -> Option<Vec<u8>> {
+fn bgra_to_rgba(mut bgra: Vec<u8>, width: u32, height: u32) -> Option<image::RgbaImage> {
     for pixel in bgra.chunks_exact_mut(4) {
         pixel.swap(0, 2);
     }
 
-    rgba_to_png_bytes(bgra, width, height)
-}
-
-#[cfg(target_os = "windows")]
-fn rgba_to_png_bytes(rgba: Vec<u8>, width: u32, height: u32) -> Option<Vec<u8>> {
-    use image::ImageEncoder;
-
-    let mut bytes = Vec::new();
-    image::codecs::png::PngEncoder::new(&mut bytes)
-        .write_image(&rgba, width, height, image::ExtendedColorType::Rgba8)
-        .ok()?;
-    valid_png_bytes(bytes)
+    image::RgbaImage::from_raw(width, height, bgra)
 }
 
 #[cfg(target_os = "macos")]
@@ -2023,23 +2338,24 @@ unsafe fn png_from_ns_image(icon: cocoa::base::id, size: NativeIconSize) -> Opti
     valid_png_bytes(bytes)
 }
 
-fn prepare_native_icon(
-    size: NativeIconSize,
-    bytes: Option<Vec<u8>>,
-) -> Option<(Vec<u8>, Arc<RenderImage>)> {
-    let bytes = normalize_native_icon_png_bytes(size, bytes?)?;
-    let image = image_from_png_bytes(bytes.clone())?;
-    Some((bytes, image))
+fn decode_png(bytes: &[u8]) -> Option<image::RgbaImage> {
+    Some(
+        image::load_from_memory_with_format(bytes, image::ImageFormat::Png)
+            .ok()?
+            .into_rgba8(),
+    )
 }
 
-fn image_from_png_bytes(bytes: Vec<u8>) -> Option<Arc<RenderImage>> {
-    let mut image = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
-        .ok()?
-        .into_rgba8();
+fn render_icon(mut image: image::RgbaImage) -> Arc<RenderImage> {
     for pixel in image.chunks_exact_mut(4) {
         pixel.swap(0, 2);
     }
-    Some(Arc::new(RenderImage::new(vec![image::Frame::new(image)])))
+    Arc::new(RenderImage::new(vec![image::Frame::new(image)]))
+}
+
+#[cfg(test)]
+fn image_from_png_bytes(bytes: Vec<u8>) -> Option<Arc<RenderImage>> {
+    Some(render_icon(decode_png(&bytes)?))
 }
 
 fn valid_png_bytes(bytes: Vec<u8>) -> Option<Vec<u8>> {
@@ -2064,18 +2380,22 @@ impl AlphaBounds {
     }
 }
 
-fn normalize_native_icon_png_bytes(size: NativeIconSize, bytes: Vec<u8>) -> Option<Vec<u8>> {
-    let bytes = valid_png_bytes(bytes)?;
-    let image = image::load_from_memory(&bytes).ok()?.to_rgba8();
-    let Some(bounds) = alpha_bounds(&image) else {
-        return None;
-    };
+fn normalize_native_icon(
+    size: NativeIconSize,
+    image: image::RgbaImage,
+) -> Option<image::RgbaImage> {
+    let bounds = alpha_bounds(&image)?;
     let (width, height) = image.dimensions();
     if !native_icon_needs_normalization(size, width, height, bounds) {
-        return Some(bytes);
+        return Some(image);
     }
+    normalized_rgba_icon(size, &image, bounds)
+}
 
-    normalized_rgba_icon_png(size, &image, bounds)
+#[cfg(test)]
+fn normalize_native_icon_png_bytes(size: NativeIconSize, bytes: Vec<u8>) -> Option<Vec<u8>> {
+    let image = normalize_native_icon(size, decode_png(&bytes)?)?;
+    encode_rgba_png_bytes(image.as_raw(), image.width(), image.height())
 }
 
 fn alpha_bounds(image: &image::RgbaImage) -> Option<AlphaBounds> {
@@ -2137,11 +2457,11 @@ fn native_icon_needs_normalization(
         || (content_center_y - image_center_y).abs() > tolerance
 }
 
-fn normalized_rgba_icon_png(
+fn normalized_rgba_icon(
     size: NativeIconSize,
     image: &image::RgbaImage,
     bounds: AlphaBounds,
-) -> Option<Vec<u8>> {
+) -> Option<image::RgbaImage> {
     let cropped = image::imageops::crop_imm(image, bounds.x, bounds.y, bounds.width, bounds.height)
         .to_image();
     let content_pixels = size.normalized_content_pixels();
@@ -2157,7 +2477,7 @@ fn normalized_rgba_icon_png(
     let x = ((source_pixels - resized_width) / 2) as i64;
     let y = ((source_pixels - resized_height) / 2) as i64;
     image::imageops::overlay(&mut canvas, &resized, x, y);
-    encode_rgba_png_bytes(canvas.as_raw(), source_pixels, source_pixels)
+    Some(canvas)
 }
 
 fn encode_rgba_png_bytes(rgba: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
@@ -2186,7 +2506,15 @@ impl Default for DiskIconManifest {
     }
 }
 
+// Only background file operations take this lock. Reload under the lock so
+// scheduled cleanup and batched updates never replace each other's manifest.
+static DISK_UPDATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+type IconWrites = HashMap<String, Option<image::RgbaImage>>;
+
 struct DiskIconStore {
+    writes: IconWrites,
+    writer: Option<mpsc::Sender<()>>,
+    writing: bool,
     cache_dir: Option<PathBuf>,
     manifest: DiskIconManifest,
 }
@@ -2195,6 +2523,9 @@ impl DiskIconStore {
     fn load(cache_dir: Option<PathBuf>) -> Self {
         let manifest = load_disk_manifest(cache_dir.as_deref()).unwrap_or_default();
         Self {
+            writes: HashMap::new(),
+            writer: None,
+            writing: false,
             cache_dir,
             manifest,
         }
@@ -2208,41 +2539,89 @@ impl DiskIconStore {
         self.manifest.mappings.get(key).map(String::as_str)
     }
 
-    fn write_mapping(&mut self, key: &str, bytes: &[u8]) {
-        let Some(cache_dir) = self.cache_dir.as_deref() else {
+    fn start_writer(&mut self, cx: &mut App) {
+        let Some(dir) = self.cache_dir.clone() else {
             return;
         };
-
-        let hash = icon_content_hash(bytes);
-        let Some(icon_path) = icon_file_path_from_dir(Some(cache_dir), &hash) else {
-            return;
-        };
-
-        if !icon_path.exists() {
-            let _ = write_atomic(&icon_path, bytes);
-        }
-
-        if self.manifest.mappings.get(key) == Some(&hash) {
-            return;
-        }
-
-        self.manifest.mappings.insert(key.to_owned(), hash);
-        let _ = save_disk_manifest(cache_dir, &self.manifest);
+        let (sender, mut receiver) = mpsc::channel(1);
+        self.writer = Some(sender);
+        cx.spawn(async move |cx| {
+            while receiver.next().await.is_some() {
+                cx.background_executor()
+                    .timer(Duration::from_millis(8))
+                    .await;
+                let Ok(writes) = cx.update(|cx| {
+                    let mut inner = cx.global::<NativeIconCache>().inner.borrow_mut();
+                    inner.store.writing = !inner.store.writes.is_empty();
+                    std::mem::take(&mut inner.store.writes)
+                }) else {
+                    break;
+                };
+                if writes.is_empty() {
+                    continue;
+                }
+                let dir = dir.clone();
+                let written = cx
+                    .background_executor()
+                    .spawn(async move { persist_icons(&dir, writes) })
+                    .await;
+                if cx
+                    .update(|cx| {
+                        let mut inner = cx.global::<NativeIconCache>().inner.borrow_mut();
+                        inner.store.apply_written(written);
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
-    fn remove_mappings<'a>(&mut self, keys: impl IntoIterator<Item = &'a str>) -> bool {
-        let mut changed = false;
-        for key in keys {
-            changed |= self.manifest.mappings.remove(key).is_some();
+    fn queue_write(&mut self, key: String, pixels: Option<image::RgbaImage>) {
+        if self.cache_dir.is_none() {
+            return;
         }
+        // Under pressure skip optional new blobs, never invalidations.
+        if pixels.is_some()
+            && self.writes.len() >= WRITE_BATCH_LIMIT
+            && !self.writes.contains_key(&key)
+        {
+            return;
+        }
+        self.manifest.mappings.remove(&key);
+        self.writes.insert(key, pixels);
+        if let Some(writer) = &mut self.writer {
+            let _ = writer.try_send(());
+        }
+    }
 
-        if changed {
-            if let Some(cache_dir) = self.cache_dir.as_deref() {
-                let _ = save_disk_manifest(cache_dir, &self.manifest);
+    fn apply_written(&mut self, written: HashMap<String, String>) {
+        self.writing = false;
+        for (key, hash) in written {
+            // An invalidation or newer image may have arrived during I/O.
+            if !self.writes.contains_key(&key) {
+                self.manifest.mappings.insert(key, hash);
             }
         }
+    }
 
-        changed
+    #[cfg(test)]
+    fn flush_for_test(&mut self) {
+        if let Some(dir) = self.cache_dir.as_deref() {
+            let written = persist_icons(dir, std::mem::take(&mut self.writes));
+            self.apply_written(written);
+        }
+    }
+
+    #[cfg(test)]
+    fn write_mapping(&mut self, key: &str, bytes: &[u8]) {
+        let dir = self.cache_dir.as_deref().unwrap();
+        self.apply_written(write_icon_batch(
+            dir,
+            [(key.to_owned(), Some(bytes.to_vec()))],
+        ));
     }
 
     fn cleanup_stale_path_mappings(&mut self) -> NativeIconCacheCleanupSummary {
@@ -2297,7 +2676,72 @@ pub(super) struct NativeIconCacheCleanupSummary {
     removed_files: usize,
 }
 
+fn persist_icons(dir: &Path, writes: IconWrites) -> HashMap<String, String> {
+    let started = Instant::now();
+    let count = writes.len();
+    let encoded = writes
+        .into_iter()
+        .filter_map(|(key, pixels)| {
+            let bytes = match pixels {
+                Some(pixels) => Some(encode_rgba_png_bytes(
+                    pixels.as_raw(),
+                    pixels.width(),
+                    pixels.height(),
+                )?),
+                None => None,
+            };
+            Some((key, bytes))
+        })
+        .collect::<Vec<_>>();
+    let result = write_icon_batch(dir, encoded);
+    if crate::debug_options::icon_timings_enabled() {
+        crate::debug_options::log_icon_timing(format_args!(
+            "persist count={count} written={} elapsed={}",
+            result.len(),
+            format_icon_timing_duration(started.elapsed())
+        ));
+    }
+    result
+}
+
+fn write_icon_batch(
+    dir: &Path,
+    batch: impl IntoIterator<Item = (String, Option<Vec<u8>>)>,
+) -> HashMap<String, String> {
+    let _guard = DISK_UPDATE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut manifest = load_disk_manifest(Some(dir)).unwrap_or_default();
+    let mut written = HashMap::new();
+    let mut blobs = HashSet::new();
+    let mut dirty = false;
+    for (key, bytes) in batch {
+        let Some(bytes) = bytes else {
+            dirty |= manifest.mappings.remove(&key).is_some();
+            continue;
+        };
+        let hash = icon_content_hash(&bytes);
+        if !blobs.contains(&hash) {
+            let Some(path) = icon_file_path_from_dir(Some(dir), &hash) else {
+                continue;
+            };
+            // Repair corrupt blobs as well as missing ones.
+            if fs::read(&path).ok().as_ref() != Some(&bytes) && write_atomic(&path, &bytes).is_err()
+            {
+                continue;
+            }
+            blobs.insert(hash.clone());
+        }
+        dirty |= manifest.mappings.get(&key) != Some(&hash);
+        manifest.mappings.insert(key.clone(), hash.clone());
+        written.insert(key, hash);
+    }
+    if dirty && save_disk_manifest(dir, &manifest).is_err() {
+        written.clear();
+    }
+    written
+}
+
 pub(super) fn cleanup_stale_path_cache_entries() -> NativeIconCacheCleanupSummary {
+    let _guard = DISK_UPDATE.lock().unwrap_or_else(|e| e.into_inner());
     let mut store = DiskIconStore::load(native_icon_cache_dir());
     store.cleanup_stale_path_mappings()
 }
@@ -2513,6 +2957,175 @@ mod tests {
     use super::*;
 
     #[test]
+    fn current_rows_and_other_windows_precede_abandoned_work() {
+        let mut cache = cache_with_dir(None);
+        let old = std::rc::Rc::new(());
+        let other = std::rc::Rc::new(());
+        let current = std::rc::Rc::new(());
+        for key in ["old", "shared"] {
+            cache.request_icon(test_request(key), &old);
+        }
+        cache.request_icon(test_request("shared"), &other);
+        drop(old);
+        cache.request_icon(test_request("new"), &current);
+        assert_eq!(cache.next_extraction().unwrap().request.key, "shared");
+        assert_eq!(cache.next_extraction().unwrap().request.key, "new");
+        assert_eq!(cache.next_extraction().unwrap().request.key, "old");
+        assert!(cache.next_extraction().is_none());
+    }
+
+    #[gpui::test]
+    fn full_extraction_lane_does_not_block_bounded_disk_reads(cx: &mut gpui::TestAppContext) {
+        let mut cache = cache_with_dir(None);
+        let tasks = FuturesUnordered::new();
+        let mut workers = IconWorkers::default();
+        let mut timings = IconTimingBatch::enabled_for_test();
+        for i in 0..10 {
+            cache.icon_for_request(test_request(&format!("cold{i}")));
+        }
+        cx.update(|cx| {
+            workers.fill(&mut cache, cx.background_executor(), &tasks, &mut timings);
+            assert_eq!(tasks.len(), EXTRACT_LIMIT);
+            for i in 0..10 {
+                let key = format!("warm{i}");
+                cache
+                    .store
+                    .manifest
+                    .mappings
+                    .insert(key.clone(), i.to_string());
+                cache.icon_for_request(test_request(&key));
+            }
+            workers.fill(&mut cache, cx.background_executor(), &tasks, &mut timings);
+            assert_eq!(tasks.len(), EXTRACT_LIMIT + DISK_READ_LIMIT);
+            assert_eq!(cache.pending.len(), 10 - EXTRACT_LIMIT);
+            assert_eq!(cache.disk_pending.len(), 10 - DISK_READ_LIMIT);
+        });
+    }
+
+    #[test]
+    fn shared_disk_read_publishes_only_current_keys_and_reuses_identical_pixels() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut cache = cache_with_dir(Some(temp.path().to_owned()));
+        let pixels = image::RgbaImage::from_pixel(32, 32, image::Rgba([13, 74, 201, 128]));
+        for key in ["a", "b", "c"] {
+            cache
+                .store
+                .queue_write(key.to_owned(), Some(pixels.clone()));
+        }
+        cache.store.flush_for_test();
+        for key in ["a", "b", "c"] {
+            cache.icon_for_request(test_request(key));
+        }
+        let jobs = cache.next_disk_jobs().unwrap();
+        assert_eq!(jobs.len(), 3);
+        let result = read_icon_group(jobs);
+        cache.invalidate_requests(&[test_request("b")]);
+        let mut workers = IconWorkers { disk: 1, fresh: 0 };
+        let mut timing = IconTimingBatch::enabled_for_test();
+        assert!(workers.commit(&mut cache, result, &mut timing));
+        assert_eq!(timing.stale_disk_read.count, 1);
+        assert_eq!(timing.stale_published, 2);
+        assert!(!cache.states.contains_key("b"));
+        let mut jobs: Vec<_> = cache.refresh.drain(..).collect();
+        assert_eq!(jobs.len(), 2);
+        workers.fresh = jobs.len();
+        while let Some(job) = jobs.pop() {
+            let key = job.request.key.clone();
+            let stale = cache.states[&key].icon().unwrap();
+            let prepared =
+                prepare_pixels(job.request.size, pixels.clone(), Some(stale.clone())).unwrap();
+            assert!(prepared.pixels.is_none());
+            assert!(!workers.commit(
+                &mut cache,
+                IconCompletion::Fresh {
+                    job,
+                    prepared: Some(prepared),
+                    extract: Duration::ZERO,
+                    prepare: Duration::ZERO,
+                },
+                &mut timing
+            ));
+            let ready = cache.states[&key].icon().unwrap();
+            assert!(Arc::ptr_eq(&ready, &stale));
+            assert_eq!(&ready.as_bytes(0).unwrap()[..4], &[201, 74, 13, 128]);
+        }
+        assert!(cache.retired_images.is_empty());
+        assert_eq!(workers.fresh, 0);
+    }
+
+    #[test]
+    fn failed_disk_reads_still_extract_and_repair_missing_and_corrupt_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut cache = cache_with_dir(Some(temp.path().to_owned()));
+        let mut workers = IconWorkers::default();
+        let mut timing = IconTimingBatch::enabled_for_test();
+        for (key, corrupt) in [("missing", false), ("corrupt", true)] {
+            let image = image::RgbaImage::from_pixel(32, 32, image::Rgba([99, 32, 200, 255]));
+            cache.store.queue_write(key.to_owned(), Some(image.clone()));
+            cache.store.flush_for_test();
+            let hash = cache.store.icon_hash(key).unwrap().to_owned();
+            let path = icon_file_path_from_dir(Some(temp.path()), &hash).unwrap();
+            if corrupt {
+                fs::write(&path, PNG_SIGNATURE).unwrap();
+            } else {
+                fs::remove_file(&path).unwrap();
+            }
+            cache.icon_for_request(test_request(key));
+            let result = read_icon_group(cache.next_disk_jobs().unwrap());
+            workers.disk += 1;
+            assert!(!workers.commit(&mut cache, result, &mut timing));
+            let job = cache.next_extraction().unwrap();
+            let prepared = prepare_pixels(job.request.size, image.clone(), None);
+            assert!(cache.finish_prepared_request(job.request, job.load_id, prepared));
+            cache.store.flush_for_test();
+            assert_eq!(decode_png(&fs::read(path).unwrap()), Some(image));
+        }
+        assert_eq!(timing.stale_misses, 2);
+    }
+
+    #[test]
+    fn cache_writer_coalesces_updates_and_orders_invalidations_across_batches() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut store = DiskIconStore::load(Some(temp.path().to_owned()));
+        let pixels = image::RgbaImage::new(32, 32);
+        for i in 0..WRITE_BATCH_LIMIT + 3 {
+            store.queue_write(i.to_string(), Some(pixels.clone()));
+        }
+        assert_eq!(store.writes.len(), WRITE_BATCH_LIMIT);
+        let in_flight = std::mem::take(&mut store.writes);
+        store.queue_write("1".into(), None);
+        store.queue_write("2".into(), Some(pixels));
+        store.queue_write("2".into(), None);
+        let written = persist_icons(temp.path(), in_flight);
+        store.apply_written(written);
+        assert!(store.icon_hash("1").is_none());
+        assert!(store.icon_hash("2").is_none());
+        assert!(store.icon_hash("3").is_some());
+        store.flush_for_test();
+        let saved = load_disk_manifest(Some(temp.path())).unwrap();
+        assert_eq!(saved, store.manifest);
+        assert_eq!(saved.mappings.len(), WRITE_BATCH_LIMIT - 2);
+        assert_eq!(fs::read_dir(temp.path().join("icons")).unwrap().count(), 1);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn shell_pixels_keep_color_alpha_and_transparent_edges() {
+        let direct = bgra_to_rgba(vec![24, 55, 99, 191], 1, 1).unwrap();
+        assert_eq!(direct.as_raw(), &[99, 55, 24, 191]);
+        let recovered = inferred_alpha(
+            &[0, 0, 0, 255, 0, 0, 128, 255],
+            &[255, 255, 255, 255, 127, 127, 255, 255],
+            2,
+            1,
+        )
+        .unwrap();
+        assert_eq!(recovered.as_raw(), &[0, 0, 0, 0, 255, 0, 0, 128]);
+        let rendered = render_icon(recovered);
+        assert_eq!(rendered.as_bytes(0).unwrap(), &[0, 0, 0, 0, 0, 0, 255, 128]);
+    }
+
+    #[test]
     fn clearing_native_icons_keeps_disk_mappings_and_rejects_old_load_ids() {
         let temp = tempfile::tempdir().unwrap();
         let mut cache = cache_with_dir(Some(temp.path().to_owned()));
@@ -2535,6 +3148,97 @@ mod tests {
         assert_ne!(old.load_id, new.load_id);
         assert!(!cache.finish_request(old.request, old.load_id, Some(one_pixel_png_bytes())));
         assert!(cache.finish_request(new.request, new.load_id, Some(one_pixel_png_bytes())));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[gpui::test]
+    fn two_windows_share_shell_images_across_view_changes(cx: &mut gpui::TestAppContext) {
+        use crate::settings::{ExplorerSettings, FileViewMode, SettingsState};
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["first.txt", "second.TXT", "third.csv"] {
+            fs::write(dir.path().join(name), b"fixture").unwrap();
+        }
+        let mut settings = ExplorerSettings::default();
+        settings.view.mode = FileViewMode::Details;
+        cx.set_global(SettingsState::for_test(settings.clone()));
+        cx.set_global(NativeIconCache {
+            inner: RefCell::new(cache_with_dir(None)),
+        });
+        let make_view = |window: &mut gpui::Window, cx: &mut Context<ExplorerView>| {
+            let focus = cx.focus_handle();
+            focus.focus(window);
+            let mut view = ExplorerView::new_with_settings_for_test(
+                dir.path().to_owned(),
+                Some(focus),
+                &settings,
+            );
+            view.observe_icon_caches(cx);
+            view
+        };
+        let first = cx.add_window(make_view);
+        let second = cx.add_window(make_view);
+        cx.run_until_parked();
+        let leases = |window: gpui::WindowHandle<ExplorerView>, cx: &mut gpui::TestAppContext| {
+            window
+                .update(cx, |view, _, _| {
+                    view.rendered_image_leases
+                        .borrow()
+                        .keys()
+                        .copied()
+                        .collect::<HashSet<_>>()
+                })
+                .unwrap()
+        };
+        let initial = leases(first, cx);
+        assert_eq!(initial.len(), 2);
+        assert_eq!(leases(second, cx), initial);
+        for mode in [FileViewMode::LargeIcons, FileViewMode::Details] {
+            first
+                .update(cx, |view, _, cx| {
+                    view.select_view_mode(mode, cx);
+                    cx.notify();
+                })
+                .unwrap();
+            cx.run_until_parked();
+            assert_eq!(leases(second, cx), initial);
+            let ids = leases(first, cx);
+            assert_eq!(ids.len(), 2);
+            assert_eq!(ids == initial, mode == FileViewMode::Details);
+        }
+        first
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(leases(second, cx), initial);
+    }
+
+    #[gpui::test]
+    fn background_writer_publishes_only_after_persistence(cx: &mut gpui::TestAppContext) {
+        let temp = tempfile::tempdir().unwrap();
+        cx.update(|app| {
+            let mut cache = cache_with_dir(Some(temp.path().to_owned()));
+            cache.store.start_writer(app);
+            cache
+                .store
+                .queue_write("key".into(), Some(image::RgbaImage::new(32, 32)));
+            assert!(cache.store.icon_hash("key").is_none());
+            app.set_global(NativeIconCache {
+                inner: RefCell::new(cache),
+            });
+        });
+        cx.run_until_parked();
+        cx.background_executor
+            .advance_clock(Duration::from_millis(20));
+        cx.run_until_parked();
+        cx.read(|app| {
+            let inner = app.global::<NativeIconCache>().inner.borrow();
+            let hash = inner.store.icon_hash("key").unwrap();
+            assert!(read_cached_icon_by_hash(Some(temp.path()), hash).is_some());
+            assert_eq!(
+                inner.store.manifest,
+                load_disk_manifest(Some(temp.path())).unwrap()
+            );
+        });
     }
 
     #[gpui::test]
@@ -2684,7 +3388,14 @@ mod tests {
             let image = Arc::new(RenderImage::new(vec![image::Frame::new(
                 image::RgbaImage::new(128, 128),
             )]));
-            assert!(cache.finish_prepared_request(request, job.load_id, Some((Vec::new(), image))));
+            assert!(cache.finish_prepared_request(
+                request,
+                job.load_id,
+                Some(PreparedIcon {
+                    pixels: None,
+                    image
+                })
+            ));
             cache.retired_images.clear();
             assert!(cache.retention.retained_bytes() <= 8 * 1024 * 1024);
             assert!(cache.states.len() <= 512);
@@ -3101,6 +3812,17 @@ mod tests {
             assert!(inner.pending.is_empty());
             assert!(inner.states.is_empty());
         });
+    }
+
+    #[test]
+    fn availability_times_share_a_single_batch_clock() {
+        let mut batch = IconTimingBatch::enabled_for_test();
+        batch.record_available();
+        let first = batch.first_available.unwrap();
+        batch.record_available();
+        assert_eq!(batch.first_available, Some(first));
+        assert!(batch.last_available.unwrap() >= first);
+        assert!(batch.last_available.unwrap() <= batch.batch_started.unwrap().elapsed());
     }
 
     #[test]
@@ -3906,7 +4628,13 @@ mod tests {
     ) {
         static SHELL_ICON_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _guard = SHELL_ICON_TEST_LOCK.lock().expect("shell icon test lock");
-        let bytes = load_windows_shell_icon_png_bytes(&request, size).expect("icon png");
+        let image = load_windows_shell_icon(&request, size).expect("icon pixels");
+        assert_eq!(
+            image.dimensions(),
+            (size.source_pixels(), size.source_pixels())
+        );
+        let bytes = encode_rgba_png_bytes(image.as_raw(), image.width(), image.height()).unwrap();
+        assert_eq!(decode_png(&bytes).as_ref(), Some(&image));
 
         assert!(valid_png_bytes(bytes).is_some());
     }

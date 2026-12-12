@@ -5,6 +5,12 @@ use std::{
     process::Command,
 };
 
+pub(super) const ICON_TYPES: &[&str] = &[
+    "txt", "rs", "csv", "docx", "zip", "toml", "xlsx", "ini", "json", "html", "ps1", "log", "pptx",
+    "md", "wav", "xml", "rtf", "css", "js", "py", "sql", "mp3", "java", "c", "h", "go", "tsv",
+    "yaml", "bat", "odt", "cpp", "rb", "class", "php", "cfg", "bak", "sh", "cs", "ttf", "dat",
+];
+
 pub const FIXTURE_VERSION: &str = "performance-fixtures-v2";
 pub(super) const SMALL_DIRECTORY_ENTRIES: usize = 16;
 
@@ -23,6 +29,30 @@ impl Fixtures {
 
     pub(super) fn small_directory(&self) -> PathBuf {
         self.root.join("directory-open")
+    }
+
+    pub(super) fn icons(&self, paths: bool) -> PathBuf {
+        self.root
+            .join(if paths { "icon-paths" } else { "icon-types" })
+    }
+
+    pub(super) fn ensure_icons(&self, paths: bool) -> std::io::Result<()> {
+        let dest = self.icons(paths);
+        if dest.is_dir() {
+            return Ok(());
+        }
+        let staging = tempfile::tempdir_in(&self.root)?;
+        let dir = staging.path().join("files");
+        fs::create_dir(&dir)?;
+        for (i, ext) in ICON_TYPES.iter().enumerate() {
+            #[cfg(target_os = "windows")]
+            if paths {
+                crate::explorer::benchmark_support::create_icon_fixture(&dir, i)?;
+                continue;
+            }
+            fs::write(dir.join(format!("{i:02}.{ext}")), [])?;
+        }
+        fs::rename(dir, dest)
     }
 
     pub(super) fn ensure_large(&self) -> Result<(), String> {

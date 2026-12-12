@@ -2840,6 +2840,9 @@ impl Render for ExplorerTabs {
                     let pane_visible = tab.id == self.active_tab;
                     if view.pane_visible != pane_visible {
                         view.pane_visible = pane_visible;
+                        if !pane_visible {
+                            view.icon_demand = Default::default();
+                        }
                         view.clipboard_target_revision =
                             view.clipboard_target_revision.wrapping_add(1);
                     }

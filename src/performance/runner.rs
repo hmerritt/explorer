@@ -344,6 +344,14 @@ fn run(options: Options, scenarios: Vec<Scenario>, suites: Vec<&str>) -> Result<
             return Err(error);
         }
     };
+    for scenario in scenarios.iter().filter(|s| s.flow == "native_icons") {
+        fixtures
+            .ensure_icons(scenario.cache == "paths")
+            .map_err(|e| e.to_string())?;
+        if scenario.cache == "rapid" {
+            fixtures.ensure_icons(true).map_err(|e| e.to_string())?;
+        }
+    }
     if scenarios.iter().any(|s| s.entries == 100_000) {
         fixtures.ensure_large()?;
     }

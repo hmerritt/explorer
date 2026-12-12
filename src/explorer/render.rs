@@ -3090,6 +3090,10 @@ impl ExplorerView {
             .as_ref()
             .and_then(|status| status.markers.get(&entry.path).copied());
         let app_icon = self.native_icon_for_entry(&entry, NativeIconSize::Details, cx);
+        #[cfg(feature = "benchmarks")]
+        if app_icon.is_some() {
+            crate::performance::ui::rendered_native_icon(&entry.path);
+        }
         let is_visually_selected = self.entry_is_visually_selected(ix);
         let is_visually_hovered = self.entry_is_visually_hovered(&entry);
         let context_menu_active = self.context_menu.is_some();
@@ -3329,7 +3333,15 @@ impl ExplorerView {
             .as_ref()
             .and_then(|status| status.markers.get(&entry.path).copied());
         let image_thumbnail = self.image_thumbnail_for_entry(&entry, cx);
-        let app_icon = self.native_icon_for_entry(&entry, NativeIconSize::LargeIcons, cx);
+        let app_icon = if image_thumbnail.is_none() {
+            self.native_icon_for_entry(&entry, NativeIconSize::LargeIcons, cx)
+        } else {
+            None
+        };
+        #[cfg(feature = "benchmarks")]
+        if app_icon.is_some() {
+            crate::performance::ui::rendered_native_icon(&entry.path);
+        }
         let is_selected = self.entry_is_selected(ix);
         let is_hovered = self.entry_is_hovered(&entry);
         let context_menu_active = self.context_menu.is_some();
@@ -4488,6 +4500,7 @@ impl ExplorerView {
 impl Render for ExplorerView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.rendered_image_leases.borrow_mut().clear();
+        self.icon_demand = Default::default();
         let focus_handle = self.focus_handle(cx);
         let key_context =
             if self.is_sidebar_group_view() || self.view_mode == FileViewMode::LargeIcons {

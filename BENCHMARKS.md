@@ -114,6 +114,72 @@ different environment requires `--allow-incompatible`. Commit and dirty state
 are recorded but may differ: comparing revisions is the purpose of a baseline.
 Criterion retains its own statistical estimates and raw artifacts.
 
+### Native file icons
+
+```sh
+cargo run --locked --release --features benchmarks --bin explorer-bench -- run --filter ui/native_icons
+cargo run --locked --release --features benchmarks --bin explorer-bench -- run --filter ui/native_icons/details/disk --diagnostic
+```
+
+These cases open a directory with 40 distinct file extensions in Details and
+Large Icons. Each sample uses an isolated Explorer configuration. The cold
+case starts with an empty Explorer cache and normal OS caching. The disk
+case opens the folder, waits for persistence, leaves, clears memory caches
+and returns. The memory case retains the decoded icons on return.
+
+On Windows, the paths case opens 20 copies of the system `where.exe` and
+20 shortcuts to it. The rapid case leaves that folder as soon as its rows
+appear and measures opening the mixed file types. macOS runs the three
+file-type cases. Linux uses bundled icons for regular file rows.
+
+The clock starts at navigation. The runner records when the listing is applied,
+the first submitted directory frame, the first frame with a visible native
+icon and the first frame with native icons for every painted file. The last
+of these is the submission metric used by `compare`. Placeholders do not
+count. A disk-cached image counts while its Shell refresh continues. Check
+`first_directory_frame_ms` against `action_to_submission_ms` in the memory
+samples to verify that no extra frame was needed.
+
+Use `--diagnostic` for per-worker stage logs in `stderr.log`, or launch
+Explorer with `--debug=icons`. Queue wait, disk read, decode, platform
+extraction, pixel preparation, publication and persistence overlap. The
+first and last available times refer to the loader batch. The frame
+measurements above include rendering and submission.
+
+#### Windows measurements, 2026-12-12
+
+Release builds on Windows 10.0.26300.10251, x86-64, Rust 1.94.0, 1024 × 820
+viewport at 1× scale. The table shows median milliseconds from a repeat
+after compilation and tests finished. Each case used one warm-up and five
+measured runs with the same fixtures and frame checks.
+
+| View | Case | First icon before | First icon after | All visible before | All visible after |
+|---|---|---:|---:|---:|---:|
+| Details | Cold | 41.23 | 42.09 | 505.29 | 76.21 |
+| Details | Disk | 16.42 | 14.60 | 381.36 | 14.60 |
+| Details | Memory | 5.90 | 6.53 | 5.90 | 6.53 |
+| Details | Executables and shortcuts | 53.47 | 56.95 | 511.54 | 77.19 |
+| Details | Rapid navigation | 512.67 | 38.39 | 981.93 | 66.12 |
+| Large Icons | Cold | 42.26 | 48.22 | 875.34 | 96.13 |
+| Large Icons | Disk | 17.83 | 18.22 | 718.78 | 18.22 |
+| Large Icons | Memory | 8.45 | 7.75 | 8.45 | 7.75 |
+| Large Icons | Executables and shortcuts | 53.82 | 59.35 | 921.96 | 105.89 |
+| Large Icons | Rapid navigation | 900.13 | 39.90 | 1719.63 | 86.35 |
+
+All visible icons arrived 85–89% sooner with a cold cache and 96–97%
+sooner from disk. Every memory sample showed all icons on the first
+directory frame. The first cold icon took 0.86 ms longer in Details and
+5.96 ms longer in Large Icons. During rapid navigation the first icon
+appeared in under 40 ms in both views, down from 513 and 900 ms.
+
+Neither run recorded a foreground scheduling delay of 100 ms or more during
+the measured steps. The maximum fell from 6.83 to 6.33 ms. Pooled p95 rose
+from 1.76 to 3.42 ms, with 3,185 probes before and 274 after because the
+actions finished sooner. In a separate 1,000-entry scroll test after the
+change, foreground delay p95 was 0.88 ms in Details and 0.82 ms in Large
+Icons. A debug run needed seven disk reads for 23 Details requests and
+nine for 40 Large Icons requests.
+
 ### Coverage and timing boundaries
 
 UI scenarios cover startup, opening a child folder, Back/Forward/Up/Refresh,
@@ -163,7 +229,7 @@ Each UI worker uses a dedicated settings/cache/window-state directory inside its
 sample output. It does not route to a running Explorer instance. Fixed settings
 disable tray behavior, remote locations, updater activity, and device/clipboard
 polling; fonts, caches, rendering, loading, and Explorer handlers use production
-initialization. The requested window is 1024 × 820 logical pixels; reports record
+initialization. The requested window is 1024 Ã— 820 logical pixels; reports record
 the actual viewport and scale factor. Keep the display configuration stable.
 
 `empty` media cases begin with empty application caches. `primed` cases first
@@ -190,7 +256,7 @@ cargo check --locked
 Headless unit tests validate harness logic; they do not substitute for desktop
 runs. There are no CI performance jobs or automatic regression thresholds.
 
-### Validation record — 2026-10-08
+### Validation record â€” 2026-10-08
 
 Windows real-window validation passed the complete quick preset: 54 UI cases
 with five measured repetitions each, plus four representative Criterion cases.
@@ -236,11 +302,11 @@ cargo test --locked --manifest-path vendor/gpui/Cargo.toml --target-dir target/g
 cargo test --locked --lib --features benchmarks large_icon
 ```
 
-### Large Icons optimization measurements — 2026-10-08
+### Large Icons optimization measurements â€” 2026-10-08
 
 Full-preset startup measurements used three warm-ups and 30 measured repetitions
 per case, in the same Windows x86_64 environment, release profile, Rust 1.94.0,
-1024 × 820 logical viewport, and scale factor 1. Fixture, scenario, and report
+1024 Ã— 820 logical viewport, and scale factor 1. Fixture, scenario, and report
 versions remain unchanged. CPU frame percentiles aggregate the observed drawing
 frames, as in the original baseline; they exclude renderer submission.
 
@@ -284,7 +350,7 @@ Against the clean original baseline, 10,000-entry scrolling CPU frame p95 fell
 from 3.893 to 2.729 ms downward (1.164 ms, 29.9%) and from 4.089 to 2.706 ms
 upward (1.383 ms, 33.8%). Submission-interval p95 fell from 10.362 to 9.210 ms
 downward (11.1%) and from 10.732 to 9.217 ms upward (14.1%). Renderer submission
-remained approximately 0.085–0.087 ms at p95; this optimization primarily reduces
+remained approximately 0.085â€“0.087 ms at p95; this optimization primarily reduces
 CPU scene construction rather than renderer submission.
 
 The final full matrix passed all 46 startup, Back, Up, new-tab, Refresh, and
@@ -476,16 +542,16 @@ with `paired-` and `combined-`, and the desktop recordings are in
 
 | Baseline workload | Explorer | Windows Shell |
 | --- | ---: | ---: |
-| C: → C:, 4 GiB | 728 MiB/s | 3,221 MiB/s |
-| C: → C:, small tree | 571 files/s | 314 files/s |
-| C: → C:, mixed tree | 870 MiB/s | 981 MiB/s |
-| C: → D:, 4 GiB | 274 MiB/s | 515 MiB/s |
-| C: → D:, small tree | 1,125 files/s | 278 files/s |
-| C: → D:, mixed tree | 1,755 MiB/s | 845 MiB/s |
-| H: → H:, mixed tree | 52 MiB/s | 1,192 MiB/s |
+| C: â†’ C:, 4 GiB | 728 MiB/s | 3,221 MiB/s |
+| C: â†’ C:, small tree | 571 files/s | 314 files/s |
+| C: â†’ C:, mixed tree | 870 MiB/s | 981 MiB/s |
+| C: â†’ D:, 4 GiB | 274 MiB/s | 515 MiB/s |
+| C: â†’ D:, small tree | 1,125 files/s | 278 files/s |
+| C: â†’ D:, mixed tree | 1,755 MiB/s | 845 MiB/s |
+| H: â†’ H:, mixed tree | 52 MiB/s | 1,192 MiB/s |
 
-In three-sample buffer screens, C: → C: measured 446, 542, 652, and
-681 MiB/s at 32 KiB, 256 KiB, 1 MiB, and 4 MiB. D: → D: measured
+In three-sample buffer screens, C: â†’ C: measured 446, 542, 652, and
+681 MiB/s at 32 KiB, 256 KiB, 1 MiB, and 4 MiB. D: â†’ D: measured
 144, 275, 264, and 304 MiB/s at the same settings. On C:, batching progress
 with the 32 KiB buffer reduced callback counts from 131,082 to about 90
 and measured 589 MiB/s in a separate run.
@@ -502,19 +568,19 @@ throughput.
 
 | Interleaved workload | Candidate | Candidate MiB/s | Control MiB/s | Shell MiB/s | Change |
 | --- | --- | ---: | ---: | ---: | ---: |
-| C: → C:, 4 GiB | 256 KiB | 563 | 546 | — | +3% |
-| C: → C:, 4 GiB | 1 MiB | 605 | 713 | 2,885 | −15% |
-| C: → C:, 4 GiB | 4 MiB | 745 | 693 | — | +8% |
-| C: → D:, 4 GiB | 1 MiB | 441 | 374 | 358 | +18% |
-| C: → C:, mixed tree | 1 MiB | 687 | 760 | 948 | −10% |
-| C: → D:, mixed tree | 1 MiB | 799 | 795 | 971 | +1% |
-| H: → H:, mixed tree | 1 MiB | 37 | 49 | — | −24% |
-| C: → C:, 4 GiB | 32 KiB with batching | 959 | 887 | 3,965 | +8% |
-| C: → C:, 4 GiB | 4 MiB with batching, three-sample screen | 780 | 704 | — | +11% |
-| C: → C:, 4 GiB | 4 MiB with batching, repeat | 955 | 904 | — | +6% |
-| C: → D:, 4 GiB | 4 MiB with batching | 796 | 690 | — | +15% |
-| C: → C:, mixed tree | 4 MiB with batching | 732 | 727 | — | +1% |
-| H: → H:, mixed tree | 4 MiB with batching | 38 | 47 | — | −20% |
+| C: â†’ C:, 4 GiB | 256 KiB | 563 | 546 | â€” | +3% |
+| C: â†’ C:, 4 GiB | 1 MiB | 605 | 713 | 2,885 | âˆ’15% |
+| C: â†’ C:, 4 GiB | 4 MiB | 745 | 693 | â€” | +8% |
+| C: â†’ D:, 4 GiB | 1 MiB | 441 | 374 | 358 | +18% |
+| C: â†’ C:, mixed tree | 1 MiB | 687 | 760 | 948 | âˆ’10% |
+| C: â†’ D:, mixed tree | 1 MiB | 799 | 795 | 971 | +1% |
+| H: â†’ H:, mixed tree | 1 MiB | 37 | 49 | â€” | âˆ’24% |
+| C: â†’ C:, 4 GiB | 32 KiB with batching | 959 | 887 | 3,965 | +8% |
+| C: â†’ C:, 4 GiB | 4 MiB with batching, three-sample screen | 780 | 704 | â€” | +11% |
+| C: â†’ C:, 4 GiB | 4 MiB with batching, repeat | 955 | 904 | â€” | +6% |
+| C: â†’ D:, 4 GiB | 4 MiB with batching | 796 | 690 | â€” | +15% |
+| C: â†’ C:, mixed tree | 4 MiB with batching | 732 | 727 | â€” | +1% |
+| H: â†’ H:, mixed tree | 4 MiB with batching | 38 | 47 | â€” | âˆ’20% |
 
 The 1 MiB trial won five of seven large-file rounds on each NVMe drive pair.
 Timing spread was large enough to reverse the same-drive median, and the
@@ -530,9 +596,9 @@ durability, the 32 MiB fresh-copy estimate rose from 532 MiB/s with read-back
 to 635 MiB/s without it, a 19% throughput increase. The Windows Shell
 comparisons disable optional Explorer read-back.
 
-The 90% large-file target was missed on C: → C:. The final-settings controls
+The 90% large-file target was missed on C: â†’ C:. The final-settings controls
 measured 887 MiB/s against 3,965 MiB/s from Shell, or 22% of Shell throughput.
-On C: → D:, the control measured 374 MiB/s against 358 MiB/s from Shell in the
+On C: â†’ D:, the control measured 374 MiB/s against 358 MiB/s from Shell in the
 interleaved buffer trial. The pre-change trial on those drives measured 53% of
 Shell throughput with the same verification and buffer settings, showing
 substantial run-to-run variation on that route.
@@ -540,7 +606,7 @@ substantial run-to-run variation on that route.
 Stage diagnostics on C: measured 3.20 s writing and 4.95 s flushing at
 32 KiB, compared with 2.25 s writing and 4.94 s flushing at 256 KiB.
 The cross-drive 32 KiB diagnostic measured 2.07 s writing and 6.05 s
-flushing. Setting the final length took 66–91 ms across all three
+flushing. Setting the final length took 66â€“91 ms across all three
 samples. Metadata and the final rename took under 2 ms combined in each
 sample. Explorer waits for its durability flush before publishing the
 destination file.
@@ -554,8 +620,8 @@ benchmark session.
 
 | Drive pair | Explorer | Windows Explorer |
 | --- | ---: | ---: |
-| C: → C: | 8.96 s | 2.55 s |
-| C: → D: | 63.10 s | 16.16 s |
+| C: â†’ C: | 8.96 s | 2.55 s |
+| C: â†’ D: | 63.10 s | 16.16 s |
 
 #### Validation
 

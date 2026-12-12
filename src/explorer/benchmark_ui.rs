@@ -6,6 +6,19 @@ use crate::settings::FileSortColumn;
 use gpui::{App, Entity, Window, point, px};
 use std::path::{Path, PathBuf};
 
+#[cfg(target_os = "windows")]
+pub(crate) fn create_icon_fixture(dir: &Path, i: usize) -> std::io::Result<()> {
+    let target = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_default())
+        .join("System32")
+        .join("where.exe");
+    if i % 2 == 0 {
+        std::fs::copy(target, dir.join(format!("{i:02}.exe")))?;
+        Ok(())
+    } else {
+        super::windows_shell::create_shell_shortcut(&dir.join(format!("{i:02}.lnk")), &target)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct UiSnapshot {
     pub path: PathBuf,

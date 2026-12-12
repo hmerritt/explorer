@@ -124,6 +124,21 @@ pub fn scenarios(full: bool) -> Vec<Scenario> {
                 });
             }
         }
+        if cfg!(any(target_os = "windows", target_os = "macos")) {
+            for cache in ["cold", "disk", "memory", "paths", "rapid"] {
+                if !cfg!(target_os = "windows") && matches!(cache, "paths" | "rapid") {
+                    continue;
+                }
+                result.push(Scenario {
+                    id: format!("ui/native_icons/{view}/{cache}"),
+                    flow: "native_icons".into(),
+                    entries: fixtures::ICON_TYPES.len(),
+                    view: view.into(),
+                    cache: cache.into(),
+                    video: false,
+                });
+            }
+        }
         for flow in [
             "image_viewer",
             "hover_image",

@@ -145,6 +145,7 @@ pub(crate) use sorting::compare_file_names;
 pub(crate) use tooltip::explorer_tooltip;
 #[cfg(feature = "benchmarks")]
 pub mod benchmark_support {
+    pub(crate) use super::app_icons::native_icon_writes_pending;
     pub(crate) use super::benchmark_ui::*;
     #[cfg(target_os = "windows")]
     pub(crate) use super::download::WindowsJob;

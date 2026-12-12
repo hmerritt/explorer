@@ -8,6 +8,10 @@ pub struct Sample {
     pub action_to_submission_ms: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action_to_rows_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_to_first_icon_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_directory_frame_ms: Option<f64>,
     pub cpu_frame_work_ms: Vec<f64>,
     pub renderer_submission_ms: Vec<f64>,
     pub submission_intervals_ms: Vec<f64>,
@@ -73,6 +77,8 @@ pub struct Case {
     pub action_to_submission: Distribution,
     #[serde(default)]
     pub action_to_rows: Distribution,
+    #[serde(default)]
+    pub action_to_first_icon: Distribution,
     pub cpu_frame_work: Distribution,
     pub renderer_submission: Distribution,
     pub submission_intervals: Distribution,
@@ -89,6 +95,11 @@ impl Case {
         );
         self.action_to_submission =
             distribution(self.samples.iter().map(|s| s.action_to_submission_ms));
+        self.action_to_first_icon = distribution(
+            self.samples
+                .iter()
+                .filter_map(|s| s.action_to_first_icon_ms),
+        );
         self.action_to_rows = distribution(self.samples.iter().filter_map(|s| s.action_to_rows_ms));
         self.cpu_frame_work = distribution(
             self.samples
@@ -167,6 +178,30 @@ impl Report {
                 number(case.submission_intervals.p95_ms),
                 status.replace('|', "\\|").replace('\n', " ")
             ));
+        }
+        if self
+            .cases
+            .keys()
+            .any(|id| id.starts_with("ui/native_icons/"))
+        {
+            markdown.push_str("\n## Visible native icons\n\nMedians from the navigation action to each submitted frame.\n\n| Scenario | First directory frame ms | First icon ms | All icons ms |\n|---|---:|---:|---:|\n");
+            for (id, case) in self
+                .cases
+                .iter()
+                .filter(|(id, _)| id.starts_with("ui/native_icons/"))
+            {
+                let first_frame = distribution(
+                    case.samples
+                        .iter()
+                        .filter_map(|s| s.first_directory_frame_ms),
+                );
+                markdown.push_str(&format!(
+                    "| {id} | {} | {} | {} |\n",
+                    number(first_frame.median_ms),
+                    number(case.action_to_first_icon.median_ms),
+                    number(case.action_to_submission.median_ms)
+                ));
+            }
         }
         markdown.push_str("\n## Foreground scheduling delay\n\nTime past a 10 ms timer deadline during measured steps. Short runs provide few observations.\n\n| Scenario | Probes | p95 ms | p99 ms | Max ms |\n|---|---:|---:|---:|---:|\n");
         for (id, case) in &self.cases {

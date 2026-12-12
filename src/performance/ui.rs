@@ -73,6 +73,15 @@ pub(crate) fn track_entry_bounds(
     )
 }
 
+pub(crate) fn rendered_native_icon(path: &Path) {
+    if let Some(driver) = active() {
+        let mut state = driver.borrow_mut();
+        if state.request.scenario.flow == "native_icons" {
+            state.painted_icons.insert(path.to_owned());
+        }
+    }
+}
+
 pub(crate) fn entry_position(path: &Path) -> Option<Point<Pixels>> {
     active()?
         .borrow()
@@ -103,6 +112,7 @@ struct Expected {
     scroll_direction: Option<bool>, // true = down
     scroll_start: f32,
     directory_frame: bool,
+    native_icons: bool,
 }
 
 impl Expected {
@@ -122,6 +132,7 @@ impl Expected {
             scroll_direction: None,
             scroll_start: 0.,
             directory_frame: false,
+            native_icons: false,
         }
     }
     fn matches(&self, state: &UiSnapshot) -> bool {
@@ -190,6 +201,9 @@ struct Pending {
     scroll_events: usize,
     refresh_requested: bool,
     rows_ready_at: Option<Instant>,
+    first_icon: Option<Instant>,
+    icons_ready_at: Option<Instant>,
+    first_directory_frame: Option<Instant>,
 }
 
 struct Driver {
@@ -199,6 +213,7 @@ struct Driver {
     next_tag: u64,
     frame_queue: VecDeque<BenchmarkFrame>,
     entry_bounds: HashMap<PathBuf, Bounds<Pixels>>,
+    painted_icons: std::collections::HashSet<PathBuf>,
     image_window: Option<AnyWindowHandle>,
     error: Option<String>,
     result: WorkerResult,
@@ -212,6 +227,31 @@ fn program(request: &WorkerRequest) -> VecDeque<Step> {
     };
     let scenario = &request.scenario;
     let flow = scenario.flow.as_str();
+    if flow == "native_icons" {
+        let start = fixture.mixed(0);
+        let mut steps = VecDeque::from([Step::new("idle", start.clone(), 0, false)]);
+        let mut open = Step::navigate(
+            fixture.icons(scenario.cache == "paths"),
+            scenario.entries,
+            true,
+        );
+        open.expected.directory_frame = true;
+        open.expected.native_icons = true;
+        if matches!(scenario.cache.as_str(), "disk" | "memory") {
+            let mut prime = open.clone();
+            prime.measured = false;
+            steps.push_back(prime);
+            let mut leave = Step::navigate(start, 0, false);
+            leave.expected.directory_frame = true;
+            steps.push_back(leave);
+        } else if scenario.cache == "rapid" {
+            let mut previous = Step::navigate(fixture.icons(true), scenario.entries, false);
+            previous.expected.directory_frame = true;
+            steps.push_back(previous);
+        }
+        steps.push_back(open);
+        return steps;
+    }
     if scenario.is_directory_open() {
         let start = fixture.mixed(0);
         let (target, entries) = request.directory.as_ref().map_or_else(
@@ -444,6 +484,7 @@ pub(super) fn run(request: WorkerRequest) -> Result<(), String> {
         next_tag: 1,
         frame_queue: VecDeque::new(),
         entry_bounds: HashMap::new(),
+        painted_icons: Default::default(),
         image_window: None,
         error: None,
         result: WorkerResult::default(),
@@ -475,6 +516,11 @@ fn install(
 ) {
     {
         let mut state = driver.borrow_mut();
+        if state.request.scenario.flow == "native_icons"
+            && std::env::var_os("EXPLORER_STARTUP_TRACE").is_some()
+        {
+            crate::debug_options::initialize(cx, ["explorer-bench".into(), "--debug=icons".into()]);
+        }
         state.result.scale_factor = Some(window.scale_factor());
         let size = window.viewport_size();
         state.result.viewport = Some([size.width.into(), size.height.into()]);
@@ -516,6 +562,7 @@ fn install(
                 }
             }
             driver.borrow_mut().entry_bounds.clear();
+            driver.borrow_mut().painted_icons.clear();
             if ready { tag } else { 0 }
         },
         submission_callback(Rc::downgrade(&driver), false),
@@ -546,6 +593,30 @@ fn submission_callback(driver: Weak<RefCell<Driver>>, image: bool) -> impl FnMut
                             .any(|path| path.parent() == Some(expected.path.as_path()))))
             {
                 return;
+            }
+            if expected.native_icons && frame.tag == pending.tag && frame.drew_scene {
+                let mut visible = 0;
+                let mut ready = 0;
+                for path in state
+                    .entry_bounds
+                    .keys()
+                    .filter(|p| p.parent() == Some(&expected.path))
+                {
+                    visible += 1;
+                    ready += usize::from(state.painted_icons.contains(path));
+                }
+                let pending = state.pending.as_mut().unwrap();
+                pending
+                    .first_directory_frame
+                    .get_or_insert(frame.submitted_at);
+                if ready > 0 {
+                    pending.first_icon.get_or_insert(frame.submitted_at);
+                }
+                if ready == 0 || ready != visible {
+                    pending.frames.push(frame);
+                    return;
+                }
+                pending.icons_ready_at.get_or_insert(frame.submitted_at);
             }
             if frame.tag == 1 && frame.drew_scene && !state.ready_sent {
                 state.ready_sent = true;
@@ -613,6 +684,12 @@ fn start_step(
     let Some(mut step) = driver.borrow_mut().steps.pop_front() else {
         return;
     };
+    if step.measured
+        && step.expected.native_icons
+        && driver.borrow().request.scenario.cache == "disk"
+    {
+        crate::explorer::clear_memory_caches(cx);
+    }
     let old = adapter::snapshot(tabs, cx, false);
     step.expected.scroll_start = old.scroll_top;
     if step.expected.directory_frame {
@@ -635,6 +712,9 @@ fn start_step(
             scroll_events: 0,
             refresh_requested: false,
             rows_ready_at: None,
+            first_icon: None,
+            icons_ready_at: None,
+            first_directory_frame: None,
         });
     }
     let result = match operation.as_str() {
@@ -737,6 +817,17 @@ fn tick(
             );
         }
     }
+    // Prime the disk case fully before leaving the folder. Persistence is
+    // intentionally asynchronous and can finish after the visible frame.
+    if driver.borrow().request.scenario.cache == "disk"
+        && driver
+            .borrow()
+            .pending
+            .as_ref()
+            .is_some_and(|p| !p.step.measured && p.icons_ready_at.is_some())
+    {
+        completed = !adapter::native_icon_writes_pending(cx);
+    }
     if completed {
         let pending = driver.borrow_mut().pending.take().unwrap();
         if pending.step.measured {
@@ -829,6 +920,12 @@ fn sample(pending: &Pending) -> Sample {
         .position(|frame| frame.submitted_at >= pending.started);
     Sample {
         foreground_delays_ms: pending.foreground_delays_ms.clone(),
+        action_to_first_icon_ms: pending
+            .first_icon
+            .map(|t| t.duration_since(pending.started).as_secs_f64() * 1000.),
+        first_directory_frame_ms: pending
+            .first_directory_frame
+            .map(|t| t.duration_since(pending.started).as_secs_f64() * 1000.),
         action_to_rows_ms: pending
             .rows_ready_at
             .map(|ready| ready.duration_since(pending.started).as_secs_f64() * 1000.),
@@ -976,6 +1073,41 @@ mod tests {
             }
             if request.scenario.flow == "forward" {
                 assert_eq!(steps.back().unwrap().expected.entries, 24);
+            }
+        }
+    }
+
+    #[test]
+    fn native_icon_cases_prime_only_the_requested_cache_and_measure_visible_icons() {
+        for scenario in super::super::scenarios(true)
+            .into_iter()
+            .filter(|s| s.flow == "native_icons")
+        {
+            let request = WorkerRequest {
+                scenario,
+                fixture_root: "fixtures".into(),
+                output: "sample".into(),
+                scroll_seconds: 2.,
+                directory: None,
+            };
+            let steps = program(&request);
+            let measured = steps.back().unwrap();
+            assert!(
+                measured.measured
+                    && measured.expected.native_icons
+                    && measured.expected.directory_frame
+            );
+            match request.scenario.cache.as_str() {
+                "disk" | "memory" => {
+                    assert!(steps[1].expected.native_icons);
+                    assert_eq!(steps[1].target, measured.target);
+                    assert_eq!(steps[2].expected.entries, 0);
+                }
+                "rapid" => {
+                    assert!(!steps[1].expected.native_icons);
+                    assert_ne!(steps[1].target, measured.target);
+                }
+                _ => assert_eq!(steps.len(), 2),
             }
         }
     }

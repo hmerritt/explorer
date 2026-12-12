@@ -108,6 +108,8 @@ pub struct ExplorerView {
     pub(super) pane_visible: bool,
     pub(super) pane_active: bool,
     pub(super) entries: Vec<FileEntry>,
+    // Weak references to this token identify pending icons in the current viewport.
+    pub(super) icon_demand: std::rc::Rc<()>,
     // GPUI's replayable scene does not own the decoded images it references.
     pub(super) rendered_image_leases: RefCell<HashMap<gpui::ImageId, Arc<gpui::RenderImage>>>,
     pub(super) resource_image_leases: RefCell<HashMap<gpui::ImageId, Arc<gpui::RenderImage>>>,
@@ -699,6 +701,7 @@ impl ExplorerView {
             pane_visible: true,
             pane_active: true,
             entries: Vec::new(),
+            icon_demand: Default::default(),
             rendered_image_leases: RefCell::new(HashMap::new()),
             resource_image_leases: RefCell::new(HashMap::new()),
             all_entries: Arc::default(),
@@ -2965,6 +2968,7 @@ impl ExplorerView {
 
     pub(super) fn prepare_for_tab_close(&mut self, cx: &mut Context<Self>) {
         self.cancel_pending_transfer_reveal();
+        self.icon_demand = Default::default();
         self.rendered_image_leases.borrow_mut().clear();
         self.resource_image_leases.borrow_mut().clear();
         self.animated_hover_image_cache = None;
