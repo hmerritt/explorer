@@ -240,6 +240,31 @@ measure navigation plus readiness of the visible thumbnails, rather than all
 files in a folder. Filesystem caches are not flushed; these are not cold-disk
 benchmarks. Criterion children receive their own isolated cache roots too.
 
+For a real Large Icons image grid, supply the count of all entries shown with
+hidden files and dotfiles disabled. Only visible image files contribute to the
+first, half and all thumbnail submission times. The target must have at least
+one supported image in the first viewport.
+
+```powershell
+target/release/explorer-bench.exe run --preset full --filter ui/image_thumbnails --directory 'E:/path/to/photos' --expected-entries 19
+```
+
+Add `--diagnostic` for five samples with stage timings and file reads in each
+worker's `stderr.log`. Read ranges are (offset, byte count) pairs below the
+application buffer, limited to the first 32 calls per image. The operating
+system can satisfy these reads from memory. The first iteration of a full run
+is recorded separately as a warm-up in `samples.jsonl`.
+
+Set `EXPLORER_BENCH_IMAGE_WORKERS` to a number from 1 through 8 to compare
+worker counts for this scenario. Unset it for production limits. To check
+pixel equality and total read counts against the full metadata reader, use
+a directory of TIFFs containing sufficiently large embedded Photoshop JPEGs.
+
+```powershell
+$env:EXPLORER_TIFF_PREVIEW_DIR = 'E:/path/to/photos'
+cargo test --locked --lib real_tiff_grid_matches_full_metadata_reader -- --ignored --nocapture
+```
+
 The Large Icons video grid uses 12 files in `video_thumbnails_mixed_v1`.
 It includes landscape and portrait H.264 MP4, long-GOP MKV, TS, M2TS and a
 two-second MP4. Generating this mix requires FFmpeg with `libx264`, `mpeg4`

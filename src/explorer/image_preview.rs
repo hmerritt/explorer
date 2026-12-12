@@ -4,12 +4,12 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
 };
 
-use super::thumbnail_io::{BufferedSource, SourceReader, pool};
+use super::thumbnail_io::{BufferedSource, SourceReader, SourceReads, pool};
 use gpui::RenderImage;
 #[cfg(any(test, feature = "benchmarks"))]
 use image::ImageEncoder;
@@ -98,7 +98,7 @@ pub(super) struct ImageThumbnailExtractionTimings {
     stages: [Option<Duration>; ThumbnailStage::COUNT],
     pub(super) source_dimensions: Option<(u32, u32)>,
     pub(super) strategy: &'static str,
-    pub(super) bytes_read: u64,
+    pub(super) reads: SourceReads,
     pub(super) chunks_decoded: u64,
 }
 
@@ -108,7 +108,7 @@ impl Default for ImageThumbnailExtractionTimings {
             stages: [None; ThumbnailStage::COUNT],
             source_dimensions: None,
             strategy: "none",
-            bytes_read: 0,
+            reads: SourceReads::default(),
             chunks_decoded: 0,
         }
     }
@@ -162,16 +162,22 @@ pub(super) struct TimedImageThumbnailRgba {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct ThumbnailSpec {
     pub(super) longest_side: u32,
+    grid: bool,
 }
 
 impl ThumbnailSpec {
     pub(super) const fn standard(longest_side: u32) -> Self {
-        Self { longest_side }
+        Self {
+            longest_side,
+            grid: true,
+        }
     }
 
-    #[cfg(test)]
     pub(super) const fn hover(longest_side: u32) -> Self {
-        Self { longest_side }
+        Self {
+            longest_side,
+            grid: false,
+        }
     }
 }
 
@@ -312,7 +318,7 @@ pub(super) fn load_thumbnail_rgba_with_cancel_timed(
         } else {
             load_raster_thumbnail_rgba_with_cancel_timed(
                 path,
-                spec.longest_side,
+                spec,
                 cancel,
                 timings_enabled,
                 &mut timings,
@@ -397,19 +403,21 @@ fn load_image_rgba_with_cancel_timed(
 
 fn load_raster_thumbnail_rgba_with_cancel_timed(
     path: &Path,
-    size: u32,
+    spec: ThumbnailSpec,
     cancel: &AtomicBool,
     enabled: bool,
     timings: &mut ImageThumbnailExtractionTimings,
 ) -> Result<image::RgbaImage, String> {
-    let counter = enabled.then(|| Arc::new(AtomicU64::new(0)));
+    let size = spec.longest_side;
+    let mut reads = SourceReads::default();
     let started = thumbnail_timing_started(enabled);
     let file = File::open(path).map_err(|error| format!("Failed to read image: {error}"))?;
     timings.finish(ThumbnailStage::SourceRead, started);
     let mut reader = BufferedSource::new(SourceReader {
         inner: file,
         cancel,
-        bytes_read: counter.clone(),
+        reads: enabled.then_some(&mut reads),
+        offset: 0,
     });
     let result = (|| {
         let started = thumbnail_timing_started(enabled);
@@ -422,6 +430,15 @@ fn load_raster_thumbnail_rgba_with_cancel_timed(
         reader.rewind().map_err(|error| error.to_string())?;
         timings.finish(ThumbnailStage::FormatDetect, started);
         if format == image::ImageFormat::Tiff {
+            if spec.grid && size <= 128 {
+                if let Some(image) =
+                    direct_tiff_preview(&mut reader, size, cancel, enabled, timings)
+                {
+                    return Ok(image);
+                }
+                check_image_cancelled(cancel)?;
+                // The TIFF root reader below rewinds even on a failed probe.
+            }
             match load_tiff_thumbnail_rgba_with_cancel_timed(
                 path,
                 &mut reader,
@@ -469,7 +486,7 @@ fn load_raster_thumbnail_rgba_with_cancel_timed(
         timings.finish(ThumbnailStage::ResizeCanvas, started);
         image
     })();
-    timings.bytes_read += counter.map_or(0, |counter| counter.load(Ordering::Relaxed));
+    timings.reads.merge(reads);
     result
 }
 
@@ -647,6 +664,107 @@ impl TiffSamplePlan {
             .map(|source_x| *source_x as usize * pixel_bytes)
             .collect()
     }
+}
+
+/// Photoshop commonly puts the strip tables beside the preview, far from the
+/// first IFD. Inspect only the bytes already read during format detection.
+/// Unusual layouts go through the full TIFF reader below.
+struct TiffPreviewLocation {
+    dimensions: (u32, u32),
+    offset: u64,
+    length: usize,
+}
+
+fn tiff_preview_location(header: &[u8]) -> Option<TiffPreviewLocation> {
+    let (short, long): (fn([u8; 2]) -> u16, fn([u8; 4]) -> u32) = match header.get(..4)? {
+        TIFF_LITTLE_ENDIAN_SIGNATURE => (u16::from_le_bytes, u32::from_le_bytes),
+        TIFF_BIG_ENDIAN_SIGNATURE => (u16::from_be_bytes, u32::from_be_bytes),
+        _ => return None,
+    };
+    let start = long(header.get(4..8)?.try_into().ok()?) as usize;
+    if start < 8 {
+        return None;
+    }
+    let ifd = header.get(start..)?;
+    let count = usize::from(short(ifd.get(..2)?.try_into().ok()?));
+    let entries = ifd.get(2..2 + count * 12)?;
+    let mut dimensions = [0, 0];
+    let mut resource = None;
+    // Photoshop can write tags out of order. Reject ambiguous duplicates
+    // of the fields we use, regardless of unrelated private tags.
+    let mut seen = 0u8;
+    for entry in entries.chunks_exact(12) {
+        let tag = short([entry[0], entry[1]]);
+        let bit = match tag {
+            256 => 1,
+            257 => 2,
+            274 => 4,
+            34377 => 8,
+            _ => continue,
+        };
+        if seen & bit != 0 {
+            return None;
+        }
+        seen |= bit;
+        let kind = short([entry[2], entry[3]]);
+        let count = long(entry[4..8].try_into().ok()?);
+        let value = long(entry[8..12].try_into().ok()?);
+        match tag {
+            256 | 257 | 274 => {
+                let scalar = match (kind, count) {
+                    (3, 1) => u32::from(short([entry[8], entry[9]])),
+                    (4, 1) => value,
+                    _ => return None,
+                };
+                if tag == 274 {
+                    if scalar != 1 {
+                        return None;
+                    }
+                } else {
+                    dimensions[usize::from(tag - 256)] = scalar;
+                }
+            }
+            34377 if kind == 1 && (40..=1_048_576).contains(&count) => {
+                value.checked_add(count)?;
+                resource = Some((u64::from(value), count as usize));
+            }
+            _ => {}
+        }
+    }
+    let (offset, length) = resource?;
+    if dimensions.contains(&0) || offset < (start + 2 + entries.len() + 4) as u64 {
+        return None;
+    }
+    Some(TiffPreviewLocation {
+        dimensions: dimensions.into(),
+        offset,
+        length,
+    })
+}
+
+fn direct_tiff_preview<R: io::BufRead + Seek>(
+    reader: &mut R,
+    size: u32,
+    cancel: &AtomicBool,
+    enabled: bool,
+    timings: &mut ImageThumbnailExtractionTimings,
+) -> Option<image::RgbaImage> {
+    let started = thumbnail_timing_started(enabled);
+    let location = tiff_preview_location(reader.fill_buf().ok()?)?;
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
+    reader.seek(SeekFrom::Start(location.offset)).ok()?;
+    let mut resource = vec![0; location.length];
+    reader.read_exact(&mut resource).ok()?;
+    let (jpeg, bgr) = photoshop_thumbnail(&resource)?;
+    timings.finish(ThumbnailStage::TiffIfdScan, started);
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
+    let image = decode_embedded_preview(jpeg, location.dimensions, size, bgr, enabled, timings)?;
+    timings.source_dimensions = Some(location.dimensions);
+    Some(image)
 }
 
 fn load_tiff_thumbnail_rgba_with_cancel_timed<R: Read + Seek>(
@@ -1244,12 +1362,13 @@ fn load_chunked_tiff_thumbnail_rgba<R: Read + Seek>(
             .par_chunks_mut(stride * rows)
             .enumerate()
             .map(|(batch, output)| {
-                let counter = enabled.then(|| Arc::new(AtomicU64::new(0)));
+                let mut reads = SourceReads::default();
                 let file = File::open(path).map_err(|_| TiffFastThumbnailError::Unsupported)?;
                 let reader = SourceReader {
                     inner: file,
                     cancel,
-                    bytes_read: counter.clone(),
+                    reads: enabled.then_some(&mut reads),
+                    offset: 0,
                 };
                 let root = TiffRootReader::new(BufferedSource::new(reader), Some(ifd))
                     .map_err(|_| TiffFastThumbnailError::Unsupported)?;
@@ -1266,14 +1385,15 @@ fn load_chunked_tiff_thumbnail_rgba<R: Read + Seek>(
                     enabled,
                     &mut metrics,
                 )?;
-                metrics.bytes_read = counter.map_or(0, |c| c.load(Ordering::Relaxed));
+                metrics.reads = reads;
                 Ok(metrics)
             })
             .collect();
         for metrics in results? {
-            timings.bytes_read += metrics.bytes_read;
+            let decode_elapsed = metrics.get(ThumbnailStage::TiffChunkDecode);
+            timings.reads.merge(metrics.reads);
             timings.chunks_decoded += metrics.chunks_decoded;
-            if let Some(elapsed) = metrics.get(ThumbnailStage::TiffChunkDecode) {
+            if let Some(elapsed) = decode_elapsed {
                 timings.record(
                     ThumbnailStage::TiffChunkDecode,
                     timings
@@ -1694,7 +1814,7 @@ fn load_svg_rgba_from_bytes_with_cancel_timed(
     let tree = tree.map_err(|error| format!("Failed to parse SVG: {error}"))?;
     timings.source_dimensions = Some((tree.size().width() as u32, tree.size().height() as u32));
     timings.strategy = "svg";
-    timings.bytes_read = bytes.len() as u64;
+    timings.reads.bytes = bytes.len() as u64;
     load_svg_rgba_from_tree_with_cancel_timed(&tree, longest_side, cancel, timings_enabled, timings)
 }
 
@@ -1908,7 +2028,7 @@ pub mod benchmark_support {
         serde_json::json!({
             "source_and_resize_ms": decode_ms, "render_prepare_ms": render_started.elapsed().as_secs_f64() * 1000.0,
             "source_dimensions": timings.source_dimensions, "output_dimensions": dimensions,
-            "strategy": timings.strategy, "bytes_read": timings.bytes_read, "chunks_decoded": timings.chunks_decoded,
+            "strategy": timings.strategy, "bytes_read": timings.reads.bytes, "read_calls": timings.reads.calls, "read_ranges": timings.reads.ranges, "chunks_decoded": timings.chunks_decoded,
             "stages_ms": timings.stages().filter_map(|(s,t)| t.map(|t| (s.name(), t.as_secs_f64()*1000.0))).collect::<std::collections::BTreeMap<_,_>>()
         })
     }
@@ -1935,6 +2055,102 @@ mod tests {
     }
 
     #[test]
+    fn direct_preview_reads_only_header_and_resource_and_matches_decoder() {
+        let temp = TempDir::new();
+        let jpeg = fixtures::jpeg(160, 150, [40, 190, 65]);
+        let resource = fixtures::photoshop_resource(1036, &jpeg, 160, 150);
+        let mut bytes = fixtures::deflate_rgb16(320, 300, Some(&resource));
+        let offset = 512 * 1024;
+        let tag_value = 10 + 11 * 12 + 8;
+        bytes[tag_value..tag_value + 4].copy_from_slice(&(offset as u32).to_be_bytes());
+        bytes.resize(offset, 0);
+        bytes.extend_from_slice(&resource);
+        let file = temp.path().join("distant.tif");
+        fs::write(&file, &bytes).unwrap();
+        let cancel = AtomicBool::new(false);
+        let reference =
+            load_thumbnail_rgba_with_cancel_timed(&file, ThumbnailSpec::hover(128), &cancel, true);
+        let result = load_thumbnail_rgba_with_cancel_timed(
+            &file,
+            ThumbnailSpec::standard(128),
+            &cancel,
+            true,
+        );
+        assert_eq!(result.result.unwrap(), reference.result.unwrap());
+        assert_eq!(result.timings.reads.calls, 2);
+        assert_eq!(result.timings.reads.ranges[0].0, 0);
+        assert_eq!(result.timings.reads.ranges[1].0, offset as u64);
+        assert_eq!(result.timings.strategy, "embedded_jpeg");
+        assert_eq!(result.timings.chunks_decoded, 0);
+
+        // Convert the directory and its inline values to little endian.
+        // The direct reader must never follow the unrelated strip tables.
+        bytes[..4].copy_from_slice(b"II*\0");
+        bytes[4..8].reverse();
+        bytes[8..10].reverse();
+        for entry in bytes[10..10 + 12 * 12].chunks_exact_mut(12) {
+            let short = entry[2..8] == [0, 3, 0, 0, 0, 1];
+            entry[..2].reverse();
+            entry[2..4].reverse();
+            entry[4..8].reverse();
+            entry[8..if short { 10 } else { 12 }].reverse();
+        }
+        let mut reader = BufferedSource::new(Cursor::new(&bytes));
+        let mut timings = ImageThumbnailExtractionTimings::default();
+        let image = direct_tiff_preview(&mut reader, 128, &cancel, true, &mut timings).unwrap();
+        assert_eq!(image.dimensions(), (128, 120));
+        assert_eq!(timings.source_dimensions, Some((320, 300)));
+        assert_eq!(timings.strategy, "embedded_jpeg");
+        let cancelled = AtomicBool::new(true);
+        reader.rewind().unwrap();
+        assert!(direct_tiff_preview(&mut reader, 128, &cancelled, true, &mut timings).is_none());
+        assert_eq!(reader.stream_position().unwrap(), 0);
+    }
+
+    #[test]
+    fn tiff_probe_rejects_truncated_oversized_rotated_and_overflowing_tags() {
+        let resource =
+            fixtures::photoshop_resource(1036, &fixtures::jpeg(160, 150, [1, 2, 3]), 160, 150);
+        let bytes = fixtures::deflate_rgb16(160, 150, Some(&resource));
+        let tag = 10 + 11 * 12;
+        let mut reordered = bytes.clone();
+        reordered[10..10 + 12 * 12].rotate_right(12);
+        assert!(tiff_preview_location(&reordered).is_some());
+        reordered[10 + 12..10 + 14].copy_from_slice(&34377u16.to_be_bytes());
+        assert!(tiff_preview_location(&reordered).is_none());
+        for end in 0..tag + 12 {
+            assert!(tiff_preview_location(&bytes[..end]).is_none());
+        }
+        for (position, value) in [
+            (4, u32::MAX),
+            (tag + 4, 1_048_577),
+            (tag + 8, u32::MAX),
+            (tag + 8, 8),
+            (10 + 6 * 12 + 8, 6 << 16),
+        ] {
+            let mut malformed = bytes.clone();
+            malformed[position..position + 4].copy_from_slice(&value.to_be_bytes());
+            assert!(tiff_preview_location(&malformed).is_none());
+        }
+    }
+
+    #[test]
+    fn damaged_direct_preview_falls_back_to_valid_strips() {
+        let temp = TempDir::new();
+        let file = temp.path().join("broken-preview.tif");
+        let resource = fixtures::photoshop_resource(1036, b"invalid jpeg", 160, 150);
+        fs::write(&file, fixtures::deflate_rgb16(320, 300, Some(&resource))).unwrap();
+        let result = load_thumbnail_rgba_with_cancel_timed(
+            &file,
+            ThumbnailSpec::standard(128),
+            &AtomicBool::new(false),
+            true,
+        );
+        assert_eq!(result.result.unwrap().dimensions(), (128, 120));
+        assert_eq!(result.timings.strategy, "tiff_chunks");
+    }
+
+    #[test]
     fn photoshop_preview_is_used_only_when_sufficient_for_the_target() {
         let temp = TempDir::new();
         let path = temp.path().join("photoshop.tif");
@@ -1958,7 +2174,7 @@ mod tests {
             if size <= 160 {
                 assert_eq!(loaded.timings.strategy, "embedded_jpeg");
                 assert_eq!(loaded.timings.chunks_decoded, 0);
-                assert!(loaded.timings.bytes_read < 32 * 1024);
+                assert!(loaded.timings.reads.bytes < 32 * 1024);
                 assert!(pixels.get_pixel(0, 0)[1] > 200);
             } else {
                 assert_eq!(loaded.timings.strategy, "tiff_chunks");
@@ -2021,6 +2237,49 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "set EXPLORER_TIFF_PREVIEW_DIR to a folder of TIFFs with embedded Photoshop JPEGs"]
+    fn real_tiff_grid_matches_full_metadata_reader() {
+        let dir = std::env::var_os("EXPLORER_TIFF_PREVIEW_DIR").expect("supply a TIFF directory");
+        let cancel = AtomicBool::new(false);
+        let mut checked = 0;
+        let mut bytes = [0u64; 2];
+        let mut calls = [0u64; 2];
+        for file in fs::read_dir(dir).unwrap() {
+            let path = file.unwrap().path();
+            if image::ImageFormat::from_path(&path).ok() != Some(image::ImageFormat::Tiff)
+                || !path.is_file()
+            {
+                continue;
+            }
+            let grid = load_thumbnail_rgba_with_cancel_timed(
+                &path,
+                ThumbnailSpec::standard(128),
+                &cancel,
+                true,
+            );
+            let reference = load_thumbnail_rgba_with_cancel_timed(
+                &path,
+                ThumbnailSpec::hover(128),
+                &cancel,
+                true,
+            );
+            for (i, sample) in [&reference, &grid].into_iter().enumerate() {
+                assert_eq!(sample.timings.strategy, "embedded_jpeg", "{path:?}");
+                assert_eq!(sample.timings.chunks_decoded, 0);
+                calls[i] += sample.timings.reads.calls;
+                bytes[i] += sample.timings.reads.bytes;
+            }
+            assert!(
+                grid.result.unwrap() == reference.result.unwrap(),
+                "{path:?}"
+            );
+            checked += 1;
+        }
+        assert!(checked > 0);
+        eprintln!("{checked} matching TIFFs, reference/grid read calls {calls:?}, bytes {bytes:?}");
+    }
+
+    #[test]
     fn supplied_tiff_reads_embedded_preview_without_source_strips() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("example-large.tif");
         if !path.exists() {
@@ -2038,9 +2297,9 @@ mod tests {
         assert_eq!(result.timings.strategy, "embedded_jpeg");
         assert_eq!(result.timings.chunks_decoded, 0);
         assert!(
-            result.timings.bytes_read < 64 * 1024,
+            result.timings.reads.bytes < 64 * 1024,
             "{}",
-            result.timings.bytes_read
+            result.timings.reads.bytes
         );
     }
 

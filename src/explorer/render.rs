@@ -3333,6 +3333,10 @@ impl ExplorerView {
             .as_ref()
             .and_then(|status| status.markers.get(&entry.path).copied());
         let image_thumbnail = self.image_thumbnail_for_entry(&entry, cx);
+        #[cfg(feature = "benchmarks")]
+        if super::image_thumbnails::entry_may_have_hover_image_preview(&entry) {
+            crate::performance::ui::rendered_image_tile(&entry.path, image_thumbnail.is_some());
+        }
         let app_icon = if image_thumbnail.is_none() {
             self.native_icon_for_entry(&entry, NativeIconSize::LargeIcons, cx)
         } else {
@@ -13540,21 +13544,25 @@ mod tests {
         cx.cx.update(|app| {
             crate::explorer::image_thumbnails::set_memory_limits_for_test(app, 0, 0);
         });
-        let mut image = None;
-        for _ in 0..20 {
+        // GPUI can be parked while the independent image pool is decoding.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let image = loop {
             cx.run_until_parked();
-            image = cx.read_entity(&view, |view, _| {
+            if let Some(image) = cx.read_entity(&view, |view, _| {
                 view.rendered_image_leases
                     .borrow()
                     .values()
                     .next()
                     .map(std::sync::Arc::downgrade)
-            });
-            if image.is_some() {
-                break;
+            }) {
+                break image;
             }
-        }
-        let image = image.expect("rendered thumbnail is leased by its view");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "rendered thumbnail is leased by its view"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        };
         for _ in 0..3 {
             cx.cx.update(crate::explorer::image_memory::trim_memory);
             cx.update(|window, _| window.refresh());

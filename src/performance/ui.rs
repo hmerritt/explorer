@@ -73,6 +73,27 @@ pub(crate) fn track_entry_bounds(
     )
 }
 
+pub(crate) fn rendered_image_tile(path: &Path, ready: bool) {
+    if let Some(driver) = active() {
+        let mut state = driver.borrow_mut();
+        if state.request.scenario.flow == "image_thumbnails" {
+            state.image_tiles.insert(path.to_owned(), ready);
+        }
+    }
+}
+
+fn submitted_image_progress(
+    visible: &HashMap<PathBuf, Bounds<Pixels>>,
+    tiles: &HashMap<PathBuf, bool>,
+) -> (usize, usize) {
+    visible
+        .keys()
+        .filter_map(|path| tiles.get(path))
+        .fold((0, 0), |(ready, count), &present| {
+            (ready + usize::from(present), count + 1)
+        })
+}
+
 pub(crate) fn rendered_native_icon(path: &Path) {
     if let Some(driver) = active() {
         let mut state = driver.borrow_mut();
@@ -96,11 +117,11 @@ pub(crate) fn visible_entries() -> Vec<PathBuf> {
         .unwrap_or_default()
 }
 
-pub(crate) fn video_grid_progress(ready: usize, visible: usize) {
+pub(crate) fn thumbnail_grid_progress(ready: usize, visible: usize) {
     if let Some(driver) = active()
         && let Some(pending) = driver.borrow_mut().pending.as_mut()
     {
-        pending.video_progress = (ready, visible);
+        pending.thumbnail_progress = (ready, visible);
     }
 }
 
@@ -210,7 +231,7 @@ struct Pending {
     refresh_requested: bool,
     rows_ready_at: Option<Instant>,
     first_icon: Option<Instant>,
-    video_progress: (usize, usize),
+    thumbnail_progress: (usize, usize),
     first_thumbnail: Option<Instant>,
     half_thumbnails: Option<Instant>,
     icons_ready_at: Option<Instant>,
@@ -224,6 +245,7 @@ struct Driver {
     next_tag: u64,
     frame_queue: VecDeque<BenchmarkFrame>,
     entry_bounds: HashMap<PathBuf, Bounds<Pixels>>,
+    image_tiles: HashMap<PathBuf, bool>,
     painted_icons: std::collections::HashSet<PathBuf>,
     image_window: Option<AnyWindowHandle>,
     error: Option<String>,
@@ -406,7 +428,11 @@ fn program(request: &WorkerRequest) -> VecDeque<Step> {
             } else {
                 flow
             });
-            measured = Step::navigate(folder.clone(), 12, true);
+            let (folder, entries) = request
+                .directory
+                .as_ref()
+                .map_or((folder, 12), |dir| (dir.path.clone(), dir.entries));
+            measured = Step::navigate(folder, entries, true);
             measured.expected.media = Some(flow.into());
             if scenario.cache == "primed" {
                 let mut prep = measured.clone();
@@ -485,7 +511,7 @@ pub(super) fn run(request: WorkerRequest) -> Result<(), String> {
         || !request.scroll_seconds.is_finite()
         || !(0.1..=10.).contains(&request.scroll_seconds)
         || request.directory.as_ref().is_some_and(|directory| {
-            !request.scenario.is_directory_open()
+            !request.scenario.accepts_directory()
                 || !directory.path.is_absolute()
                 || directory.path == request.fixture_root.join("mixed-0")
         })
@@ -499,6 +525,7 @@ pub(super) fn run(request: WorkerRequest) -> Result<(), String> {
         next_tag: 1,
         frame_queue: VecDeque::new(),
         entry_bounds: HashMap::new(),
+        image_tiles: HashMap::new(),
         painted_icons: Default::default(),
         image_window: None,
         error: None,
@@ -531,8 +558,10 @@ fn install(
 ) {
     {
         let mut state = driver.borrow_mut();
-        if state.request.scenario.flow == "native_icons"
-            && std::env::var_os("EXPLORER_STARTUP_TRACE").is_some()
+        if matches!(
+            state.request.scenario.flow.as_str(),
+            "native_icons" | "image_thumbnails"
+        ) && std::env::var_os("EXPLORER_STARTUP_TRACE").is_some()
         {
             crate::debug_options::initialize(cx, ["explorer-bench".into(), "--debug=icons".into()]);
         }
@@ -577,6 +606,7 @@ fn install(
                 }
             }
             driver.borrow_mut().entry_bounds.clear();
+            driver.borrow_mut().image_tiles.clear();
             driver.borrow_mut().painted_icons.clear();
             if ready { tag } else { 0 }
         },
@@ -587,15 +617,28 @@ fn install(
 }
 
 fn submission_callback(driver: Weak<RefCell<Driver>>, image: bool) -> impl FnMut(BenchmarkFrame) {
-    move |frame| {
+    move |mut frame| {
         let Some(driver) = driver.upgrade() else {
             return;
         };
         let mut state = driver.borrow_mut();
+        // An eager grid can be complete on the very first draw. Match the
+        // rendered image choices with the tiles actually painted in this scene.
+        if frame.drew_scene
+            && state.pending.as_ref().is_some_and(|p| {
+                p.tag == frame.tag && p.step.expected.media.as_deref() == Some("image_thumbnails")
+            })
+        {
+            let progress = submitted_image_progress(&state.entry_bounds, &state.image_tiles);
+            state.pending.as_mut().unwrap().thumbnail_progress = progress;
+            if progress.0 == 0 || progress.0 != progress.1 {
+                frame.tag = 0;
+            }
+        }
         if frame.drew_scene
             && let Some(pending) = state.pending.as_mut()
         {
-            let (ready, visible) = std::mem::take(&mut pending.video_progress);
+            let (ready, visible) = std::mem::take(&mut pending.thumbnail_progress);
             if ready > 0 {
                 pending.first_thumbnail.get_or_insert(frame.submitted_at);
                 if ready * 2 >= visible {
@@ -739,7 +782,7 @@ fn start_step(
             refresh_requested: false,
             rows_ready_at: None,
             first_icon: None,
-            video_progress: (0, 0),
+            thumbnail_progress: (0, 0),
             first_thumbnail: None,
             half_thumbnails: None,
             icons_ready_at: None,
@@ -1145,6 +1188,52 @@ mod tests {
                     assert_ne!(steps[1].target, measured.target);
                 }
                 _ => assert_eq!(steps.len(), 2),
+            }
+        }
+    }
+
+    #[test]
+    fn submitted_grid_counts_only_visible_image_tiles() {
+        let visible = ["a.tif", "b.png", "notes.yml", "directory"]
+            .into_iter()
+            .map(|p| (PathBuf::from(p), Bounds::default()))
+            .collect();
+        let mut tiles = HashMap::from([
+            (PathBuf::from("a.tif"), true),
+            (PathBuf::from("b.png"), false),
+            (PathBuf::from("offscreen.tif"), true),
+        ]);
+        assert_eq!(submitted_image_progress(&visible, &tiles), (1, 2));
+        tiles.insert("b.png".into(), true);
+        assert_eq!(submitted_image_progress(&visible, &tiles), (2, 2));
+    }
+
+    #[test]
+    fn image_grid_overrides_the_target_but_retains_the_starting_fixture() {
+        for scenario in super::super::scenarios(true)
+            .into_iter()
+            .filter(|s| s.flow == "image_thumbnails")
+        {
+            let request = WorkerRequest {
+                scenario,
+                fixture_root: "fixtures".into(),
+                output: "sample".into(),
+                scroll_seconds: 2.,
+                directory: Some(DirectoryOverride {
+                    path: "photos".into(),
+                    entries: 19,
+                }),
+            };
+            let steps = program(&request);
+            assert!(request.scenario.accepts_directory());
+            assert_eq!(steps[0].expected.entries, 1_000);
+            let measured = steps.back().unwrap();
+            assert_eq!(measured.expected.entries, 19);
+            assert_eq!(measured.expected.path, Path::new("photos"));
+            assert_eq!(measured.expected.media.as_deref(), Some("image_thumbnails"));
+            if request.scenario.cache == "primed" {
+                assert_eq!(steps[1].target, measured.target);
+                assert_eq!(steps[2].expected.path, steps[0].expected.path);
             }
         }
     }

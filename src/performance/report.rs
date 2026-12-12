@@ -187,17 +187,13 @@ impl Report {
                 status.replace('|', "\\|").replace('\n', " ")
             ));
         }
-        if self
-            .cases
-            .keys()
-            .any(|id| id.starts_with("ui/video_thumbnails/"))
-        {
-            markdown.push_str("\n## Visible video thumbnails\n\nMedian submission times from navigation. Windows resource figures cover the entire worker process tree, including startup and FFmpeg.\n\n| Scenario | First ms | Half ms | All ms | CPU % | Peak commit MiB |\n|---|---:|---:|---:|---:|---:|\n");
-            for (id, case) in self
-                .cases
-                .iter()
-                .filter(|(id, _)| id.starts_with("ui/video_thumbnails/"))
-            {
+        if self.cases.keys().any(|id| {
+            id.starts_with("ui/video_thumbnails/") || id.starts_with("ui/image_thumbnails/")
+        }) {
+            markdown.push_str("\n## Visible thumbnails\n\nMedian submission times from navigation. Windows resource figures cover the entire worker process tree, including startup and FFmpeg.\n\n| Scenario | First ms | Half ms | All ms | CPU % | Peak commit MiB |\n|---|---:|---:|---:|---:|---:|\n");
+            for (id, case) in self.cases.iter().filter(|(id, _)| {
+                id.starts_with("ui/video_thumbnails/") || id.starts_with("ui/image_thumbnails/")
+            }) {
                 let median = |field: fn(&Sample) -> Option<f64>| {
                     number(distribution(case.samples.iter().filter_map(field)).median_ms)
                 };

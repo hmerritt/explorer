@@ -178,14 +178,20 @@ pub(crate) fn media_ready(
         let mut count = 0;
         let mut ready = 0;
         for entry in &view.entries {
-            if visible.contains(&entry.path) {
+            if visible.contains(&entry.path)
+                && (kind != "image_thumbnails"
+                    || super::image_thumbnails::entry_may_have_hover_image_preview(entry))
+            {
                 ready += usize::from(view.benchmark_cached_thumbnail(entry, false, cx)?);
                 count += 1;
             }
         }
-        if kind == "video_thumbnails" {
-            crate::performance::ui::video_grid_progress(ready, count);
+        // Before draw, the bounds still belong to the previous frame. Keep
+        // reporting decode errors here, but count actual image tiles at submission.
+        if kind == "image_thumbnails" {
+            return Ok(true);
         }
+        crate::performance::ui::thumbnail_grid_progress(ready, count);
         return Ok(count > 0 && ready == count);
     }
     let Some(preview) = &view.image_hover_preview else {

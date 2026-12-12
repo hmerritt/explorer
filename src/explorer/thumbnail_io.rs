@@ -2,10 +2,33 @@
 use std::{
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom},
     sync::{
-        Arc, OnceLock,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        OnceLock,
+        atomic::{AtomicBool, Ordering},
     },
 };
+
+#[cfg(feature = "benchmarks")]
+pub(super) fn benchmark_workers() -> Option<usize> {
+    static COUNT: OnceLock<Option<usize>> = OnceLock::new();
+    *COUNT.get_or_init(|| {
+        std::env::var("EXPLORER_BENCH_IMAGE_WORKERS")
+            .ok()?
+            .parse()
+            .ok()
+            .filter(|n| (1..=8).contains(n))
+    })
+}
+
+/// Local grids share the total admission limit with video. Keep per-file
+/// TIFF strip parallelism separate from the number of files in flight.
+pub(super) fn grid_concurrency() -> usize {
+    #[cfg(feature = "benchmarks")]
+    if let Some(workers) = benchmark_workers() {
+        return workers;
+    }
+
+    super::video_thumbnails::VideoThumbnailBudget::current().total
+}
 
 pub(super) fn concurrency() -> usize {
     concurrency_for(
@@ -23,7 +46,7 @@ pub(super) fn pool() -> &'static rayon::ThreadPool {
     static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
     POOL.get_or_init(|| {
         rayon::ThreadPoolBuilder::new()
-            .num_threads(concurrency())
+            .num_threads(grid_concurrency())
             .thread_name(|index| format!("image-thumbnail-{index}"))
             .build()
             .expect("create thumbnail decode pool")
@@ -83,12 +106,31 @@ impl<R: Read + Seek> Seek for BufferedSource<R> {
     }
 }
 
+/// Read calls reaching the file below BufferedSource. Keep traces bounded
+/// even for codecs that stream the entire image in many small reads.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(super) struct SourceReads {
+    pub bytes: u64,
+    pub calls: u64,
+    pub ranges: Vec<(u64, usize)>,
+}
+
+impl SourceReads {
+    pub fn merge(&mut self, other: Self) {
+        self.bytes += other.bytes;
+        self.calls += other.calls;
+        self.ranges
+            .extend(other.ranges.into_iter().take(32 - self.ranges.len()));
+    }
+}
+
 /// Cancellation is checked at actual source reads, including generic codecs.
 /// Counters are absent outside diagnostics; no atomic increments in normal use.
 pub(super) struct SourceReader<'a, R> {
     pub(super) inner: R,
     pub(super) cancel: &'a AtomicBool,
-    pub(super) bytes_read: Option<Arc<AtomicU64>>,
+    pub(super) reads: Option<&'a mut SourceReads>,
+    pub(super) offset: u64,
 }
 
 impl<R: Read> Read for SourceReader<'_, R> {
@@ -98,8 +140,13 @@ impl<R: Read> Read for SourceReader<'_, R> {
             return Err(io::Error::other("Image thumbnail loading was cancelled."));
         }
         let count = self.inner.read(output)?;
-        if let Some(bytes_read) = &self.bytes_read {
-            bytes_read.fetch_add(count as u64, Ordering::Relaxed);
+        if let Some(reads) = &mut self.reads {
+            reads.bytes += count as u64;
+            reads.calls += 1;
+            if reads.ranges.len() < 32 {
+                reads.ranges.push((self.offset, count));
+            }
+            self.offset += count as u64;
         }
         Ok(count)
     }
@@ -107,6 +154,7 @@ impl<R: Read> Read for SourceReader<'_, R> {
 
 impl<R: Seek> Seek for SourceReader<'_, R> {
     fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
-        self.inner.seek(position)
+        self.offset = self.inner.seek(position)?;
+        Ok(self.offset)
     }
 }

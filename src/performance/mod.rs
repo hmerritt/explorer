@@ -39,6 +39,10 @@ pub struct Scenario {
 }
 
 impl Scenario {
+    fn accepts_directory(&self) -> bool {
+        self.is_directory_open() || self.flow == "image_thumbnails"
+    }
+
     fn is_directory_open(&self) -> bool {
         matches!(self.flow.as_str(), "first_open" | "reopen")
     }

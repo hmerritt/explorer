@@ -47,7 +47,7 @@ fn worker_timeout(
         None
     }
 }
-const HELP: &str = "explorer-bench list [--preset quick|full] [--filter ID]\nexplorer-bench run [--preset quick|full] [--filter ID] [--output DIRECTORY] [--diagnostic]\nexplorer-bench run --preset full [--filter ui/directory_open] --directory PATH --expected-entries N\nexplorer-bench compare BEFORE AFTER [--allow-incompatible]\nexplorer-bench startup --help\nexplorer-bench copy-throughput --help\n\nBuild/run with: cargo run --locked --release --features benchmarks --bin explorer-bench -- COMMAND\nRun creates a new timestamped directory beneath --output (default target/performance).";
+const HELP: &str = "explorer-bench list [--preset quick|full] [--filter ID]\nexplorer-bench run [--preset quick|full] [--filter ID] [--output DIRECTORY] [--diagnostic]\nexplorer-bench run --preset full [--filter ui/directory_open|ui/image_thumbnails] --directory PATH --expected-entries N\nexplorer-bench compare BEFORE AFTER [--allow-incompatible]\nexplorer-bench startup --help\nexplorer-bench copy-throughput --help\n\nBuild/run with: cargo run --locked --release --features benchmarks --bin explorer-bench -- COMMAND\nRun creates a new timestamped directory beneath --output (default target/performance).";
 
 pub fn main() -> Result<(), String> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
@@ -287,10 +287,10 @@ fn run(options: Options, scenarios: Vec<Scenario>, suites: Vec<&str>) -> Result<
     if options.directory.is_some()
         && (scenarios
             .iter()
-            .any(|scenario| !scenario.is_directory_open())
+            .any(|scenario| !scenario.accepts_directory())
             || !suites.is_empty())
     {
-        return Err("--directory requires a filter matching only directory-open scenarios".into());
+        return Err("--directory requires a filter matching only directory-open or image-thumbnail scenarios".into());
     }
     fs::create_dir_all(&options.output).map_err(|e| e.to_string())?;
     let root = options.output.join(format!(
@@ -319,6 +319,14 @@ fn run(options: Options, scenarios: Vec<Scenario>, suites: Vec<&str>) -> Result<
         report
             .metadata
             .insert("expected_entries".into(), directory.entries.to_string());
+    }
+    if scenarios.iter().any(|s| s.flow == "image_thumbnails")
+        && let Ok(workers) = std::env::var("EXPLORER_BENCH_IMAGE_WORKERS")
+    {
+        if !matches!(workers.parse::<usize>(), Ok(1..=8)) {
+            return Err("EXPLORER_BENCH_IMAGE_WORKERS requires 1 to 8".into());
+        }
+        report.metadata.insert("image_workers".into(), workers);
     }
     if options.diagnostic {
         report.metadata.insert("diagnostic".into(), "true".into());
@@ -655,6 +663,9 @@ fn worker(
         .stderr(Stdio::from(
             fs::File::create(request.output.join("stderr.log")).map_err(|e| e.to_string())?,
         ));
+    if request.scenario.flow != "image_thumbnails" {
+        command.env_remove("EXPLORER_BENCH_IMAGE_WORKERS");
+    }
     if diagnostic {
         command.env("EXPLORER_STARTUP_TRACE", request.output.join("trace.json"));
     }

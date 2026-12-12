@@ -1815,6 +1815,12 @@ impl ExplorerView {
             Err(error) => changed |= self.apply_directory_load_error(error),
         }
         changed |= self.finish_directory_reload_layout();
+        if state.mode.cache_policy == super::remote_directory_cache::DirectoryLoadPolicy::Cached
+            && !reveal_selection_after_load
+            && self.read_error.is_none()
+        {
+            self.queue_first_image_thumbnails(cx);
+        }
         if reveal_selection_after_load {
             if self.delete_selection_load_generation == Some(state.generation) {
                 self.reveal_selection_after_delete();
