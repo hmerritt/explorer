@@ -135,9 +135,9 @@ impl TrayController {
                 LPARAM(0),
             )
         };
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+        // The thread owns and releases all native resources after the message.
+        // Never block the application event loop waiting for Shell_NotifyIconW.
+        drop(self.thread.take());
     }
 }
 
@@ -157,27 +157,44 @@ pub(crate) fn initialize(cx: &mut App) -> Result<(), String> {
         .spawn(move || tray_thread_main(events_tx, ready_tx, tray_cancelled))
         .map_err(|error| format!("unable to start tray thread: {error}"))?;
 
-    let hwnd = match ready_rx.recv_timeout(Duration::from_secs(5)) {
-        Ok(Ok(hwnd)) => hwnd,
-        Ok(Err(error)) => {
-            let _ = tray_thread.join();
-            return Err(error);
+    cx.spawn(async move |cx| {
+        let result = cx
+            .background_executor()
+            .spawn(async move {
+                match ready_rx.recv_timeout(Duration::from_secs(5)) {
+                    Ok(result) => result,
+                    Err(error) => {
+                        cancelled.store(true, Ordering::SeqCst);
+                        Err(format!("tray initialization did not complete: {error}"))
+                    }
+                }
+            })
+            .await;
+        let hwnd = match result {
+            Ok(hwnd) => hwnd,
+            Err(error) => {
+                eprintln!("Explorer tray initialization failed: {error}");
+                return;
+            }
+        };
+        let mut controller = Some(TrayController {
+            hwnd,
+            thread: Some(tray_thread),
+        });
+        let _ = cx.update(|cx| {
+            cx.set_global(controller.take().unwrap());
+            cx.set_global(AboutWindowRegistry { handle: None });
+            start_event_handler(events_rx, cx);
+            let _ = crate::app::apply_tray_initialization_result(Ok(()), cx);
+            cx.on_app_quit(|cx| {
+                cx.remove_global::<TrayController>().shutdown();
+                async {}
+            })
+            .detach();
+        });
+        if let Some(controller) = controller {
+            controller.shutdown();
         }
-        Err(error) => {
-            cancelled.store(true, Ordering::SeqCst);
-            return Err(format!("tray initialization did not complete: {error}"));
-        }
-    };
-
-    cx.set_global(TrayController {
-        hwnd,
-        thread: Some(tray_thread),
-    });
-    cx.set_global(AboutWindowRegistry { handle: None });
-    start_event_handler(events_rx, cx);
-    cx.on_app_quit(|cx| {
-        cx.remove_global::<TrayController>().shutdown();
-        async {}
     })
     .detach();
     Ok(())
@@ -482,7 +499,7 @@ fn tray_thread_main(
             return;
         }
     };
-    if cancelled.load(Ordering::SeqCst) {
+    if cancelled.load(Ordering::SeqCst) || ready.send(Ok(hwnd.0 as isize)).is_err() {
         // SAFETY: initialization timed out, so this thread still exclusively owns the window.
         unsafe {
             remove_icon(hwnd);
@@ -491,7 +508,6 @@ fn tray_thread_main(
         }
         return;
     }
-    let _ = ready.send(Ok(hwnd.0 as isize));
 
     let mut message = MSG::default();
     // SAFETY: this thread owns the native window and its message queue.

@@ -229,7 +229,7 @@ impl ExplorerView {
             };
             self.entries.sort_by(compare);
             self.invalidate_visible_entries();
-            self.all_entries.sort_by(compare);
+            std::sync::Arc::make_mut(&mut self.all_entries).sort_by(compare);
             self.restore_selection_from_paths(&selected);
         }
     }
@@ -1040,7 +1040,7 @@ mod tests {
             None,
             None,
         )];
-        view.all_entries = view.entries.clone();
+        view.all_entries = view.entries.clone().into();
         view.restore_selection_from_paths(&[view.entries[0].path.clone()]);
         view
     }
@@ -1642,7 +1642,7 @@ mod tests {
             focus.focus(window);
             let mut view = bin_view(Some(focus));
             view.entries = vec![item.file_entry()];
-            view.all_entries = view.entries.clone();
+            view.all_entries = view.entries.clone().into();
             view.restore_selection_from_paths(&[item.path()]);
             view
         });
@@ -1810,7 +1810,7 @@ mod tests {
         let _snapshot = trash::SnapshotFixture::new(vec![item.clone()]);
         let mut view = bin_view(None);
         view.entries = vec![item.file_entry()];
-        view.all_entries = view.entries.clone();
+        view.all_entries = view.entries.clone().into();
         assert!(trash::listing_is_current(&view.entries));
         assert!(!trash::listing_is_current(&[]));
         view.search.content = "historical-origin".into();

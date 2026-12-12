@@ -2,7 +2,7 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs, io,
     path::{Component, Path, PathBuf},
-    sync::{Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
     time::SystemTime,
 };
 
@@ -51,14 +51,25 @@ struct ArchiveRoot {
     fingerprint: Option<ArchiveFingerprint>,
     indexed: bool,
     inner_to_virtual: HashMap<PathBuf, PathBuf>,
-    descendants: Vec<PathBuf>,
+    nodes: HashMap<PathBuf, ArchiveNode>,
 }
 
 #[derive(Default)]
 struct ArchiveState {
-    roots: HashMap<PathBuf, ArchiveRoot>,
-    nodes: HashMap<PathBuf, ArchiveNode>,
+    roots: HashMap<PathBuf, Arc<ArchiveRoot>>,
     mounts: HashMap<String, PathBuf>,
+}
+
+impl ArchiveState {
+    fn root(&self, path: &Path) -> Option<&Arc<ArchiveRoot>> {
+        let prefix = virtual_root();
+        let id = path.strip_prefix(&prefix).ok()?.components().next()?;
+        self.roots.get(&prefix.join(id))
+    }
+
+    fn node(&self, path: &Path) -> Option<&ArchiveNode> {
+        self.root(path)?.nodes.get(path)
+    }
 }
 
 fn state() -> &'static Mutex<ArchiveState> {
@@ -84,11 +95,12 @@ pub(super) fn is_file(path: &Path) -> bool {
     node(path).is_some_and(|node| !node.is_directory)
 }
 
-pub(super) fn is_supported_archive_file(path: &Path) -> bool {
-    if let Some(node) = node(path) {
-        return !node.is_directory && archive_path_is_supported(Path::new(&node.name));
+pub(super) fn is_archive_entry(entry: &FileEntry) -> bool {
+    if is_archive_path(&entry.path) {
+        !entry.is_directory_like() && archive_path_is_supported(Path::new(&entry.name))
+    } else {
+        entry.regular_file && archive_path_is_supported(&entry.path)
     }
-    path.is_file() && archive_path_is_supported(path)
 }
 
 pub(super) fn mount(path: &Path) -> Result<PathBuf, String> {
@@ -101,7 +113,7 @@ pub(super) fn mount(path: &Path) -> Result<PathBuf, String> {
             .next()
             .ok_or_else(|| format!("Could not materialize {}.", node.name))?;
         let outer_source = root_for_path(path)
-            .map(|root| root.outer_source)
+            .map(|root| root.outer_source.clone())
             .unwrap_or_else(|| materialized.clone());
         return mount_source(
             materialized,
@@ -145,7 +157,7 @@ fn mount_source(
         "archive-{id:016x}-{}",
         safe_virtual_name(&display_name)
     ));
-    let root = ArchiveRoot {
+    let mut root = ArchiveRoot {
         source,
         outer_source,
         display_name: display_name.clone(),
@@ -153,9 +165,9 @@ fn mount_source(
         fingerprint: None,
         indexed: false,
         inner_to_virtual: HashMap::from([(PathBuf::new(), root_path.clone())]),
-        descendants: Vec::new(),
+        nodes: HashMap::new(),
     };
-    state.nodes.insert(
+    root.nodes.insert(
         root_path.clone(),
         ArchiveNode {
             root: root_path.clone(),
@@ -165,15 +177,16 @@ fn mount_source(
             is_directory: true,
         },
     );
-    state.roots.insert(root_path.clone(), root);
+    state.roots.insert(root_path.clone(), Arc::new(root));
     state.mounts.insert(mount_key, root_path.clone());
     Ok(root_path)
 }
 
 pub(super) fn list_dir(path: &Path) -> io::Result<Vec<FileEntry>> {
     ensure_index(path).map_err(io::Error::other)?;
-    let state = state().lock().unwrap_or_else(|error| error.into_inner());
-    let current = state
+    let root = root_for_path(path)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "archive root not found"))?;
+    let current = root
         .nodes
         .get(path)
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "archive location not found"))?;
@@ -184,18 +197,13 @@ pub(super) fn list_dir(path: &Path) -> io::Result<Vec<FileEntry>> {
         ));
     }
 
-    let root = state
-        .roots
-        .get(&current.root)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "archive root not found"))?;
     let mut children = root
-        .descendants
-        .iter()
-        .filter_map(|child| state.nodes.get(child))
+        .nodes
+        .values()
         .filter(|child| child.parent.as_deref() == Some(path))
         .map(|child| {
             FileEntry::from_provider(
-                child_path(child, &state),
+                root.inner_to_virtual[&child.inner_path].clone(),
                 child.name.clone(),
                 child.is_directory,
                 None,
@@ -207,29 +215,14 @@ pub(super) fn list_dir(path: &Path) -> io::Result<Vec<FileEntry>> {
     Ok(children)
 }
 
-fn child_path(node: &ArchiveNode, state: &ArchiveState) -> PathBuf {
-    state
-        .roots
-        .get(&node.root)
-        .and_then(|root| root.inner_to_virtual.get(&node.inner_path))
-        .cloned()
-        .unwrap_or_else(|| node.root.clone())
-}
-
 fn ensure_index(path: &Path) -> Result<(), String> {
     let root_path = node(path)
         .map(|node| node.root)
         .ok_or_else(|| "Archive location not found.".to_owned())?;
-    let (source, old_fingerprint, indexed) = {
-        let state = state().lock().unwrap_or_else(|error| error.into_inner());
-        let root = state
-            .roots
-            .get(&root_path)
-            .ok_or_else(|| "Archive root not found.".to_owned())?;
-        (root.source.clone(), root.fingerprint, root.indexed)
-    };
+    let previous = root_for_path(path).ok_or("Archive root not found.")?;
+    let source = previous.source.clone();
     let fingerprint = fingerprint(&source)?;
-    if indexed && old_fingerprint == Some(fingerprint) {
+    if previous.indexed && previous.fingerprint == Some(fingerprint) {
         return Ok(());
     }
 
@@ -252,21 +245,10 @@ fn ensure_index(path: &Path) -> Result<(), String> {
         }
     }
 
-    let mut state = state().lock().unwrap_or_else(|error| error.into_inner());
-    let Some(existing_root) = state.roots.get(&root_path) else {
-        return Err("Archive root was closed while it was loading.".to_owned());
-    };
-    if existing_root.source != source {
-        return Err("Archive source changed while it was loading.".to_owned());
-    }
-
-    let stale = existing_root.descendants.clone();
-    for path in stale {
-        state.nodes.remove(&path);
-    }
-
+    let mut nodes = HashMap::with_capacity(hierarchy.len() + 1);
+    nodes.insert(root_path.clone(), previous.nodes[&root_path].clone());
     let mut inner_to_virtual = HashMap::from([(PathBuf::new(), root_path.clone())]);
-    let mut descendants = Vec::with_capacity(hierarchy.len());
+
     for (inner_path, is_directory) in hierarchy {
         let Some(name) = inner_path
             .file_name()
@@ -279,7 +261,7 @@ fn ensure_index(path: &Path) -> Result<(), String> {
             continue;
         };
         let virtual_path = parent_virtual.join(virtual_component(&name, &inner_path));
-        state.nodes.insert(
+        nodes.insert(
             virtual_path.clone(),
             ArchiveNode {
                 root: root_path.clone(),
@@ -290,43 +272,55 @@ fn ensure_index(path: &Path) -> Result<(), String> {
             },
         );
         inner_to_virtual.insert(inner_path, virtual_path.clone());
-        descendants.push(virtual_path);
     }
 
-    let root = state
+    let updated = Arc::new(ArchiveRoot {
+        source,
+        fingerprint: Some(fingerprint),
+        indexed: true,
+        nodes,
+        inner_to_virtual,
+        outer_source: previous.outer_source.clone(),
+        display_name: previous.display_name.clone(),
+        nested_entry: previous.nested_entry.clone(),
+    });
+    // Publish a complete index. Readers can finish using the previous snapshot.
+    let mut guard = state().lock().unwrap_or_else(|e| e.into_inner());
+    let current = guard
         .roots
         .get_mut(&root_path)
-        .expect("archive root checked above");
-    root.fingerprint = Some(fingerprint);
-    root.indexed = true;
-    root.inner_to_virtual = inner_to_virtual;
-    root.descendants = descendants;
+        .ok_or("Archive closed during indexing.")?;
+    if Arc::ptr_eq(current, &previous) {
+        *current = updated;
+    } else if current.fingerprint != Some(fingerprint) {
+        return Err("Archive changed during indexing.".into());
+    }
     Ok(())
 }
 
 pub(super) fn parent(path: &Path) -> Option<PathBuf> {
     let state = state().lock().unwrap_or_else(|error| error.into_inner());
-    let node = state.nodes.get(path)?;
+    let node = state.node(path)?;
     if let Some(parent) = &node.parent {
         return Some(parent.clone());
     }
     let root = state.roots.get(&node.root)?;
     root.nested_entry
         .as_deref()
-        .and_then(|entry| state.nodes.get(entry))
+        .and_then(|entry| state.node(entry))
         .and_then(|entry| entry.parent.clone())
         .or_else(|| root.source.parent().map(Path::to_path_buf))
 }
 
 pub(super) fn exit_selection(path: &Path) -> Option<(PathBuf, PathBuf)> {
     let state = state().lock().unwrap_or_else(|error| error.into_inner());
-    let node = state.nodes.get(path)?;
+    let node = state.node(path)?;
     if node.parent.is_some() {
         return None;
     }
     let root = state.roots.get(&node.root)?;
     if let Some(entry) = &root.nested_entry {
-        let parent = state.nodes.get(entry)?.parent.clone()?;
+        let parent = state.node(entry)?.parent.clone()?;
         return Some((parent, entry.clone()));
     }
     Some((root.source.parent()?.to_path_buf(), root.source.clone()))
@@ -354,10 +348,10 @@ pub(super) fn breadcrumb_info(path: &Path) -> Option<ArchiveBreadcrumbInfo> {
 }
 
 fn breadcrumb_info_locked(path: &Path, state: &ArchiveState) -> Option<ArchiveBreadcrumbInfo> {
-    let node = state.nodes.get(path)?;
+    let node = state.node(path)?;
     let root = state.roots.get(&node.root)?;
     let mut info = if let Some(nested_entry) = &root.nested_entry {
-        let nested = state.nodes.get(nested_entry)?;
+        let nested = state.node(nested_entry)?;
         let containing = nested.parent.as_deref()?;
         let mut info = breadcrumb_info_locked(containing, state)?;
         info.segments
@@ -424,18 +418,14 @@ fn materialize_paths_into(paths: &[PathBuf], batch: &Path) -> Result<Vec<PathBuf
     }
 
     let (groups, outputs) = {
-        let state = state().lock().unwrap_or_else(|error| error.into_inner());
         let mut groups = HashMap::<PathBuf, Group>::new();
         let mut outputs = Vec::with_capacity(paths.len());
         for selected_path in paths {
-            let selected = state
+            let root = root_for_path(selected_path).ok_or("Archive root not found.")?;
+            let selected = root
                 .nodes
                 .get(selected_path)
-                .ok_or_else(|| "Archive entry not found.".to_owned())?;
-            let root = state
-                .roots
-                .get(&selected.root)
-                .ok_or_else(|| "Archive root not found.".to_owned())?;
+                .ok_or("Archive entry not found.")?;
             let group = groups.entry(selected.root.clone()).or_default();
             group.source = root.source.clone();
             if selected.is_directory {
@@ -443,10 +433,11 @@ fn materialize_paths_into(paths: &[PathBuf], batch: &Path) -> Result<Vec<PathBuf
             } else {
                 group.entries.insert(selected.inner_path.clone());
             }
-            for descendant_path in &root.descendants {
-                let Some(descendant) = state.nodes.get(descendant_path) else {
-                    continue;
-                };
+            outputs.push(batch.join(&selected.inner_path));
+            if !selected.is_directory {
+                continue;
+            }
+            for descendant in root.nodes.values() {
                 if descendant.inner_path.starts_with(&selected.inner_path) {
                     if descendant.is_directory {
                         group.directories.insert(descendant.inner_path.clone());
@@ -455,7 +446,6 @@ fn materialize_paths_into(paths: &[PathBuf], batch: &Path) -> Result<Vec<PathBuf
                     }
                 }
             }
-            outputs.push(batch.join(&selected.inner_path));
         }
         (groups, outputs)
     };
@@ -499,19 +489,19 @@ fn unique_materialization_id() -> u64 {
     NEXT_ID.fetch_add(1, Ordering::Relaxed)
 }
 
-fn root_for_path(path: &Path) -> Option<ArchiveRoot> {
-    let state = state().lock().unwrap_or_else(|error| error.into_inner());
-    let root = state.nodes.get(path)?.root.clone();
-    state.roots.get(&root).cloned()
-}
-
-fn node(path: &Path) -> Option<ArchiveNode> {
+fn root_for_path(path: &Path) -> Option<Arc<ArchiveRoot>> {
+    if !is_archive_path(path) {
+        return None;
+    }
     state()
         .lock()
         .unwrap_or_else(|error| error.into_inner())
-        .nodes
-        .get(path)
+        .root(path)
         .cloned()
+}
+
+fn node(path: &Path) -> Option<ArchiveNode> {
+    root_for_path(path)?.nodes.get(path).cloned()
 }
 
 fn fingerprint(path: &Path) -> Result<ArchiveFingerprint, String> {

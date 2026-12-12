@@ -195,6 +195,10 @@ pub(super) fn discover_portable_device_roots() -> Option<Vec<PortableDeviceRoot>
             return None;
         }
     };
+    Some(apply_device_discovery(devices))
+}
+
+fn apply_device_discovery(devices: Vec<MtpDeviceInfo>) -> Vec<PortableDeviceRoot> {
     let mut state = service()
         .state
         .lock()
@@ -243,7 +247,7 @@ pub(super) fn discover_portable_device_roots() -> Option<Vec<PortableDeviceRoot>
             .cmp(&right.label.to_ascii_lowercase())
             .then_with(|| left.path.cmp(&right.path))
     });
-    Some(roots)
+    roots
 }
 
 fn node(path: &Path) -> Option<PortableNode> {
@@ -1192,6 +1196,16 @@ mod tests {
         );
     }
 
+    fn discover_virtual_roots(registered: Option<&MtpDeviceInfo>) -> Vec<PortableDeviceRoot> {
+        // In WSL without USB passthrough, nusb fails before mtp-rs appends
+        // virtual devices. Supply the registered descriptors at that boundary.
+        if cfg!(target_os = "linux") && !Path::new("/sys/bus/usb/devices").exists() {
+            apply_device_discovery(registered.cloned().into_iter().collect())
+        } else {
+            portable_device_roots()
+        }
+    }
+
     #[test]
     fn virtual_device_supports_discovery_navigation_metadata_and_mutations() {
         let _guard = virtual_test_lock();
@@ -1208,7 +1222,7 @@ mod tests {
         );
         let info = register_virtual_device(&config);
 
-        let roots = portable_device_roots();
+        let roots = discover_virtual_roots(Some(&info));
         let device_id = stable_device_id(&info);
         let root = roots
             .iter()
@@ -1284,7 +1298,7 @@ mod tests {
         delete(&uploaded).expect("permanent delete");
         assert!(!first.path().join("Created").join("upload.bin").exists());
         unregister_virtual_device(info.location_id);
-        portable_device_roots();
+        discover_virtual_roots(None);
         assert!(!exists(&root));
         reset_service();
     }
@@ -1302,7 +1316,7 @@ mod tests {
             true,
         );
         let info = register_virtual_device(&config);
-        portable_device_roots();
+        discover_virtual_roots(Some(&info));
         let root = device_root(stable_device_id(&info));
         let storages = list_dir(&root).expect("list storages");
         let read_only = storages
@@ -1312,7 +1326,7 @@ mod tests {
         assert!(!capabilities(&read_only.path).can_upload);
         assert!(write_file(&read_only.path, "blocked.txt", b"no").is_err());
         unregister_virtual_device(info.location_id);
-        portable_device_roots();
+        discover_virtual_roots(None);
         reset_service();
     }
 
@@ -1329,13 +1343,13 @@ mod tests {
             false,
         );
         let first_info = register_virtual_device(&config);
-        portable_device_roots();
+        discover_virtual_roots(Some(&first_info));
         let root = device_root(stable_device_id(&first_info));
         let stale_storage = list_dir(&root).expect("first storage listing")[0]
             .path
             .clone();
         unregister_virtual_device(first_info.location_id);
-        portable_device_roots();
+        discover_virtual_roots(None);
 
         let second_info = register_virtual_device(&config);
         assert_ne!(first_info.location_id, second_info.location_id);
@@ -1343,7 +1357,7 @@ mod tests {
             stable_device_id(&first_info),
             stable_device_id(&second_info)
         );
-        portable_device_roots();
+        discover_virtual_roots(Some(&second_info));
         let fresh_storage = list_dir(&root).expect("second storage listing")[0]
             .path
             .clone();
@@ -1352,7 +1366,7 @@ mod tests {
         assert!(list_dir(&stale_storage).is_err());
 
         unregister_virtual_device(second_info.location_id);
-        portable_device_roots();
+        discover_virtual_roots(None);
         reset_service();
     }
 }

@@ -90,8 +90,28 @@ const IMAGE_VIEWER_WHEEL_STEP_PIXELS: f32 = 120.0;
 const ZOOM_EPSILON: f64 = 0.000_001;
 
 pub(crate) fn open_image_window(path: PathBuf, cx: &mut App) -> Result<(), String> {
+    cx.spawn(async move |cx| {
+        let state = cx
+            .background_executor()
+            .spawn(async { load_image_window_state() })
+            .await;
+        let _ = cx.update(|cx| {
+            if let Err(error) = open_image_with_state(path, state, cx) {
+                eprintln!("{error}");
+            }
+        });
+    })
+    .detach();
+    Ok(())
+}
+
+fn open_image_with_state(
+    path: PathBuf,
+    state: Option<StoredWindowState>,
+    cx: &mut App,
+) -> Result<(), String> {
     let title = SharedString::from(image_title(&path));
-    let window_bounds = startup_image_window_bounds(cx);
+    let window_bounds = startup_image_window_bounds(cx, state);
     cx.open_window(
         WindowOptions {
             window_bounds: Some(window_bounds),
@@ -150,18 +170,14 @@ fn startup_image_window_bounds_from_state(
         .unwrap_or(default_bounds)
 }
 
-fn startup_image_window_bounds(cx: &App) -> WindowBounds {
+fn startup_image_window_bounds(cx: &App, state: Option<StoredWindowState>) -> WindowBounds {
     let display_bounds = cx
         .displays()
         .into_iter()
         .map(|display| display.bounds())
         .collect::<Vec<_>>();
 
-    startup_image_window_bounds_from_state(
-        load_image_window_state(),
-        &display_bounds,
-        default_image_window_bounds(cx),
-    )
+    startup_image_window_bounds_from_state(state, &display_bounds, default_image_window_bounds(cx))
 }
 
 fn load_image_window_state() -> Option<StoredWindowState> {
@@ -173,7 +189,7 @@ fn load_image_window_state_from_path(path: &Path) -> Option<StoredWindowState> {
 }
 
 #[cfg_attr(test, allow(dead_code))]
-fn save_image_window_bounds(window_bounds: WindowBounds) {
+fn save_image_window_bounds(window_bounds: WindowBounds, cx: &mut App) {
     let Some(state) =
         StoredWindowState::from_window_bounds(window_bounds, IMAGE_VIEWER_WINDOW_STATE_OPTIONS)
     else {
@@ -183,13 +199,18 @@ fn save_image_window_bounds(window_bounds: WindowBounds) {
         return;
     };
 
-    let _ = save_window_state_to_path(&path, &state);
+    drop(crate::persistence::save(
+        path,
+        "Unable to save image viewer window state",
+        move |path| save_window_state_to_path(path, &state),
+        cx,
+    ));
 }
 
 #[cfg(not(test))]
 fn observe_image_window_bounds(window: &mut Window, cx: &mut Context<ImageViewerWindow>) {
-    cx.observe_window_bounds(window, |_, window, _| {
-        save_image_window_bounds(window.window_bounds());
+    cx.observe_window_bounds(window, |_, window, cx| {
+        save_image_window_bounds(window.window_bounds(), cx);
     })
     .detach();
 }
@@ -236,6 +257,7 @@ pub(crate) struct ImageViewer {
     state: ImageViewerState,
     decode_generation: u64,
     initial_thumbnail: InitialThumbnail,
+    navigation_task: Option<Task<()>>,
     decode_task: Option<Task<()>>,
     icc_correction_task: Option<Task<()>>,
     svg_render_generation: u64,
@@ -478,7 +500,7 @@ impl ImageViewer {
         focus_handle: FocusHandle,
         cx: &mut Context<Self>,
     ) -> Self {
-        let file_size_bytes = image_file_size(&path);
+        let file_size_bytes = None;
         let mut viewer = Self {
             path,
             title,
@@ -487,6 +509,7 @@ impl ImageViewer {
             state: ImageViewerState::Loading,
             decode_generation: 0,
             initial_thumbnail: InitialThumbnail::default(),
+            navigation_task: None,
             decode_task: None,
             icc_correction_task: None,
             svg_render_generation: 0,
@@ -529,13 +552,14 @@ impl ImageViewer {
         self.decode_task = Some(cx.spawn(async move |viewer, cx| {
             let worker = cx
                 .background_executor()
-                .spawn(async move { decode_image_source(&path) });
-            let result = worker.await;
+                .spawn(async move { (image_file_size(&path), decode_image_source(&path)) });
+            let (size, result) = worker.await;
             let _ = viewer.update(cx, |viewer, cx| {
                 if viewer.decode_generation != generation {
                     return;
                 }
 
+                viewer.file_size_bytes = size;
                 viewer.clear_initial_thumbnail(cx);
                 viewer.decode_task = None;
                 viewer.icc_correction_task = None;
@@ -834,11 +858,29 @@ impl ImageViewer {
 
     fn open_adjacent_image(&mut self, direction: ImageNavigationDirection, cx: &mut Context<Self>) {
         cx.stop_propagation();
-        let Some(path) = adjacent_image_path(&self.path, direction) else {
-            return;
-        };
-
-        cx.emit(ImageViewerEvent::OpenPath(path));
+        // Resolve repeated key presses in order, using the image reached by
+        // the previous request. Directory enumeration may block on a mount.
+        let previous = self.navigation_task.take();
+        self.navigation_task = Some(cx.spawn(async move |this, cx| {
+            if let Some(previous) = previous {
+                previous.await;
+            }
+            let Ok(current) = this.update(cx, |view, _| view.path.clone()) else {
+                return;
+            };
+            let source = current.clone();
+            let next = cx
+                .background_executor()
+                .spawn(async move { adjacent_image_path(&source, direction) })
+                .await;
+            if let Some(next) = next {
+                let _ = this.update(cx, |view, cx| {
+                    if view.path == current {
+                        cx.emit(ImageViewerEvent::OpenPath(next));
+                    }
+                });
+            }
+        }));
     }
 
     fn open_image_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
@@ -856,7 +898,7 @@ impl ImageViewer {
 
         self.path = path;
         self.title = SharedString::from(title.clone());
-        self.file_size_bytes = image_file_size(&self.path);
+        self.file_size_bytes = None;
         self.state = ImageViewerState::Loading;
         self.start_decode(cx);
         cx.notify();
@@ -3517,6 +3559,7 @@ mod tests {
             state: ImageViewerState::Ready(raster_decoded_image(2000, 1000, None)),
             decode_generation: 0,
             initial_thumbnail: InitialThumbnail::default(),
+            navigation_task: None,
             decode_task: None,
             icc_correction_task: None,
             svg_render_generation: 0,
@@ -3564,6 +3607,7 @@ mod tests {
             state: ImageViewerState::Ready(raster_decoded_image(2000, 1000, None)),
             decode_generation: 0,
             initial_thumbnail: InitialThumbnail::default(),
+            navigation_task: None,
             decode_task: None,
             icc_correction_task: None,
             svg_render_generation: 0,
@@ -3876,6 +3920,7 @@ mod tests {
                 state: ImageViewerState::Ready(raster_decoded_image(2000, 1000, Some(8_000_000))),
                 decode_generation: 0,
                 initial_thumbnail: InitialThumbnail::default(),
+                navigation_task: None,
                 decode_task: None,
                 icc_correction_task: None,
                 svg_render_generation: 0,
@@ -4228,6 +4273,7 @@ mod tests {
             state,
             decode_generation: 0,
             initial_thumbnail: InitialThumbnail::default(),
+            navigation_task: None,
             decode_task: None,
             icc_correction_task: None,
             svg_render_generation: 0,

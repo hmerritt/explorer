@@ -55,7 +55,40 @@ const PANEL_WIDTH: f32 = 320.0;
 const LOADING_DELAY: Duration = Duration::from_millis(200);
 
 pub(crate) fn open_epub_window(path: PathBuf, cx: &mut App) -> Result<(), String> {
-    let source_path = normalized_source_path(&path);
+    let needs_store = state::needs_load(cx);
+    cx.spawn(async move |cx| {
+        let (path, source_path, state, store) = cx
+            .background_executor()
+            .spawn(async move {
+                let source = normalized_source_path(&path);
+                let state = config_dir().and_then(|dir| {
+                    load_window_state_from_path(
+                        &dir.join("epub-window-state.json"),
+                        WINDOW_STATE_OPTIONS,
+                    )
+                });
+                (path, source, state, needs_store.then(state::load_store))
+            })
+            .await;
+        let _ = cx.update(|cx| {
+            if let Some(store) = store {
+                state::install_store(cx, store);
+            }
+            if let Err(error) = open_resolved_book(path, source_path, state, cx) {
+                eprintln!("{error}");
+            }
+        });
+    })
+    .detach();
+    Ok(())
+}
+
+fn open_resolved_book(
+    path: PathBuf,
+    source_path: PathBuf,
+    state: Option<crate::window_state::StoredWindowState>,
+    cx: &mut App,
+) -> Result<(), String> {
     for handle in cx.windows() {
         let Some(handle) = handle.downcast::<Reader>() else {
             continue;
@@ -72,16 +105,12 @@ pub(crate) fn open_epub_window(path: PathBuf, cx: &mut App) -> Result<(), String
             return Ok(());
         }
     }
-    state::initialize(cx);
     let displays = cx
         .displays()
         .iter()
         .map(|display| display.bounds())
         .collect::<Vec<_>>();
-    let bounds = config_dir()
-        .and_then(|dir| {
-            load_window_state_from_path(&dir.join("epub-window-state.json"), WINDOW_STATE_OPTIONS)
-        })
+    let bounds = state
         .and_then(|state| state.to_window_bounds(&displays, WINDOW_STATE_OPTIONS))
         .unwrap_or_else(|| {
             WindowBounds::Windowed(Bounds::centered(None, size(px(1024.0), px(820.0)), cx))
@@ -110,7 +139,7 @@ pub(crate) fn open_epub_window(path: PathBuf, cx: &mut App) -> Result<(), String
             focus: true,
             ..Default::default()
         },
-        move |window, cx| cx.new(|cx| Reader::new(path, title, window, cx)),
+        move |window, cx| cx.new(|cx| Reader::new_resolved(path, source_path, title, window, cx)),
     )
     .map_err(|error| format!("Could not open EPUB reader window: {error}"))?;
     cx.activate(true);
@@ -250,7 +279,19 @@ impl WindowDragState for Reader {
 }
 
 impl Reader {
+    #[cfg(test)]
     fn new(path: PathBuf, title: String, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let source = normalized_source_path(&path);
+        Self::new_resolved(path, source, title, window, cx)
+    }
+
+    fn new_resolved(
+        path: PathBuf,
+        source_path: PathBuf,
+        title: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window);
         let names = cx.text_system().all_font_names();
@@ -280,7 +321,7 @@ impl Reader {
         let mut reader = Self {
             focus_handle,
             title,
-            source_path: normalized_source_path(&path),
+            source_path,
             should_move_window: false,
             book: None,
             fingerprint: None,
@@ -382,7 +423,12 @@ impl Reader {
                 config_dir().map(|dir| dir.join("epub-window-state.json")),
                 StoredWindowState::from_window_bounds(window.window_bounds(), WINDOW_STATE_OPTIONS),
             ) {
-                let _ = save_window_state_to_path(&path, &state);
+                drop(crate::persistence::save(
+                    path,
+                    "Unable to save reader window state",
+                    move |path| save_window_state_to_path(path, &state),
+                    cx,
+                ));
             }
         })
         .detach();
@@ -3602,17 +3648,36 @@ mod tests {
     use super::*;
     use gpui::{Modifiers, ScrollDelta, TestAppContext};
 
+    fn open_test_book(path: PathBuf, cx: &mut App) -> Result<(), String> {
+        let source = normalized_source_path(&path);
+        state::initialize(cx);
+        open_resolved_book(path, source, None, cx)
+    }
+
+    #[gpui::test]
+    fn concurrent_opens_resolve_before_reusing_the_reader(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("book.epub");
+        fixture(&path);
+        cx.update(|app| {
+            open_epub_window(path.clone(), app).unwrap();
+            open_epub_window(path, app).unwrap();
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.windows().len(), 1);
+    }
+
     #[gpui::test]
     fn repeated_epub_opens_reuse_loading_and_loaded_reader(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("book.epub");
         fixture(&path);
-        cx.update(|cx| open_epub_window(path.clone(), cx).unwrap());
+        cx.update(|cx| open_test_book(path.clone(), cx).unwrap());
         let handle = cx.windows()[0].downcast::<Reader>().unwrap();
         let reader = handle.root(cx).unwrap();
         // Do not run the executor between opens: the book is still loading.
         assert!(reader.read_with(cx, |reader, _| reader.book.is_none()));
-        cx.update(|cx| open_epub_window(path.clone(), cx).unwrap());
+        cx.update(|cx| open_test_book(path.clone(), cx).unwrap());
         assert!(cx.windows() == vec![handle.into()]);
         assert_eq!(handle.root(cx).unwrap(), reader);
 
@@ -3625,7 +3690,7 @@ mod tests {
             assert_ne!(reader.anchor, ContentPoint::default());
             (reader.href.clone(), reader.anchor, reader.page_index)
         });
-        cx.update(|cx| open_epub_window(path, cx).unwrap());
+        cx.update(|cx| open_test_book(path, cx).unwrap());
         assert!(cx.windows() == vec![handle.into()]);
         assert_eq!(handle.root(cx).unwrap(), reader);
         reader.read_with(cx, |reader, _| {
@@ -3662,7 +3727,7 @@ mod tests {
         let unrelated = cx.windows()[0];
         let mut handles = Vec::new();
         for path in [&first, &copy, &other] {
-            cx.update(|cx| open_epub_window(path.clone(), cx).unwrap());
+            cx.update(|cx| open_test_book(path.clone(), cx).unwrap());
             let handle = cx
                 .windows()
                 .into_iter()
@@ -3675,7 +3740,7 @@ mod tests {
             unrelated
                 .update(cx, |_, window, _| window.activate_window())
                 .unwrap();
-            cx.update(|cx| open_epub_window(path.clone(), cx).unwrap());
+            cx.update(|cx| open_test_book(path.clone(), cx).unwrap());
             assert_eq!(cx.windows().len(), 4);
             assert!(cx.update(|cx| cx.active_window()) == Some(handle));
         }
@@ -3688,14 +3753,14 @@ mod tests {
         let path = dir.path().join("book.epub");
         fixture(&path);
         std::fs::create_dir(dir.path().join("subdir")).unwrap();
-        cx.update(|cx| open_epub_window(path.clone(), cx).unwrap());
+        cx.update(|cx| open_test_book(path.clone(), cx).unwrap());
         let handle = cx.windows()[0];
         for alias in [
             path.strip_prefix(&cwd).unwrap().to_path_buf(),
             dir.path().join("subdir/.././book.epub"),
             std::fs::canonicalize(&path).unwrap(),
         ] {
-            cx.update(|cx| open_epub_window(alias, cx).unwrap());
+            cx.update(|cx| open_test_book(alias, cx).unwrap());
             assert!(cx.windows() == vec![handle]);
         }
     }
@@ -3708,9 +3773,9 @@ mod tests {
         let alias = dir.path().join("alias.epub");
         fixture(&path);
         std::os::unix::fs::symlink(&path, &alias).unwrap();
-        cx.update(|cx| open_epub_window(alias, cx).unwrap());
+        cx.update(|cx| open_test_book(alias, cx).unwrap());
         let handle = cx.windows()[0];
-        cx.update(|cx| open_epub_window(path, cx).unwrap());
+        cx.update(|cx| open_test_book(path, cx).unwrap());
         assert!(cx.windows() == vec![handle]);
     }
 
@@ -3718,14 +3783,14 @@ mod tests {
     fn errored_epub_reuses_its_window_and_can_reopen_after_close(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("missing.epub");
-        cx.update(|cx| open_epub_window(path.clone(), cx).unwrap());
+        cx.update(|cx| open_test_book(path.clone(), cx).unwrap());
         let handle = cx.windows()[0].downcast::<Reader>().unwrap();
         cx.run_until_parked();
         let error = handle
             .read_with(cx, |reader, _| reader.error.clone())
             .unwrap();
         assert!(error.is_some());
-        cx.update(|cx| open_epub_window(dir.path().join("absent/../missing.epub"), cx).unwrap());
+        cx.update(|cx| open_test_book(dir.path().join("absent/../missing.epub"), cx).unwrap());
         assert!(cx.windows() == vec![handle.into()]);
         assert_eq!(
             handle
@@ -3737,7 +3802,7 @@ mod tests {
             .update(cx, |_, window, _| window.remove_window())
             .unwrap();
         assert!(cx.windows().is_empty());
-        cx.update(|cx| open_epub_window(path, cx).unwrap());
+        cx.update(|cx| open_test_book(path, cx).unwrap());
         assert_eq!(cx.windows().len(), 1);
         assert!(cx.windows()[0] != handle.into());
     }
@@ -3753,8 +3818,8 @@ mod tests {
             std::fs::copy(&lower, &upper).unwrap();
         }
         cx.update(|cx| {
-            open_epub_window(lower, cx).unwrap();
-            open_epub_window(upper, cx).unwrap();
+            open_test_book(lower, cx).unwrap();
+            open_test_book(upper, cx).unwrap();
         });
         assert_eq!(cx.windows().len(), if case_sensitive { 2 } else { 1 });
     }

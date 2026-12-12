@@ -423,13 +423,9 @@ impl JobSnapshot {
     }
 }
 pub(super) fn snapshots() -> Vec<JobSnapshot> {
-    manager()
-        .jobs
-        .lock()
-        .unwrap()
-        .values()
-        .filter_map(|job| job_snapshot(job, std::time::Instant::now()))
-        .collect()
+    let jobs: Vec<_> = manager().jobs.lock().unwrap().values().cloned().collect();
+    let now = std::time::Instant::now();
+    jobs.iter().filter_map(|job| job_snapshot(job, now)).collect()
 }
 fn job_snapshot(job: &Job, now: std::time::Instant) -> Option<JobSnapshot> {
     let m = job.data.lock().unwrap();
@@ -798,8 +794,9 @@ pub(super) fn enqueue(
         running: AtomicBool::new(false),
         pipeline: Mutex::new(pipeline),
     });
+    let transfers = manager();
     save(&job).map_err(|e| e.to_string())?;
-    manager().jobs.lock().unwrap().insert(id, job.clone());
+    transfers.jobs.lock().unwrap().insert(id, job.clone());
     start(job);
     Ok(id)
 }

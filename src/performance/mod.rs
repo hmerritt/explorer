@@ -47,7 +47,7 @@ impl Scenario {
 pub fn scenarios(full: bool) -> Vec<Scenario> {
     let mut result = Vec::new();
     let sizes: &[usize] = if full {
-        &[0, 100, 1_000, 10_000]
+        &[0, 100, 1_000, 10_000, 100_000]
     } else {
         &[1_000]
     };
@@ -84,6 +84,20 @@ pub fn scenarios(full: bool) -> Vec<Scenario> {
                         "sort_size_desc",
                     ]);
                 }
+            }
+            if entries == 100_000 {
+                if view != "details" {
+                    continue;
+                }
+                flows = vec!["select_all", "filter", "sort_name_desc", "refresh"];
+            }
+            if entries >= 10_000 && view == "details" {
+                flows.extend([
+                    "select_all_sort",
+                    "select_all_refresh",
+                    "pending_delete",
+                    "stalled_worker",
+                ]);
             }
             for flow in flows {
                 result.push(Scenario {

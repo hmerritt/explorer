@@ -79,44 +79,23 @@ impl ExplorerView {
             .collect()
     }
 
-    pub(super) fn selection_after_removing_paths(
-        &self,
-        removed_paths: &[PathBuf],
-    ) -> Option<PathBuf> {
-        let removed_paths = removed_paths
-            .iter()
-            .map(PathBuf::as_path)
-            .collect::<HashSet<_>>();
-        let first_removed_index = self
-            .entries
-            .iter()
-            .enumerate()
-            .filter_map(|(ix, entry)| removed_paths.contains(entry.path.as_path()).then_some(ix))
-            .next()?;
-
-        self.entries[first_removed_index + 1..]
-            .iter()
-            .find(|entry| !removed_paths.contains(entry.path.as_path()))
-            .or_else(|| {
-                self.entries[..first_removed_index]
-                    .iter()
-                    .rev()
-                    .find(|entry| !removed_paths.contains(entry.path.as_path()))
-            })
-            .map(|entry| entry.path.clone())
-    }
-
     pub(super) fn restore_selection_from_paths(&mut self, paths: &[PathBuf]) {
         self.cancel_pending_click_rename();
 
-        let mut indices = paths
-            .iter()
-            .filter_map(|path| self.entry_index_by_path(path))
-            .collect::<Vec<_>>();
-
-        indices.sort_unstable();
-        indices.dedup();
-
+        if paths.is_empty() {
+            self.clear_selection();
+            return;
+        }
+        let mut wanted: HashSet<&Path> = paths.iter().map(PathBuf::as_path).collect();
+        let mut indices = Vec::with_capacity(wanted.len().min(self.entries.len()));
+        for (index, entry) in self.entries.iter().enumerate() {
+            if wanted.remove(entry.path.as_path()) {
+                indices.push(index);
+                if wanted.is_empty() {
+                    break;
+                }
+            }
+        }
         let Some(anchor) = indices.first().copied() else {
             self.clear_selection();
             return;
@@ -529,6 +508,28 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn large_selection_survives_reorder_refresh_and_pending_deletes() {
+        for count in [10_000, 100_000] {
+            let mut view = test_view_with_entries(&[]);
+            view.entries = (0..count)
+                .map(|i| FileEntry::test(&format!("file-{i}"), false, None, None))
+                .collect();
+            view.select_all_entries();
+            let paths = view.selected_paths();
+            view.entries.reverse();
+            view.restore_selection_from_paths(&paths);
+            assert_eq!(view.selection.selected_indices.len(), count);
+            assert_eq!(view.selection.anchor_index, Some(0));
+            assert_eq!(view.selection.focused_index, Some(count - 1));
+            view.pending_deleted_paths = paths.iter().step_by(2).cloned().collect();
+            assert!(view.filter_pending_deleted_entries());
+            view.restore_selection_from_paths(&paths);
+            assert_eq!(view.selection.selected_indices.len(), count / 2);
+            assert_eq!(view.entries.last().unwrap().name, "file-1");
+        }
+    }
+
+    #[test]
     fn clear_selection_removes_selected_paths() {
         let temp = TempDir::new();
         let mut view = ExplorerView::new(temp.path().to_path_buf());
@@ -542,28 +543,41 @@ mod tests {
     }
 
     #[test]
+    fn pending_delete_all_after_a_refresh_does_not_hide_a_new_row() {
+        let mut view = test_view_with_entries(&["first", "replacement"]);
+        let requested = vec![PathBuf::from("first"), PathBuf::from("old")];
+        assert_eq!(
+            view.mark_pending_deletions(&requested),
+            Some("replacement".into())
+        );
+        assert_eq!(view.entries.len(), 1);
+        assert_eq!(view.selected_paths(), [PathBuf::from("replacement")]);
+        assert_eq!(view.pending_deleted_paths, requested);
+    }
+
+    #[test]
     fn selection_after_removing_paths_prefers_survivor_after_first_removed_row() {
-        let view = test_view_with_entries(&["a.txt", "b.txt", "c.txt", "d.txt", "e.txt", "f.txt"]);
+        let mut view =
+            test_view_with_entries(&["a.txt", "b.txt", "c.txt", "d.txt", "e.txt", "f.txt"]);
 
         assert_eq!(
-            view.selection_after_removing_paths(&[PathBuf::from("b.txt"), PathBuf::from("d.txt"),]),
+            view.mark_pending_deletions(&[PathBuf::from("b.txt"), PathBuf::from("d.txt"),]),
             Some(PathBuf::from("c.txt"))
         );
     }
 
     #[test]
     fn selection_after_removing_paths_falls_back_to_nearest_survivor_above() {
-        let view = test_view_with_entries(&["a.txt", "b.txt", "c.txt", "d.txt"]);
+        let mut view = test_view_with_entries(&["a.txt", "b.txt", "c.txt", "d.txt"]);
 
         assert_eq!(
-            view.selection_after_removing_paths(&[PathBuf::from("c.txt"), PathBuf::from("d.txt"),]),
+            view.mark_pending_deletions(&[PathBuf::from("c.txt"), PathBuf::from("d.txt"),]),
             Some(PathBuf::from("b.txt"))
         );
     }
 
     #[test]
     fn selection_after_removing_paths_handles_single_items_and_removed_ranges() {
-        let view = test_view_with_entries(&["a.txt", "b.txt", "c.txt", "d.txt"]);
         for (removed, expected) in [
             (vec!["b.txt"], Some("c.txt")),
             (vec!["d.txt"], Some("c.txt")),
@@ -574,28 +588,26 @@ mod tests {
             (vec!["b.txt", "c.txt", "d.txt"], Some("a.txt")),
             (vec!["d.txt", "b.txt"], Some("c.txt")),
         ] {
+            let mut view = test_view_with_entries(&["a.txt", "b.txt", "c.txt", "d.txt"]);
             assert_eq!(
-                view.selection_after_removing_paths(
+                view.mark_pending_deletions(
                     &removed.into_iter().map(PathBuf::from).collect::<Vec<_>>()
                 ),
                 expected.map(PathBuf::from)
             );
         }
-        let view = test_view_with_entries(&["only.txt"]);
-        assert_eq!(
-            view.selection_after_removing_paths(&["only.txt".into()]),
-            None
-        );
+        let mut view = test_view_with_entries(&["only.txt"]);
+        assert_eq!(view.mark_pending_deletions(&["only.txt".into()]), None);
     }
 
     #[test]
     fn selection_after_removing_paths_uses_display_order() {
-        let view = test_view_with_entries(&["d.txt", "b.txt", "a.txt"]);
+        let mut view = test_view_with_entries(&["d.txt", "b.txt", "a.txt"]);
         assert_eq!(
-            view.selection_after_removing_paths(&["b.txt".into()]),
+            view.mark_pending_deletions(&["b.txt".into()]),
             Some("a.txt".into())
         );
-        assert_eq!(view.selection_after_removing_paths(&[]), None);
+        assert_eq!(view.mark_pending_deletions(&[]), None);
     }
 
     #[test]
@@ -611,14 +623,14 @@ mod tests {
 
     #[test]
     fn selection_after_removing_paths_returns_none_when_no_visible_row_survives() {
-        let view = test_view_with_entries(&["a.txt", "b.txt"]);
+        let mut view = test_view_with_entries(&["a.txt", "b.txt"]);
 
         assert_eq!(
-            view.selection_after_removing_paths(&[PathBuf::from("a.txt"), PathBuf::from("b.txt"),]),
+            view.mark_pending_deletions(&[PathBuf::from("a.txt"), PathBuf::from("b.txt"),]),
             None
         );
         assert_eq!(
-            view.selection_after_removing_paths(&[PathBuf::from("not-visible.txt")]),
+            view.mark_pending_deletions(&[PathBuf::from("not-visible.txt")]),
             None
         );
     }
@@ -631,10 +643,10 @@ mod tests {
             FileEntry::test("file-b.txt", false, Some(1), None),
             FileEntry::test("folder-c", true, None, None),
         ];
-        view.all_entries = view.entries.clone();
+        view.all_entries = view.entries.clone().into();
 
         assert_eq!(
-            view.selection_after_removing_paths(&[PathBuf::from("file-b.txt")]),
+            view.mark_pending_deletions(&[PathBuf::from("file-b.txt")]),
             Some(PathBuf::from("folder-c"))
         );
     }
@@ -1158,7 +1170,7 @@ mod tests {
         view.entries = (0..80)
             .map(|ix| FileEntry::test(&format!("item-{ix:03}.txt"), false, Some(1), None))
             .collect();
-        view.all_entries = view.entries.clone();
+        view.all_entries = view.entries.clone().into();
 
         let row_height = view.entry_row_height();
         {

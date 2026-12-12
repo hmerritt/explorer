@@ -111,7 +111,7 @@ pub struct ExplorerView {
     // GPUI's replayable scene does not own the decoded images it references.
     pub(super) rendered_image_leases: RefCell<HashMap<gpui::ImageId, Arc<gpui::RenderImage>>>,
     pub(super) resource_image_leases: RefCell<HashMap<gpui::ImageId, Arc<gpui::RenderImage>>>,
-    pub(super) all_entries: Vec<FileEntry>,
+    pub(super) all_entries: Arc<Vec<FileEntry>>,
     pub(super) directory_load_generation: u64,
     pub(super) directory_watch_generation: u64,
     pub(super) clipboard_target_revision: u64,
@@ -153,6 +153,7 @@ pub struct ExplorerView {
     pub(super) large_icon_layout: Option<LargeIconLayout>,
     pub(super) large_icon_rename_tail: f32,
     pub(super) large_icon_layout_key: Option<LargeIconLayoutCacheKey>,
+    pub(super) listing_task: Option<Task<()>>,
     pub(super) visible_entries_revision: u64,
     pub(super) large_icon_filename_cache: LargeIconFilenameCache,
     #[cfg(test)]
@@ -171,6 +172,9 @@ pub struct ExplorerView {
     pub(super) mouse_down_entry_selection: Option<MouseDownEntrySelection>,
     pub(super) entry_click_sequence: Option<EntryClickSequence>,
     pub(super) cut_paths: BTreeSet<PathBuf>,
+    pub(super) undo_pending: bool,
+    pub(super) rename_pending: bool,
+    pub(super) archive_open_task: Option<Task<()>>,
     pub(super) file_operation_undo_stack: Vec<FileOperationUndo>,
     pub(super) active_drop_indicator: Option<DropIndicator>,
     pub(super) dragging_sidebar_item: Option<SidebarDragIdentity>,
@@ -194,6 +198,7 @@ pub struct ExplorerView {
     pub(super) recursive_file_sort_override: Option<FileSortSettings>,
     pub(super) pending_permanent_delete: Option<PendingPermanentDelete>,
     pub(super) pending_trash: Option<PendingTrash>,
+    pub(super) pending_source_cleanup: usize,
     pub(super) pending_trash_task: Option<Task<()>>,
     pub(super) pending_deleted_paths: Vec<PathBuf>,
     pub(super) pending_file_conflict: Option<FileConflictBatch>,
@@ -441,8 +446,39 @@ struct DirectoryLoadState {
     preserve_live_selection: bool,
 }
 
+const BACKGROUND_LISTING_THRESHOLD: usize = 2048;
+
+#[derive(Debug)]
+struct PreparedRows {
+    sort: FileSortSettings,
+    query: String,
+    // A refresh can keep the current rows and live selection only if this
+    // exact immutable snapshot is still installed when the result arrives.
+    unchanged: Option<(u64, std::sync::Weak<Vec<FileEntry>>)>,
+    visible: Vec<FileEntry>,
+}
+
+impl PreparedRows {
+    fn build(entries: &mut [FileEntry], sort: FileSortSettings, query: String) -> Self {
+        let _span = crate::startup_trace::Span::new("directory_sort");
+        sort_entries(entries, sort);
+        let visible = if query.is_empty() {
+            entries.to_vec()
+        } else {
+            filtered_entries(entries, &query)
+        };
+        Self {
+            sort,
+            query,
+            unchanged: None,
+            visible,
+        }
+    }
+}
+
 #[derive(Debug)]
 struct DirectoryLoadResult {
+    prepared: Option<PreparedRows>,
     entries: io::Result<Vec<FileEntry>>,
     sidebar_sections: Option<SidebarSections>,
     directory_facts: Option<DirectoryFacts>,
@@ -455,9 +491,28 @@ struct DirectoryFacts {
     modified: Option<std::time::SystemTime>,
 }
 
-fn load_directory(path: &Path, request: DirectoryLoadRequest) -> DirectoryLoadResult {
+fn load_directory(
+    path: &Path,
+    request: DirectoryLoadRequest,
+    sort: FileSortSettings,
+    query: String,
+    previous: Option<(u64, Arc<Vec<FileEntry>>)>,
+) -> DirectoryLoadResult {
     let remote = path_is_remote_drive(path);
-    let entries = request.load_for_classified_path(remote);
+    let mut entries = request.load_for_classified_path(remote);
+    let prepared = entries
+        .as_mut()
+        .ok()
+        .filter(|rows| rows.len() >= BACKGROUND_LISTING_THRESHOLD && !super::trash::is_root(path))
+        .map(|rows| {
+            let mut prepared = PreparedRows::build(rows, sort, query);
+            if let Some((revision, old)) = previous
+                && rows == old.as_ref()
+            {
+                prepared.unchanged = Some((revision, Arc::downgrade(&old)));
+            }
+            prepared
+        });
     let metadata = if entries.is_ok()
         && matches!(
             ExplorerFs::new().classify(path),
@@ -470,6 +525,7 @@ fn load_directory(path: &Path, request: DirectoryLoadRequest) -> DirectoryLoadRe
         None
     };
     DirectoryLoadResult {
+        prepared,
         entries,
         sidebar_sections: None,
         directory_facts: Some(DirectoryFacts {
@@ -645,7 +701,7 @@ impl ExplorerView {
             entries: Vec::new(),
             rendered_image_leases: RefCell::new(HashMap::new()),
             resource_image_leases: RefCell::new(HashMap::new()),
-            all_entries: Vec::new(),
+            all_entries: Arc::default(),
             directory_load_generation: 0,
             directory_watch_generation: 0,
             clipboard_target_revision: 0,
@@ -684,6 +740,7 @@ impl ExplorerView {
             large_icon_layout: None,
             large_icon_layout_key: None,
             large_icon_rename_tail: 0.0,
+            listing_task: None,
             visible_entries_revision: 0,
             large_icon_filename_cache: LargeIconFilenameCache::default(),
             #[cfg(test)]
@@ -702,6 +759,9 @@ impl ExplorerView {
             mouse_down_entry_selection: None,
             entry_click_sequence: None,
             cut_paths: BTreeSet::new(),
+            undo_pending: false,
+            rename_pending: false,
+            archive_open_task: None,
             file_operation_undo_stack: Vec::new(),
             active_drop_indicator: None,
             dragging_sidebar_item: None,
@@ -724,6 +784,7 @@ impl ExplorerView {
             recursive_file_sort_override: None,
             pending_permanent_delete: None,
             pending_trash: None,
+            pending_source_cleanup: 0,
             pending_trash_task: None,
             pending_deleted_paths: Vec::new(),
             pending_file_conflict: None,
@@ -1065,7 +1126,7 @@ impl ExplorerView {
         if clear_entries {
             self.entries.clear();
             self.invalidate_visible_entries();
-            self.all_entries.clear();
+            self.all_entries = Arc::default();
             self.clear_selection();
             self.set_horizontal_scroll_offset(0.0);
             self.horizontal_scrollbar_drag = None;
@@ -1080,8 +1141,22 @@ impl ExplorerView {
         select_after_load: Vec<PathBuf>,
         entries: Vec<FileEntry>,
     ) -> bool {
-        let previous_entries = self.entries.clone();
-        let previous_all_entries = self.all_entries.clone();
+        self.apply_rows(mode, selected_paths, select_after_load, entries, None)
+    }
+
+    fn apply_rows(
+        &mut self,
+        mode: ReloadMode,
+        selected_paths: Vec<PathBuf>,
+        select_after_load: Vec<PathBuf>,
+        entries: Vec<FileEntry>,
+        prepared: Option<PreparedRows>,
+    ) -> bool {
+        self.listing_task = None;
+        let prepared = prepared
+            .filter(|rows| rows.sort == self.file_sort && rows.query == self.listing_query());
+        let previous_entries = std::mem::take(&mut self.entries);
+        let previous_all_entries = std::mem::take(&mut self.all_entries);
         let previous_selection = self.selection.clone();
         let previous_recursive_results_active = self.search.recursive_results_active;
         let previous_recursive_file_sort_override = self.recursive_file_sort_override;
@@ -1091,7 +1166,7 @@ impl ExplorerView {
         let mut entries = entries;
 
         let sort_started = Instant::now();
-        {
+        if prepared.is_none() {
             let _span = crate::startup_trace::Span::new("directory_sort");
             sort_entries(&mut entries, self.file_sort);
         }
@@ -1106,12 +1181,23 @@ impl ExplorerView {
         );
 
         let filter_started = Instant::now();
-        if self.search_is_active() {
-            self.all_entries = entries;
+        if let Some(prepared) = prepared {
+            self.all_entries = entries.into();
+            self.entries = prepared.visible;
+            self.search.recursive_results_active = false;
+            self.recursive_file_sort_override = None;
+            self.filter_pending_deleted_entries();
+            if mode.preserve_selection || self.search_is_active() {
+                self.restore_selection_from_paths(&selected_paths);
+            } else {
+                self.selection = SelectionState::default();
+            }
+        } else if self.search_is_active() {
+            self.all_entries = entries.into();
             self.apply_search_filter_preserving_selection(&selected_paths);
         } else {
-            self.all_entries = entries;
-            self.entries = self.all_entries.clone();
+            self.all_entries = entries.into();
+            self.entries = self.all_entries.to_vec();
             self.filter_pending_deleted_entries();
             if mode.preserve_selection {
                 self.restore_selection_from_paths(&selected_paths);
@@ -1147,13 +1233,13 @@ impl ExplorerView {
     }
 
     fn apply_directory_load_error(&mut self, error: io::Error) -> bool {
-        let previous_entries = self.entries.clone();
-        let previous_all_entries = self.all_entries.clone();
+        let previous_entries = std::mem::take(&mut self.entries);
+        let previous_all_entries = std::mem::take(&mut self.all_entries);
         let previous_selection = self.selection.clone();
         let error = error.to_string();
         let previous_read_error = self.read_error.clone();
 
-        self.all_entries.clear();
+        self.all_entries = Arc::default();
         self.entries.clear();
         self.invalidate_visible_entries();
         self.clear_selection();
@@ -1305,7 +1391,8 @@ impl ExplorerView {
         let selected_paths = if preserve_live_selection {
             self.prepare_directory_reload_preserving_live_entries(ReloadMode {
                 cache_policy: crate::explorer::remote_directory_cache::DirectoryLoadPolicy::Fresh,
-                preserve_selection: mode.preserve_selection,
+                // Selection is read at completion so clicks during a refresh win.
+                preserve_selection: false,
                 rebuild_sidebar: false,
                 preserve_context_menu: mode.preserve_context_menu,
             })
@@ -1341,6 +1428,19 @@ impl ExplorerView {
             format_args!("reload.async_start path={path:?} generation={generation}"),
         );
 
+        let sort = self.file_sort;
+        let query = self.listing_query().to_owned();
+        let previous = (state.preserve_live_selection
+            && state.mode.preserve_selection
+            && state.select_after_load.is_empty()
+            && state.rename_after_load.is_none()
+            && self.entries.len() >= BACKGROUND_LISTING_THRESHOLD
+            && self.entries.len() == self.all_entries.len()
+            && self.pending_deleted_paths.is_empty()
+            && !self.search.recursive_results_active
+            && query.is_empty()
+            && self.listing_task.is_none())
+        .then(|| (self.visible_entries_revision, self.all_entries.clone()));
         let folder_views_ready = self.folder_views_pending(cx);
         let task = cx.spawn(async move |this, cx| {
             let load_started = Instant::now();
@@ -1349,7 +1449,7 @@ impl ExplorerView {
                 .spawn({
                     async move {
                         let _span = crate::startup_trace::Span::new("directory_load");
-                        load_directory(&load_path, request)
+                        load_directory(&load_path, request, sort, query, previous)
                     }
                 })
                 .await;
@@ -1367,6 +1467,9 @@ impl ExplorerView {
                 let _span = crate::startup_trace::Span::new("directory_wait_for_saved_view");
                 folder_preferences::wait_for_folder_views(folder_views_ready).await;
             }
+            let Some(result) = Self::update_prepared_rows(&this, cx, &state, result).await else {
+                return;
+            };
             let _ = this.update(cx, |explorer, cx| {
                 if explorer.apply_directory_load_result(state, result, None, cx) {
                     cx.notify();
@@ -1425,12 +1528,14 @@ impl ExplorerView {
         );
 
         self.hosted_window = Some(window.window_handle());
+        let sort = self.file_sort;
+        let query = self.listing_query().to_owned();
         let folder_views_ready = self.folder_views_pending(cx);
         let task = cx.spawn(async move |this, cx| {
             let load_started = Instant::now();
             let result = cx
                 .background_executor()
-                .spawn(async move { load_directory(&load_path, request) })
+                .spawn(async move { load_directory(&load_path, request, sort, query, None) })
                 .await;
             crate::debug_options::log_nav_timing(
                 load_started.elapsed(),
@@ -1446,6 +1551,9 @@ impl ExplorerView {
                 let _span = crate::startup_trace::Span::new("directory_wait_for_saved_view");
                 folder_preferences::wait_for_folder_views(folder_views_ready).await;
             }
+            let Some(result) = Self::update_prepared_rows(&this, cx, &state, result).await else {
+                return;
+            };
             let _ = cx.update(|cx| {
                 // Resolve ownership when the load completes: the live view may
                 // have moved to another window while the filesystem was loading.
@@ -1529,7 +1637,7 @@ impl ExplorerView {
         let Some(group) = self.sidebar_group_view.as_ref() else {
             return;
         };
-        self.all_entries = sidebar_group_entries(&group.items, "");
+        self.all_entries = sidebar_group_entries(&group.items, "").into();
         self.entries = sidebar_group_entries(&group.items, self.search_query());
         self.invalidate_visible_entries();
         self.restore_selection_from_paths(selected_paths);
@@ -1585,6 +1693,42 @@ impl ExplorerView {
         self.directory_load_generation == generation && self.path == path
     }
 
+    // A saved view or a keystroke may have changed the requested order
+    // while storage was busy. Never redo a large sort inside the UI callback.
+    async fn update_prepared_rows(
+        this: &gpui::WeakEntity<Self>,
+        cx: &mut gpui::AsyncApp,
+        state: &DirectoryLoadState,
+        mut result: DirectoryLoadResult,
+    ) -> Option<DirectoryLoadResult> {
+        while let Some(rows) = result.prepared.as_ref() {
+            let (sort, query) = this
+                .update(cx, |view, cx| {
+                    if !view.is_current_directory_load(&state.path, state.generation) {
+                        return None;
+                    }
+                    view.refresh_folder_view(cx);
+                    Some((view.file_sort, view.listing_query().to_owned()))
+                })
+                .ok()??;
+            if rows.sort == sort && rows.query == query {
+                break;
+            }
+            result = cx
+                .background_executor()
+                .spawn(async move {
+                    result.prepared = result
+                        .entries
+                        .as_mut()
+                        .ok()
+                        .map(|entries| PreparedRows::build(entries, sort, query));
+                    result
+                })
+                .await;
+        }
+        Some(result)
+    }
+
     fn apply_directory_load_result(
         &mut self,
         state: DirectoryLoadState,
@@ -1627,7 +1771,28 @@ impl ExplorerView {
         }
 
         let reveal_selection_after_load = !state.select_after_load.is_empty();
+        let unchanged = result
+            .prepared
+            .as_ref()
+            .and_then(|rows| rows.unchanged.as_ref())
+            .is_some_and(|(revision, old)| {
+                *revision == self.visible_entries_revision
+                    && old.ptr_eq(&Arc::downgrade(&self.all_entries))
+                    && self.listing_task.is_none()
+                    && self.pending_deleted_paths.is_empty()
+                    && self.search_query().is_empty()
+                    && !self.search.recursive_results_active
+            });
         match result.entries {
+            Ok(entries) if unchanged => {
+                super::folder_views::repair_missing_volume(cx, &self.path);
+                // Destructing hundreds of thousands of names is also expensive.
+                cx.background_executor()
+                    .spawn(async move {
+                        drop((entries, result.prepared));
+                    })
+                    .detach();
+            }
             Ok(entries) => {
                 super::folder_views::repair_missing_volume(cx, &self.path);
                 let selected_paths =
@@ -1636,11 +1801,12 @@ impl ExplorerView {
                     } else {
                         state.selected_paths
                     };
-                changed |= self.apply_loaded_entries(
+                changed |= self.apply_rows(
                     state.mode,
                     selected_paths,
                     state.select_after_load,
                     entries,
+                    result.prepared,
                 );
             }
             Err(error) => changed |= self.apply_directory_load_error(error),
@@ -1662,7 +1828,7 @@ impl ExplorerView {
             };
         }
 
-        if state.refresh_search {
+        if state.refresh_search && self.recursive_search_is_enabled() {
             changed |= self.refresh_search_after_external_change(cx);
         }
         if state.schedule_metadata {
@@ -2031,7 +2197,7 @@ impl ExplorerView {
             let resolutions = output_task.await;
 
             let _ = this.update(cx, |explorer, cx| {
-                if explorer.apply_shell_shortcut_resolutions(&path, generation, resolutions) {
+                if explorer.apply_shortcut_batch(&path, generation, resolutions, Some(cx)) {
                     cx.notify();
                 }
             });
@@ -2078,10 +2244,7 @@ impl ExplorerView {
             missing = targets;
         }
 
-        let mut changed = false;
-        for (path, size) in cached {
-            changed |= self.apply_folder_size(&path, size);
-        }
+        let changed = self.apply_folder_sizes(cached.into_iter().collect(), Some(cx));
         if missing.is_empty() {
             return changed;
         }
@@ -2117,14 +2280,18 @@ impl ExplorerView {
                 }
             }
 
-            Self::drain_folder_size_calculations(
+            while Self::drain_folder_size_calculations(
                 &this,
                 cx,
                 &calculation_rx,
                 &root,
                 generation,
                 cache_session,
-            );
+            ) {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(1))
+                    .await;
+            }
 
             let _ = this.update(cx, |explorer, _| {
                 if explorer.folder_size_generation == generation {
@@ -2144,15 +2311,13 @@ impl ExplorerView {
         root: &Path,
         generation: u64,
         cache_session: u64,
-    ) {
-        let mut calculations = Vec::new();
-        while let Ok(calculation) = calculation_rx.try_recv() {
-            calculations.push(calculation);
-        }
+    ) -> bool {
+        const BATCH: usize = 2048;
+        let calculations: Vec<_> = calculation_rx.try_iter().take(BATCH).collect();
+        let full = calculations.len() == BATCH;
         if calculations.is_empty() {
-            return;
+            return false;
         }
-
         let _ = this.update(cx, |explorer, cx| {
             if super::image_memory::session(cx) != cache_session {
                 return;
@@ -2161,6 +2326,7 @@ impl ExplorerView {
                 cx.notify();
             }
         });
+        full
     }
 
     fn apply_folder_size_calculations(
@@ -2175,14 +2341,16 @@ impl ExplorerView {
             return false;
         }
 
-        let mut changed = false;
-        for calculation in calculations {
-            if let Some(cache) = cx.try_global::<FolderSizeCache>() {
-                cache.insert(calculation.path.clone(), calculation.size);
-            }
-            changed |= self.apply_folder_size(&calculation.path, calculation.size);
+        if let Some(cache) = cx.try_global::<FolderSizeCache>() {
+            cache.insert_batch(
+                calculations.iter().map(|c| (c.path.clone(), c.size)),
+                Instant::now(),
+            );
         }
-        changed
+        self.apply_folder_sizes(
+            calculations.into_iter().map(|c| (c.path, c.size)).collect(),
+            Some(cx),
+        )
     }
 
     fn cancel_folder_size_task(&mut self) {
@@ -2205,10 +2373,37 @@ impl ExplorerView {
         }
     }
 
+    #[cfg(test)]
     fn apply_folder_size(&mut self, path: &Path, size: u64) -> bool {
-        let mut changed = apply_folder_size_to_entries(&mut self.all_entries, path, Some(size));
-        if !self.search.recursive_results_active {
-            changed |= apply_folder_size_to_entries(&mut self.entries, path, Some(size));
+        self.apply_folder_sizes(HashMap::from([(path.to_owned(), size)]), None)
+    }
+
+    fn apply_folder_sizes(
+        &mut self,
+        sizes: HashMap<PathBuf, u64>,
+        cx: Option<&mut Context<Self>>,
+    ) -> bool {
+        if sizes.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        for entry in Arc::make_mut(&mut self.all_entries).iter_mut().chain(
+            self.entries
+                .iter_mut()
+                .filter(|_| !self.search.recursive_results_active),
+        ) {
+            if let Some(size) = sizes.get(&entry.path) {
+                changed |= entry.set_folder_size(Some(*size));
+            }
+        }
+        if changed
+            && (self.listing_task.is_some()
+                || self
+                    .active_visible_file_sort()
+                    .is_some_and(|sort| sort.column == FileSortColumn::Size))
+            && cx.is_some_and(|cx| self.schedule_listing(cx))
+        {
+            return true;
         }
         if changed
             && self
@@ -2225,7 +2420,8 @@ impl ExplorerView {
     }
 
     fn clear_folder_sizes(&mut self) -> bool {
-        let mut changed = clear_folder_sizes_in_entries(&mut self.all_entries);
+        let mut changed =
+            clear_folder_sizes_in_entries(Arc::make_mut(&mut self.all_entries).as_mut_slice());
         if !self.search.recursive_results_active {
             changed |= clear_folder_sizes_in_entries(&mut self.entries);
         }
@@ -2250,11 +2446,22 @@ impl ExplorerView {
             .collect()
     }
 
+    #[cfg(test)]
     pub(super) fn apply_shell_shortcut_resolutions(
         &mut self,
         path: &Path,
         generation: u64,
         resolutions: Vec<ShellShortcutResolution>,
+    ) -> bool {
+        self.apply_shortcut_batch(path, generation, resolutions, None)
+    }
+
+    fn apply_shortcut_batch(
+        &mut self,
+        path: &Path,
+        generation: u64,
+        resolutions: Vec<ShellShortcutResolution>,
+        cx: Option<&mut Context<Self>>,
     ) -> bool {
         if self.path != path || self.shell_shortcut_resolution_generation != generation {
             return false;
@@ -2262,14 +2469,24 @@ impl ExplorerView {
 
         let selected_paths = self.selected_paths();
         let mut changed = false;
-        for resolution in resolutions {
-            changed |=
-                apply_shell_shortcut_resolution_to_entries(&mut self.all_entries, &resolution);
-            changed |= apply_shell_shortcut_resolution_to_entries(&mut self.entries, &resolution);
+        let targets: HashMap<_, _> = resolutions
+            .into_iter()
+            .map(|r| (r.path, r.target_kind))
+            .collect();
+        for entry in Arc::make_mut(&mut self.all_entries)
+            .iter_mut()
+            .chain(&mut self.entries)
+        {
+            if let Some(kind) = targets.get(&entry.path) {
+                entry.resolve_shell_shortcut_target_kind(*kind);
+                changed = true;
+            }
         }
-
         if changed {
             self.invalidate_visible_entries();
+            if cx.is_some_and(|cx| self.schedule_listing(cx)) {
+                return true;
+            }
             if self.active_visible_file_sort().is_some() {
                 self.apply_file_sort();
             }
@@ -2368,7 +2585,11 @@ impl ExplorerView {
     }
 
     pub(super) fn has_active_mutating_operation(&self) -> bool {
-        self.trash_operation.is_some()
+        self.undo_pending
+            || self.pending_source_cleanup > 0
+            || self.pending_trash_task.is_some()
+            || self.rename_pending
+            || self.trash_operation.is_some()
             || self.active_file_operation.is_some()
             || self.active_remote_delete.is_some()
     }
@@ -2376,7 +2597,6 @@ impl ExplorerView {
     pub(super) fn has_background_operation(&self) -> bool {
         self.has_active_mutating_operation()
             || self.archive_copy_task.is_some()
-            || self.pending_trash_task.is_some()
             || self.network_connection_is_working()
     }
 
@@ -2457,7 +2677,16 @@ impl ExplorerView {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn sort_entries_from_header(&mut self, column: FileSortColumn) -> FileSortSettings {
+        self.sort_header(column, None)
+    }
+
+    pub(super) fn sort_header(
+        &mut self,
+        column: FileSortColumn,
+        cx: Option<&mut Context<Self>>,
+    ) -> FileSortSettings {
         let direction = match self.header_file_sort() {
             Some(current) if current.column == column => toggle_sort_direction(current.direction),
             _ => SortDirection::Ascending,
@@ -2468,13 +2697,90 @@ impl ExplorerView {
         }
         if self.search.recursive_results_active {
             self.recursive_file_sort_override = Some(sort);
-            self.apply_visible_file_sort_preserving_selection();
         } else {
             self.file_sort = sort;
+        }
+        if !cx.is_some_and(|cx| self.schedule_listing(cx)) {
             self.apply_file_sort_preserving_selection();
         }
 
         sort
+    }
+
+    pub(super) fn schedule_listing(&mut self, cx: &mut Context<Self>) -> bool {
+        self.listing_task = None;
+        let recursive = self.search.recursive_results_active;
+        let source = if recursive {
+            &self.entries
+        } else {
+            &self.all_entries
+        };
+        if source.len() < BACKGROUND_LISTING_THRESHOLD
+            || self.is_trash_view()
+            || self.is_sidebar_group_view()
+        {
+            return false;
+        }
+        let Some(sort) = self.active_visible_file_sort() else {
+            return false;
+        };
+        let query = self.listing_query().to_owned();
+        // Share the immutable directory snapshot. Repeated edits must not
+        // duplicate every path and file name on the foreground executor.
+        let snapshot = if recursive {
+            Arc::new(self.entries.clone())
+        } else {
+            self.all_entries.clone()
+        };
+        let revision = self.visible_entries_revision;
+        let location = self.path.clone();
+        self.listing_task = Some(cx.spawn(async move |this, cx| {
+            let (entries, visible) = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut entries = Arc::unwrap_or_clone(snapshot);
+                    if recursive {
+                        sort_entries(&mut entries, sort);
+                        (Vec::new(), entries)
+                    } else {
+                        let visible = PreparedRows::build(&mut entries, sort, query).visible;
+                        (entries, visible)
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.listing_task = None;
+                if view.path != location
+                    || view.visible_entries_revision != revision
+                    || view.active_visible_file_sort() != Some(sort)
+                    || view.search.recursive_results_active != recursive
+                {
+                    return;
+                }
+                let all_selected = view.entries.len() == view.selection.selected_indices.len()
+                    && (recursive || view.all_entries.len() == view.entries.len())
+                    && view.pending_deleted_paths.is_empty()
+                    && visible.len() == view.entries.len();
+                let selected = (!all_selected).then(|| view.selected_paths());
+                let previous_all =
+                    (!recursive).then(|| std::mem::replace(&mut view.all_entries, entries.into()));
+                let previous = std::mem::replace(&mut view.entries, visible);
+                cx.background_executor()
+                    .spawn(async move {
+                        drop((previous_all, previous));
+                    })
+                    .detach();
+                view.filter_pending_deleted_entries();
+                view.invalidate_visible_entries();
+                if let Some(selected) = selected {
+                    view.restore_selection_from_paths(&selected);
+                } else {
+                    view.cancel_pending_click_rename();
+                }
+                cx.notify();
+            });
+        }));
+        true
     }
 
     fn apply_file_sort_preserving_selection(&mut self) {
@@ -2501,11 +2807,14 @@ impl ExplorerView {
             return;
         }
 
-        sort_entries(&mut self.all_entries, self.file_sort);
+        sort_entries(
+            Arc::make_mut(&mut self.all_entries).as_mut_slice(),
+            self.file_sort,
+        );
         if self.search_is_active() {
             self.entries = filtered_entries(&self.all_entries, self.search_query());
         } else {
-            self.entries = self.all_entries.clone();
+            self.entries = self.all_entries.to_vec();
         }
         self.filter_pending_deleted_entries();
     }
@@ -2516,12 +2825,8 @@ impl ExplorerView {
         }
 
         let previous_len = self.entries.len();
-        self.entries.retain(|entry| {
-            !self
-                .pending_deleted_paths
-                .iter()
-                .any(|path| path == &entry.path)
-        });
+        let deleted: std::collections::HashSet<_> = self.pending_deleted_paths.iter().collect();
+        self.entries.retain(|entry| !deleted.contains(&entry.path));
         let changed = self.entries.len() != previous_len;
         if changed {
             self.invalidate_visible_entries();
@@ -2678,6 +2983,9 @@ impl ExplorerView {
         self.pending_trash = None;
         self.pending_file_conflict = None;
         self.pending_drop_task = None;
+        self.archive_open_task = None;
+        self.listing_task = None;
+        self.open_with_task = None;
 
         if !self.has_active_mutating_operation()
             && !self.has_active_downloads()
@@ -2889,30 +3197,6 @@ fn toggle_sort_direction(direction: SortDirection) -> SortDirection {
         SortDirection::Ascending => SortDirection::Descending,
         SortDirection::Descending => SortDirection::Ascending,
     }
-}
-
-fn apply_shell_shortcut_resolution_to_entries(
-    entries: &mut [FileEntry],
-    resolution: &ShellShortcutResolution,
-) -> bool {
-    let mut changed = false;
-    for entry in entries
-        .iter_mut()
-        .filter(|entry| entry.path == resolution.path)
-    {
-        entry.resolve_shell_shortcut_target_kind(resolution.target_kind);
-        changed = true;
-    }
-    changed
-}
-
-fn apply_folder_size_to_entries(entries: &mut [FileEntry], path: &Path, size: Option<u64>) -> bool {
-    entries
-        .iter_mut()
-        .filter(|entry| entry.path == path)
-        .fold(false, |changed, entry| {
-            entry.set_folder_size(size) || changed
-        })
 }
 
 fn clear_folder_sizes_in_entries(entries: &mut [FileEntry]) -> bool {
@@ -3250,8 +3534,8 @@ mod tests {
     fn header_sort_toggles_and_preserves_selection() {
         let mut view = ExplorerView::new(PathBuf::from("root"));
         view.file_sort = FileSortSettings::default();
-        view.all_entries = vec![test_file("c.txt"), test_file("a.txt"), test_file("b.txt")];
-        view.entries = view.all_entries.clone();
+        view.all_entries = vec![test_file("c.txt"), test_file("a.txt"), test_file("b.txt")].into();
+        view.entries = view.all_entries.to_vec();
         view.select_single_path(Path::new("a.txt"));
 
         let sort = view.sort_entries_from_header(FileSortColumn::Name);
@@ -3423,7 +3707,8 @@ mod tests {
             test_file("scan.png"),
             test_file("poster.webp"),
             test_file("notes.txt"),
-        ];
+        ]
+        .into();
         view.entries = vec![test_file("notes.txt")];
 
         assert!(view.apply_automatic_view_mode());
@@ -3443,13 +3728,14 @@ mod tests {
             test_file("scan.png"),
             test_file("poster.webp"),
             test_file("notes.txt"),
-        ];
+        ]
+        .into();
 
         view.finish_directory_reload_layout();
         assert_eq!(view.view_mode, crate::settings::FileViewMode::LargeIcons);
         assert_eq!(view.view_mode_selection, ViewModeSelection::Automatic);
 
-        view.all_entries = vec![test_file("notes.txt")];
+        view.all_entries = vec![test_file("notes.txt")].into();
         view.finish_directory_reload_layout();
 
         assert_eq!(view.view_mode, crate::settings::FileViewMode::LargeIcons);
@@ -3893,8 +4179,9 @@ mod tests {
                     test_file("clip.mov"),
                     test_file("scan.png"),
                     test_file("poster.webp"),
-                ];
-                view.entries = view.all_entries.clone();
+                ]
+                .into();
+                view.entries = view.all_entries.to_vec();
                 view.view_mode_selection = ViewModeSelection::Automatic;
                 view.set_active_view_mode(crate::settings::FileViewMode::Details);
                 view.apply_settings(
@@ -3939,8 +4226,9 @@ mod tests {
                     test_file("clip.mov"),
                     test_file("scan.png"),
                     test_file("poster.webp"),
-                ];
-                view.entries = view.all_entries.clone();
+                ]
+                .into();
+                view.entries = view.all_entries.to_vec();
                 view.view_mode_selection = ViewModeSelection::Manual;
                 view.set_active_view_mode(crate::settings::FileViewMode::Details);
                 view.apply_settings(
@@ -4240,12 +4528,83 @@ mod tests {
         );
     }
 
+    #[gpui::test]
+    fn unchanged_large_refresh_reuses_rows_but_keeps_clicks_during_load(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let temp = crate::explorer::test_support::TempDir::new();
+        for i in 0..BACKGROUND_LISTING_THRESHOLD {
+            std::fs::write(temp.path().join(format!("row-{i}.txt")), b"x").unwrap();
+        }
+        let (view, cx) =
+            crate::explorer::test_support::test_view_entity_at_path(cx, temp.path().to_owned());
+        let before = cx.update(|_, app| {
+            view.update(app, |v, cx| {
+                v.select_all_entries();
+                let before = v.all_entries.clone();
+                v.refresh_with_entry_metadata_resolution(cx);
+                v.select_single_index(3);
+                before
+            })
+        });
+        cx.run_until_parked();
+        cx.read_entity(&view, |v, _| {
+            assert!(Arc::ptr_eq(&before, &v.all_entries));
+            assert_eq!(v.selected_paths(), [before[3].path.clone()]);
+            assert!(v.loading_path.is_none());
+        });
+        std::fs::write(temp.path().join("another.txt"), b"x").unwrap();
+        cx.update(|_, app| view.update(app, |v, cx| v.refresh_with_entry_metadata_resolution(cx)));
+        cx.run_until_parked();
+        cx.read_entity(&view, |v, _| {
+            assert_eq!(v.entries.len(), before.len() + 1);
+            assert_eq!(v.selected_paths(), [before[3].path.clone()]);
+        });
+    }
+
+    #[gpui::test]
+    fn large_folder_size_batch_supersedes_pending_sort_and_keeps_selection(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let temp = crate::explorer::test_support::TempDir::new();
+        let (view, cx) =
+            crate::explorer::test_support::test_view_entity_at_path(cx, temp.path().to_owned());
+        cx.update(|_, app| {
+            view.update(app, |v, cx| {
+                v.entries = (0..10_000)
+                    .map(|i| test_folder(&format!("folder-{i}")))
+                    .collect();
+                v.all_entries = v.entries.clone().into();
+                v.file_sort.column = crate::settings::FileSortColumn::Size;
+                v.file_sort.direction = crate::settings::SortDirection::Descending;
+                v.select_single_index(10);
+                assert!(v.schedule_listing(cx));
+                let sizes = v
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .map(|(i, entry)| (entry.path.clone(), i as u64))
+                    .collect();
+                assert!(v.apply_folder_sizes(sizes, Some(cx)));
+                assert!(v.listing_task.is_some());
+            })
+        });
+        cx.run_until_parked();
+        cx.read_entity(&view, |v, _| {
+            assert!(v.listing_task.is_none());
+            assert_eq!(v.entries.first().unwrap().size, Some(9999));
+            assert_eq!(v.entries.last().unwrap().size, Some(0));
+            assert_eq!(v.selected_paths(), [PathBuf::from("folder-10")]);
+            assert_eq!(v.entries, *v.all_entries);
+        });
+    }
+
     #[test]
     fn folder_size_updates_only_real_directories_and_skip_recursive_results() {
         let mut view = ExplorerView::new(PathBuf::from("root"));
         let folder = FileEntry::test("folder", true, None, None);
         let link = FileEntry::test_directory_link("link", DirectoryLinkKind::FilesystemLink);
-        view.all_entries = vec![folder.clone(), link.clone()];
+        view.all_entries = vec![folder.clone(), link.clone()].into();
         view.entries = vec![folder, link];
 
         assert!(view.apply_folder_size(Path::new("folder"), 12));
@@ -4387,8 +4746,8 @@ mod tests {
     #[test]
     fn non_empty_directory_suppresses_empty_folder_message() {
         let mut view = ExplorerView::new(PathBuf::from("non-empty"));
-        view.all_entries = vec![FileEntry::test("file.txt", false, Some(1), None)];
-        view.entries = view.all_entries.clone();
+        view.all_entries = vec![FileEntry::test("file.txt", false, Some(1), None)].into();
+        view.entries = view.all_entries.to_vec();
         view.read_error = None;
 
         assert!(!view.should_show_empty_folder_message());
@@ -4405,8 +4764,8 @@ mod tests {
         view.read_error = None;
         assert_eq!(view.content_branch(), ExplorerContentBranch::Empty);
 
-        view.all_entries = vec![FileEntry::test("file.txt", false, Some(1), None)];
-        view.entries = view.all_entries.clone();
+        view.all_entries = vec![FileEntry::test("file.txt", false, Some(1), None)].into();
+        view.entries = view.all_entries.to_vec();
         assert_eq!(view.content_branch(), ExplorerContentBranch::List);
 
         view.set_search_query("missing".to_owned());
@@ -4691,7 +5050,7 @@ mod tests {
             view.update(app, |view, cx| {
                 let entry = FileEntry::test("file.txt", false, Some(1), None);
                 view.path = PathBuf::from("current");
-                view.all_entries = vec![entry.clone()];
+                view.all_entries = vec![entry.clone()].into();
                 view.entries = vec![entry.clone()];
                 view.directory_load_generation = 3;
                 view.loading_path = Some(view.path.clone());
@@ -4717,6 +5076,7 @@ mod tests {
                 assert!(!view.apply_directory_load_result(
                     state,
                     DirectoryLoadResult {
+                        prepared: None,
                         entries: Ok(vec![entry]),
                         sidebar_sections: None,
                         directory_facts: None,
@@ -4746,8 +5106,8 @@ mod tests {
         cx.update(|_, app| {
             view.update(app, |view, cx| {
                 view.path = PathBuf::from("current");
-                view.all_entries = vec![FileEntry::test("old.txt", false, Some(1), None)];
-                view.entries = view.all_entries.clone();
+                view.all_entries = vec![FileEntry::test("old.txt", false, Some(1), None)].into();
+                view.entries = view.all_entries.to_vec();
                 view.directory_load_generation = 4;
                 view.loading_path = Some(view.path.clone());
                 let state = DirectoryLoadState {
@@ -4772,6 +5132,7 @@ mod tests {
                 assert!(view.apply_directory_load_result(
                     state,
                     DirectoryLoadResult {
+                        prepared: None,
                         entries: Ok(vec![FileEntry::test("new.txt", false, Some(1), None)]),
                         sidebar_sections: None,
                         directory_facts: None,
@@ -4805,7 +5166,7 @@ mod tests {
                 let target = PathBuf::from("item-040.txt");
 
                 view.path = PathBuf::from("current");
-                view.all_entries = entries.clone();
+                view.all_entries = entries.clone().into();
                 view.entries = entries.clone();
                 view.restore_selection_from_paths(std::slice::from_ref(&target));
                 view.directory_load_generation = 5;
@@ -4832,6 +5193,7 @@ mod tests {
                 assert!(view.apply_directory_load_result(
                     state,
                     DirectoryLoadResult {
+                        prepared: None,
                         entries: Ok(entries),
                         sidebar_sections: None,
                         directory_facts: None,
@@ -4913,6 +5275,7 @@ mod tests {
                 assert!(!view.apply_directory_load_result(
                     state,
                     DirectoryLoadResult {
+                        prepared: None,
                         entries: Ok(vec![FileEntry::test("stale.txt", false, Some(1), None)]),
                         sidebar_sections: None,
                         directory_facts: None,
@@ -5008,6 +5371,7 @@ mod tests {
                 assert!(view.apply_directory_load_result(
                     state,
                     DirectoryLoadResult {
+                        prepared: None,
                         entries: Ok(Vec::new()),
                         sidebar_sections: Some(rebuilt_sidebar.clone()),
                         directory_facts: None,
@@ -5039,8 +5403,8 @@ mod tests {
             view.update(app, |view, cx| {
                 view.path = root_path.clone();
                 view.show_folder_size = true;
-                view.all_entries = vec![FileEntry::test("folder", true, None, None)];
-                view.entries = view.all_entries.clone();
+                view.all_entries = vec![FileEntry::test("folder", true, None, None)].into();
+                view.entries = view.all_entries.to_vec();
                 view.schedule_folder_sizes(cx);
                 assert!(view.folder_size_task.is_none());
             });
@@ -5052,8 +5416,8 @@ mod tests {
         let mut view = ExplorerView::new(PathBuf::from("root"));
         view.path = PathBuf::from("root");
         view.shell_shortcut_resolution_generation = 7;
-        view.all_entries = vec![test_pending_shell_shortcut("shortcut.lnk", "target")];
-        view.entries = view.all_entries.clone();
+        view.all_entries = vec![test_pending_shell_shortcut("shortcut.lnk", "target")].into();
+        view.entries = view.all_entries.to_vec();
         view.select_single_path(Path::new("shortcut.lnk"));
 
         assert!(view.apply_shell_shortcut_resolutions(
@@ -5078,8 +5442,8 @@ mod tests {
         let mut view = ExplorerView::new(PathBuf::from("root"));
         view.path = PathBuf::from("root");
         view.shell_shortcut_resolution_generation = 2;
-        view.all_entries = vec![test_pending_shell_shortcut("shortcut.lnk", "target")];
-        view.entries = view.all_entries.clone();
+        view.all_entries = vec![test_pending_shell_shortcut("shortcut.lnk", "target")].into();
+        view.entries = view.all_entries.to_vec();
 
         assert!(!view.apply_shell_shortcut_resolutions(
             Path::new("root"),

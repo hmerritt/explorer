@@ -5,10 +5,7 @@ use std::{
 
 use futures::{
     FutureExt, StreamExt,
-    channel::{
-        mpsc::{self, UnboundedReceiver},
-        oneshot,
-    },
+    channel::{mpsc, oneshot},
 };
 use gpui::{Context, Task};
 use notify::{RecursiveMode, Watcher};
@@ -29,16 +26,20 @@ impl DirectoryWatcher {
         generation: u64,
         cx: &mut Context<ExplorerView>,
     ) -> Option<Self> {
-        let (events, rx) = mpsc::unbounded();
+        let (mut events, rx) = mpsc::channel(0);
         let (ready, registered) = oneshot::channel();
         let (stop, stopped) = oneshot::channel();
         let worker_path = path.clone();
         cx.background_executor()
             .spawn(async move {
+                let observed = worker_path.clone();
                 let watcher =
                     notify::recommended_watcher(move |result: notify::Result<notify::Event>| {
-                        if let Ok(event) = result {
-                            let _ = events.unbounded_send(event.paths);
+                        if let Ok(event) = result
+                            && watched_event_paths_are_relevant(&event.paths, &observed)
+                        {
+                            // One outstanding wakeup covers all changes before it is consumed.
+                            let _ = events.try_send(Vec::new());
                         }
                     })
                     .and_then(|mut watcher| {
@@ -117,7 +118,7 @@ fn watch_after_registration(
     path: PathBuf,
     generation: u64,
     registered: oneshot::Receiver<bool>,
-    rx: UnboundedReceiver<Vec<PathBuf>>,
+    rx: impl futures::Stream<Item = Vec<PathBuf>> + Unpin + 'static,
     cx: &mut Context<ExplorerView>,
 ) -> Task<()> {
     cx.spawn(async move |this, cx| {
@@ -164,7 +165,7 @@ async fn poll_directory(
 fn spawn_watcher_task(
     watched_path: PathBuf,
     generation: u64,
-    rx: UnboundedReceiver<Vec<PathBuf>>,
+    rx: impl futures::Stream<Item = Vec<PathBuf>> + Unpin + 'static,
     cx: &mut Context<ExplorerView>,
 ) -> Task<()> {
     cx.spawn(async move |this, cx| watch_events(&this, &watched_path, generation, rx, cx).await)
@@ -174,7 +175,7 @@ async fn watch_events(
     this: &gpui::WeakEntity<ExplorerView>,
     watched_path: &Path,
     generation: u64,
-    mut rx: UnboundedReceiver<Vec<PathBuf>>,
+    mut rx: impl futures::Stream<Item = Vec<PathBuf>> + Unpin + 'static,
     cx: &mut gpui::AsyncApp,
 ) {
     loop {
@@ -185,6 +186,7 @@ async fn watch_events(
             continue;
         }
 
+        let mut remaining = 64;
         'debounce: loop {
             let debounce = cx
                 .background_executor()
@@ -198,6 +200,11 @@ async fn watch_events(
                         let Some(paths) = paths else {
                             return;
                         };
+                        remaining -= 1;
+                        if remaining == 0 {
+                            cx.background_executor().timer(Duration::from_millis(1)).await;
+                            remaining = 64;
+                        }
                         if watched_event_paths_are_relevant(&paths, watched_path) {
                             continue 'debounce;
                         }
@@ -280,6 +287,38 @@ mod tests {
         let watched = PathBuf::from("/folder");
 
         assert!(watched_event_paths_are_relevant(&[], &watched));
+    }
+
+    #[gpui::test]
+    fn watcher_storm_yields_and_refreshes_once(cx: &mut gpui::TestAppContext) {
+        let temp = TempDir::new();
+        let path = temp.path().to_owned();
+        fs::write(path.join("old"), b"old").unwrap();
+        let (view, cx) = test_view_entity_at_path(cx, path.clone());
+        let tx = install_test_watcher(cx, &view, path.clone());
+        let initial = cx.read_entity(&view, |v, _| v.directory_load_generation);
+        fs::write(path.join("new"), b"new").unwrap();
+        for _ in 0..1024 {
+            send_watcher_paths(&tx, Vec::new());
+        }
+        cx.run_until_parked();
+        cx.update(|_, app| {
+            view.update(app, |v, _| {
+                v.select_all_entries();
+                assert_eq!(v.selection.selected_indices.len(), 1);
+            })
+        });
+        for _ in 0..18 {
+            cx.executor().advance_clock(Duration::from_millis(1));
+            cx.run_until_parked();
+        }
+        assert!(!view_has_entry(cx, &view, "new"));
+        cx.executor().advance_clock(WATCH_REFRESH_DEBOUNCE);
+        cx.run_until_parked();
+        assert!(view_has_entry(cx, &view, "new"));
+        cx.read_entity(&view, |v, _| {
+            assert_eq!(v.directory_load_generation, initial + 1)
+        });
     }
 
     #[gpui::test]

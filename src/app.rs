@@ -96,6 +96,61 @@ struct ExplorerWindowRegistry {
 
 impl Global for ExplorerWindowRegistry {}
 
+fn stall_severity(delay: std::time::Duration) -> Option<&'static str> {
+    match delay.as_millis() {
+        2000.. => Some("critical"),
+        500.. => Some("severe"),
+        100.. => Some("slow"),
+        _ => None,
+    }
+}
+
+fn monitor_foreground(cx: &App) {
+    if std::env::var_os("EXPLORER_MONITOR_UI").as_deref() != Some(std::ffi::OsStr::new("1")) {
+        return;
+    }
+    cx.spawn(async move |cx| {
+        loop {
+            let interval = std::time::Duration::from_millis(10);
+            let deadline = std::time::Instant::now() + interval;
+            cx.background_executor().timer(interval).await;
+            let delay = deadline.elapsed();
+            if let Some(severity) = stall_severity(delay) {
+                if cx
+                    .update(|cx| {
+                        eprintln!("foreground {severity} scheduling delay={delay:?}");
+                        for handle in &cx.global::<ExplorerWindowRegistry>().order {
+                            if let Ok(window) = handle.read(cx) {
+                                window.explorer.read(cx).log_foreground_stall(cx);
+                            }
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }
+    })
+    .detach();
+}
+
+#[test]
+fn foreground_monitor_classifies_deadline_misses() {
+    for (ms, expected) in [
+        (99, None),
+        (100, Some("slow")),
+        (499, Some("slow")),
+        (500, Some("severe")),
+        (2000, Some("critical")),
+    ] {
+        assert_eq!(
+            stall_severity(std::time::Duration::from_millis(ms)),
+            expected
+        );
+    }
+}
+
 fn initialize_explorer_window_registry(cx: &mut App) {
     cx.set_global(ExplorerWindowRegistry::default());
 }
@@ -370,18 +425,14 @@ fn startup_window_bounds_from_state(
         .unwrap_or(default_bounds)
 }
 
-fn startup_window_bounds(cx: &App) -> WindowBounds {
+fn startup_window_bounds(cx: &App, state: Option<StoredWindowState>) -> WindowBounds {
     let display_bounds = cx
         .displays()
         .into_iter()
         .map(|display| display.bounds())
         .collect::<Vec<_>>();
 
-    startup_window_bounds_from_state(
-        load_window_state(),
-        &display_bounds,
-        default_window_bounds(cx),
-    )
+    startup_window_bounds_from_state(state, &display_bounds, default_window_bounds(cx))
 }
 
 fn window_bounds_rect(window_bounds: WindowBounds) -> Bounds<Pixels> {
@@ -609,9 +660,24 @@ fn try_open_explorer_window_at(
 }
 
 fn open_explorer_window(cx: &mut App) {
-    let initial_path = cx.global::<SettingsState>().startup_path();
-    let window_bounds = startup_window_bounds(cx);
-    open_explorer_window_at(initial_path, window_bounds, None, cx);
+    let start = cx.global::<SettingsState>().value.app.start.clone();
+    cx.spawn(async move |cx| {
+        let (path, state) = cx
+            .background_executor()
+            .spawn(async move {
+                (
+                    crate::settings::validate_startup_path(&start),
+                    load_window_state(),
+                )
+            })
+            .await;
+        let _ = cx.update(|cx| {
+            cx.set_global(crate::settings::StartupPath(path.clone()));
+            let bounds = startup_window_bounds(cx, state);
+            open_explorer_window_at(path, bounds, None, cx);
+        });
+    })
+    .detach();
 }
 
 pub(crate) fn open_new_explorer_window(
@@ -755,7 +821,7 @@ pub(crate) fn open_or_focus_explorer_window(cx: &mut App) {
 }
 
 #[cfg(target_os = "windows")]
-fn apply_tray_initialization_result(
+pub(crate) fn apply_tray_initialization_result(
     result: Result<(), String>,
     cx: &mut App,
 ) -> Result<(), String> {
@@ -1589,6 +1655,7 @@ fn initialize_application(cx: &mut App, args: Vec<OsString>, write_folder_views:
     stage!("debug_options", crate::debug_options::initialize(cx, args));
     stage!("settings", crate::settings::initialize(cx));
     initialize_explorer_window_registry(cx);
+    monitor_foreground(cx);
     stage!(
         "cache_directory",
         crate::explorer::initialize_cache_directory()
@@ -1673,7 +1740,7 @@ pub fn run(args: Vec<OsString>, first_run: bool) {
         if cx.global::<SettingsState>().value.app.tray {
             let _span = crate::startup_trace::Span::new("tray_initialization");
             if let Err(error) =
-                apply_tray_initialization_result(crate::windows_tray::initialize(cx), cx)
+                crate::windows_tray::initialize(cx)
             {
                 eprintln!("Explorer tray initialization failed; closing the final window will still exit: {error}");
             }

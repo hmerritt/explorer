@@ -22,7 +22,7 @@ cargo run --locked --release --features benchmarks --bin explorer-bench -- run -
 Icons, representative search and media flows, one warm-up and five measured
 repetitions, two-second scrolling workloads, and representative directory-loading
 Criterion cases. Its tail estimates are exploratory. **Full** adds empty, 100,
-and 10,000-entry folders, explicitly primed media cases, three warm-ups and 30
+10,000 and 100,000-entry folders, explicitly primed media cases, three warm-ups and 30
 measured repetitions, five-second scrolling workloads, and all eight Criterion
 suites. Full runs can be lengthy; every UI repetition starts a fresh process.
 
@@ -36,6 +36,36 @@ cargo run --locked --release --features benchmarks --bin explorer-bench -- run -
 cargo run --locked --release --features benchmarks --bin explorer-bench -- run --filter criterion/navigation_pipeline
 cargo run --locked --release --features benchmarks --bin explorer-bench -- run --output target/performance-before
 ```
+
+### Foreground responsiveness
+
+Set `EXPLORER_MONITOR_UI=1` when running Explorer to log scheduling delays to
+stderr. The probe wakes every 10 ms even if no window is drawing. Delays of
+100 ms, 500 ms and 2 seconds are classified as slow, severe and critical.
+Logs include active pane counts and pending operations. Renderer submissions
+lasting at least 100 ms are logged separately. A blocked thread can report
+its delay only when it resumes.
+
+UI benchmarks collect timer delays without requiring the environment variable.
+The foreground table in `report.md` shows the number of probes, p95, p99 and
+maximum delay during measured steps. `summary.json` also contains individual
+samples. The timer measures elapsed time past its deadline. A long operation
+can have a small delay if the window continues processing events. Treat p99
+from fewer than 100 probes as exploratory.
+
+```sh
+cargo run --locked --release --features benchmarks --bin explorer-bench -- run --preset full --filter ui/select_all_sort --diagnostic
+cargo run --locked --release --features benchmarks --bin explorer-bench -- run --preset full --filter ui/select_all_refresh --diagnostic
+cargo run --locked --release --features benchmarks --bin explorer-bench -- run --preset full --filter ui/pending_delete --diagnostic
+cargo run --locked --release --features benchmarks --bin explorer-bench -- run --preset full --filter ui/stalled_worker --diagnostic
+```
+
+These Details cases exercise both 10,000 and 100,000 rows. The larger fixture
+is created only when needed. The first two scenarios check that every row
+remains selected. Pending deletion measures the immediate row removal and
+selection update without deleting any fixture files. The stalled worker case
+checks keyboard selection while a simulated five-second task is pending.
+Use the full run without `--diagnostic` for 30 repetitions.
 
 ### First directory open
 

@@ -1364,6 +1364,71 @@ impl Default for FileSortSettings {
     }
 }
 
+pub(crate) fn validate_startup_path(start: &Path) -> PathBuf {
+    expand_configured_path(start)
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(crate::explorer::default_start_path)
+}
+
+pub(crate) struct StartupPath(pub PathBuf);
+impl Global for StartupPath {}
+
+pub(crate) fn tab_startup_path(cx: &App) -> PathBuf {
+    if let Some(path) = cx.try_global::<StartupPath>() {
+        return path.0.clone();
+    }
+    let start = &cx.global::<SettingsState>().value.app.start;
+    #[cfg(test)]
+    return validate_startup_path(start);
+    #[cfg(not(test))]
+    expand_configured_path(start)
+        .or_else(crate::explorer::user_home_dir)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+// The menu builder is synchronous. Resolve PATH and native icon files once
+// per settings snapshot, including nested items and negative lookups.
+#[derive(Default)]
+struct MenuPaths {
+    executables: BTreeMap<PathBuf, PathBuf>,
+    executable_icons: BTreeMap<PathBuf, PathBuf>,
+    icons: BTreeMap<PathBuf, ContextMenuConfiguredIcon>,
+}
+thread_local! {
+    static MENU_PATHS:std::cell::RefCell<Option<MenuPaths>>=const {std::cell::RefCell::new(None)};
+}
+impl MenuPaths {
+    fn resolve(items: &[CustomContextMenuItem]) -> Self {
+        let mut paths = Self::default();
+        paths.visit(items);
+        paths
+    }
+    fn visit(&mut self, items: &[CustomContextMenuItem]) {
+        for item in items {
+            let icon = match item {
+                CustomContextMenuItem::Action { icon, .. } => icon,
+                CustomContextMenuItem::Item { exe, icon, .. } => {
+                    if let Some(path) = resolve_context_menu_executable(exe) {
+                        self.executable_icons
+                            .insert(path.clone(), context_menu_executable_icon_path(&path));
+                        self.executables.insert(exe.clone(), path);
+                    }
+                    icon
+                }
+                CustomContextMenuItem::Submenu { items, icon, .. } => {
+                    self.visit(items);
+                    icon
+                }
+            };
+            if let Some(key) = icon
+                && let Some(value) = resolve_context_menu_icon(Some(key))
+            {
+                self.icons.insert(key.clone(), value);
+            }
+        }
+    }
+}
+
 pub(crate) struct SettingsState {
     pub(crate) value: ExplorerSettings,
     document: Value,
@@ -1374,10 +1439,9 @@ pub(crate) struct SettingsState {
 impl Global for SettingsState {}
 
 impl SettingsState {
+    #[cfg(test)]
     pub(crate) fn startup_path(&self) -> PathBuf {
-        expand_configured_path(&self.value.app.start)
-            .filter(|path| path.is_dir())
-            .unwrap_or_else(crate::explorer::default_start_path)
+        validate_startup_path(&self.value.app.start)
     }
 
     pub(crate) fn settings_path(&self) -> Option<&Path> {
@@ -1448,14 +1512,24 @@ impl CustomContextMenuItem {
 
     pub(crate) fn resolved_executable(&self) -> Option<PathBuf> {
         match self {
-            Self::Item { exe, .. } => resolve_context_menu_executable(exe),
+            Self::Item { exe, .. } => MENU_PATHS.with_borrow(|paths| match paths {
+                Some(paths) => paths.executables.get(exe).cloned(),
+                None => resolve_context_menu_executable(exe),
+            }),
             Self::Action { .. } | Self::Submenu { .. } => None,
         }
     }
 
     pub(crate) fn resolved_executable_icon_path(&self, executable: &Path) -> PathBuf {
         match self {
-            Self::Item { .. } => context_menu_executable_icon_path(executable),
+            Self::Item { .. } => MENU_PATHS.with_borrow(|paths| match paths {
+                Some(paths) => paths
+                    .executable_icons
+                    .get(executable)
+                    .cloned()
+                    .unwrap_or_else(|| executable.to_owned()),
+                None => context_menu_executable_icon_path(executable),
+            }),
             Self::Action { .. } | Self::Submenu { .. } => executable.to_path_buf(),
         }
     }
@@ -1463,7 +1537,10 @@ impl CustomContextMenuItem {
     pub(crate) fn resolved_icon(&self) -> Option<ContextMenuConfiguredIcon> {
         match self {
             Self::Action { icon, .. } | Self::Item { icon, .. } | Self::Submenu { icon, .. } => {
-                resolve_context_menu_icon(icon.as_deref())
+                MENU_PATHS.with_borrow(|paths| match paths {
+                    Some(paths) => paths.icons.get(icon.as_ref()?).cloned(),
+                    None => resolve_context_menu_icon(icon.as_deref()),
+                })
             }
         }
     }
@@ -1496,6 +1573,27 @@ fn add_directory_only_filter(only: &mut Vec<String>) {
 }
 
 pub(crate) fn initialize(cx: &mut App) {
+    initialize_settings(cx);
+    MENU_PATHS.set(Some(MenuPaths::default()));
+    let items = cx.global::<SettingsState>().value.contextmenu.items.clone();
+    cx.spawn(async move |cx| {
+        let (items, paths) = cx
+            .background_executor()
+            .spawn(async move {
+                let paths = MenuPaths::resolve(&items);
+                (items, paths)
+            })
+            .await;
+        let _ = cx.update(|cx| {
+            if cx.global::<SettingsState>().value.contextmenu.items == items {
+                MENU_PATHS.set(Some(paths));
+            }
+        });
+    })
+    .detach();
+}
+
+fn initialize_settings(cx: &mut App) {
     let Some(path) = settings_path() else {
         eprintln!("Unable to determine Explorer settings directory; using defaults.");
         cx.set_global(SettingsState {
@@ -1876,20 +1974,18 @@ fn set_sidebar_group_expanded_in_settings(
     }
 }
 
-fn settings_watcher(
-    path: &Path,
-) -> (
-    Option<notify::RecommendedWatcher>,
-    Option<Receiver<Vec<PathBuf>>>,
-) {
+fn settings_watcher(path: &Path) -> (Option<notify::RecommendedWatcher>, Option<Receiver<()>>) {
     let Some(parent) = path.parent() else {
         return (None, None);
     };
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = mpsc::sync_channel(1);
+    let watched = path.to_owned();
     let Ok(mut watcher) =
         notify::recommended_watcher(move |result: notify::Result<notify::Event>| {
-            if let Ok(event) = result {
-                let _ = tx.send(event.paths);
+            if let Ok(event) = result
+                && (event.paths.is_empty() || event.paths.contains(&watched))
+            {
+                let _ = tx.try_send(());
             }
         })
     else {
@@ -1901,24 +1997,39 @@ fn settings_watcher(
     (Some(watcher), Some(rx))
 }
 
-fn spawn_settings_watcher(path: PathBuf, rx: Receiver<Vec<PathBuf>>, cx: &App) {
+fn spawn_settings_watcher(path: PathBuf, rx: Receiver<()>, cx: &App) {
     cx.spawn(async move |cx| {
         loop {
             cx.background_executor()
                 .timer(SETTINGS_REFRESH_INTERVAL)
                 .await;
 
-            let mut relevant = false;
-            while let Ok(paths) = rx.try_recv() {
-                relevant |= paths.is_empty() || paths.iter().any(|event_path| event_path == &path);
+            match rx.try_recv() {
+                Ok(()) => {}
+                Err(mpsc::TryRecvError::Disconnected) => break,
+                Err(mpsc::TryRecvError::Empty) => continue,
             }
-            if !relevant {
-                continue;
-            }
-
-            match load_settings_after_change(&path) {
-                Ok(loaded) => {
+            let Ok(previous) = cx.update(|cx| cx.global::<SettingsState>().value.clone()) else {
+                break;
+            };
+            let target = path.clone();
+            match cx
+                .background_executor()
+                .spawn(async move {
+                    let loaded = load_settings_after_change(&target)?;
+                    let menu = MenuPaths::resolve(&loaded.value.contextmenu.items);
+                    let start = validate_startup_path(&loaded.value.app.start);
+                    Ok::<_, io::Error>((loaded, menu, start))
+                })
+                .await
+            {
+                Ok((loaded, menu, start)) => {
                     let _ = cx.update(|cx| {
+                        if cx.global::<SettingsState>().value != previous {
+                            return;
+                        }
+                        MENU_PATHS.set(Some(menu));
+                        cx.set_global(StartupPath(start));
                         if cx.global::<SettingsState>().value != loaded.value {
                             cx.global_mut::<SettingsState>().value = loaded.value;
                         }
@@ -4076,7 +4187,8 @@ mod tests {
             (r#"{"app":{"copy_verify":true}}"#, Some(true)),
             (r#"{"app":{"copy_verify":false}}"#, Some(false)),
         ] {
-            let settings: ExplorerSettings = serde_json::from_str(input).expect("read app settings");
+            let settings: ExplorerSettings =
+                serde_json::from_str(input).expect("read app settings");
             assert_eq!(settings.app.copy_verify, expected);
             let serialized = serde_json::to_value(&settings).expect("write app settings");
             assert_eq!(
@@ -4084,7 +4196,9 @@ mod tests {
                 expected.map(Value::Bool).as_ref(),
             );
         }
-        assert!(serde_json::from_str::<ExplorerSettings>(r#"{"app":{"copy_verify":null}}"#).is_err());
+        assert!(
+            serde_json::from_str::<ExplorerSettings>(r#"{"app":{"copy_verify":null}}"#).is_err()
+        );
     }
 
     #[test]

@@ -255,6 +255,7 @@ pub(super) struct PendingDownload {
 }
 
 pub(super) struct ActiveRemoteDownload {
+    endpoint: Option<super::remote_download::RemoteEndpointKey>,
     pub(super) id: u64,
     pub(super) download: ClipboardDownload,
     pub(super) credentials: Option<RemoteCredentials>,
@@ -527,7 +528,7 @@ impl ExplorerView {
         self.request_transfer_panel_expansion(cx);
 
         let client = cx.http_client();
-        let (progress_tx, progress_rx) = mpsc::channel();
+        let (progress_tx, progress_rx) = mpsc::sync_channel(128);
         let finished = Arc::new(AtomicBool::new(false));
         let task = cx.spawn({
             let finished = finished.clone();
@@ -540,7 +541,7 @@ impl ExplorerView {
                             download,
                             &destination,
                             |progress| {
-                                let _ = progress_tx.send((progress, Instant::now()));
+                                let _ = progress_tx.try_send((progress, Instant::now()));
                             },
                         )
                         .await;
@@ -556,7 +557,11 @@ impl ExplorerView {
                     Self::drain_download_progress(&this, cx, id, &progress_rx);
                 }
 
-                let result = operation_task.await.and_then(PendingDownload::persist);
+                let pending = operation_task.await;
+                let result = cx
+                    .background_executor()
+                    .spawn(async move { pending.and_then(PendingDownload::persist) })
+                    .await;
                 Self::drain_download_progress(&this, cx, id, &progress_rx);
                 let _ = this.update(cx, |explorer, cx| {
                     explorer.complete_download(id, result, cx);
@@ -602,17 +607,36 @@ impl ExplorerView {
             status: DownloadNoticeStatus::Connecting,
         });
         self.request_transfer_panel_expansion(cx);
-        let credentials = embedded_credentials(&download).or_else(|| {
-            endpoint_key(&download).and_then(|key| self.remote_credentials.get(&key).cloned())
-        });
         self.active_remote_download = Some(ActiveRemoteDownload {
             id,
-            download,
-            credentials,
+            download: download.clone(),
+            credentials: None,
+            endpoint: None,
             destination,
             cancel: Arc::new(AtomicBool::new(false)),
         });
-        self.start_active_remote_attempt(cx);
+        cx.spawn(async move |this, cx| {
+            let (key, embedded) = cx
+                .background_executor()
+                .spawn(async move { (endpoint_key(&download), embedded_credentials(&download)) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                let Some(active) = view
+                    .active_remote_download
+                    .as_mut()
+                    .filter(|job| job.id == id)
+                else {
+                    return;
+                };
+                active.credentials = embedded.or_else(|| {
+                    key.as_ref()
+                        .and_then(|key| view.remote_credentials.get(key).cloned())
+                });
+                active.endpoint = key;
+                view.start_active_remote_attempt(cx);
+            });
+        })
+        .detach();
     }
 
     fn start_active_remote_attempt(&mut self, cx: &mut Context<Self>) {
@@ -633,7 +657,7 @@ impl ExplorerView {
         }
         self.remove_download_task(id);
 
-        let (progress_tx, progress_rx) = mpsc::channel();
+        let (progress_tx, progress_rx) = mpsc::sync_channel(128);
         let finished = Arc::new(AtomicBool::new(false));
         let task = cx.spawn({
             let finished = finished.clone();
@@ -647,7 +671,7 @@ impl ExplorerView {
                             &destination,
                             cancel,
                             |progress| {
-                                let _ = progress_tx.send((progress, Instant::now()));
+                                let _ = progress_tx.try_send((progress, Instant::now()));
                             },
                         );
                         finished.store(true, Ordering::Relaxed);
@@ -662,7 +686,13 @@ impl ExplorerView {
                     Self::drain_download_progress(&this, cx, id, &progress_rx);
                 }
 
-                let result = operation_task.await;
+                let pending = operation_task.await;
+                let result = cx
+                    .background_executor()
+                    .spawn(async move {
+                        pending.and_then(|file| file.persist().map_err(RemoteDownloadError::Fatal))
+                    })
+                    .await;
                 Self::drain_download_progress(&this, cx, id, &progress_rx);
                 let _ = this.update(cx, |explorer, cx| {
                     explorer.finish_remote_attempt(id, result, cx);
@@ -677,7 +707,7 @@ impl ExplorerView {
     fn finish_remote_attempt(
         &mut self,
         id: u64,
-        result: Result<PendingDownload, RemoteDownloadError>,
+        result: Result<DownloadResult, RemoteDownloadError>,
         cx: &mut Context<Self>,
     ) {
         if self.active_remote_download.as_ref().map(|active| active.id) != Some(id) {
@@ -686,7 +716,7 @@ impl ExplorerView {
         self.remove_download_task(id);
         match result {
             Ok(download) => {
-                self.complete_download(id, download.persist(), cx);
+                self.complete_download(id, Ok(download), cx);
                 self.finish_active_remote_download(cx);
             }
             Err(RemoteDownloadError::Fatal(error)) => {
@@ -802,7 +832,7 @@ impl ExplorerView {
         else {
             return;
         };
-        if let Some(key) = endpoint_key(&active.download) {
+        if let Some(key) = active.endpoint.clone() {
             self.remote_credentials.insert(key, credentials.clone());
         }
         active.credentials = Some(credentials);
@@ -816,30 +846,48 @@ impl ExplorerView {
         key: RemoteHostKey,
         cx: &mut Context<Self>,
     ) {
-        if id >= (1 << 63) {
-            match remember_host_key(&key) {
-                Ok(()) => {
-                    super::remote_fs::reply(id, super::remote_fs::PromptReply::Accept);
-                }
-                Err(error) => {
-                    super::remote_fs::reply(id, super::remote_fs::PromptReply::Cancel);
-                    self.set_error_notice(error);
-                }
-            }
-            self.clear_active_dialog_window();
-            return;
-        }
-        if self.active_remote_download.as_ref().map(|active| active.id) != Some(id) {
+        let server = id >= (1 << 63);
+        if !server && self.active_remote_download.as_ref().map(|active| active.id) != Some(id) {
             return;
         }
         self.clear_active_dialog_window();
-        match remember_host_key(&key) {
-            Ok(()) => self.start_active_remote_attempt(cx),
-            Err(error) => {
-                self.complete_download(id, Err(error), cx);
-                self.finish_active_remote_download(cx);
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { remember_host_key(&key) })
+                .await;
+            if server {
+                super::remote_fs::reply(
+                    id,
+                    if result.is_ok() {
+                        super::remote_fs::PromptReply::Accept
+                    } else {
+                        super::remote_fs::PromptReply::Cancel
+                    },
+                );
             }
-        }
+            let _ = this.update(cx, |view, cx| {
+                if server {
+                    if let Err(error) = result {
+                        view.set_error_notice(error);
+                    }
+                } else if view
+                    .active_remote_download
+                    .as_ref()
+                    .is_some_and(|job| job.id == id)
+                {
+                    match result {
+                        Ok(()) => view.start_active_remote_attempt(cx),
+                        Err(error) => {
+                            view.complete_download(id, Err(error), cx);
+                            view.finish_active_remote_download(cx);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(super) fn cancel_remote_prompt(&mut self, id: u64, cx: &mut Context<Self>) {
@@ -940,7 +988,7 @@ impl ExplorerView {
         let process_control = YtDlpProcessControl::new();
         let process_state = process_control.shared();
         self.ytdlp_process_controls.push((id, process_control));
-        let (progress_tx, progress_rx) = mpsc::channel();
+        let (progress_tx, progress_rx) = mpsc::sync_channel(128);
         let finished = Arc::new(AtomicBool::new(false));
         let task = cx.spawn({
             let finished = finished.clone();
@@ -949,7 +997,7 @@ impl ExplorerView {
                     let finished = finished.clone();
                     async move {
                         let result = run_ytdlp_download(command, process_state, move |event| {
-                            let _ = progress_tx.send((event, Instant::now()));
+                            let _ = progress_tx.try_send((event, Instant::now()));
                         });
                         finished.store(true, Ordering::Relaxed);
                         result
@@ -1042,7 +1090,7 @@ impl ExplorerView {
                 .iter_mut()
                 .find(|row| row.id == id)
             {
-                for (progress, captured_at) in progress_rx.try_iter() {
+                for (progress, captured_at) in progress_rx.try_iter().take(128) {
                     row.record_progress(progress, captured_at);
                 }
                 if matches!(row.status, DownloadNoticeStatus::Downloading { .. }) {
@@ -1060,7 +1108,7 @@ impl ExplorerView {
     ) {
         let _ = this.update(cx, |explorer, cx| {
             let mut changed = false;
-            for (event, captured_at) in progress_rx.try_iter() {
+            for (event, captured_at) in progress_rx.try_iter().take(128) {
                 changed |= explorer.apply_ytdlp_progress_event(id, event, captured_at);
             }
             if changed

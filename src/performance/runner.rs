@@ -344,6 +344,9 @@ fn run(options: Options, scenarios: Vec<Scenario>, suites: Vec<&str>) -> Result<
             return Err(error);
         }
     };
+    if scenarios.iter().any(|s| s.entries == 100_000) {
+        fixtures.ensure_large()?;
+    }
     let (warmups, measured) = if options.diagnostic {
         (0, 5)
     } else if full {

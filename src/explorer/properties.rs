@@ -722,6 +722,7 @@ pub(super) struct PropertiesDialog {
     tree_summary_task: Option<Task<()>>,
     tree_summary_cancel: Option<Arc<AtomicBool>>,
     details_task: Option<Task<()>>,
+    adjacent_task: Option<Task<()>>,
     checksum_task: Option<Task<()>>,
     checksum_cancel: Option<Arc<AtomicBool>>,
     code_task: Option<Task<()>>,
@@ -862,6 +863,7 @@ impl PropertiesDialog {
             tree_summary_task: None,
             tree_summary_cancel: None,
             details_task: None,
+            adjacent_task: None,
             checksum_task: None,
             checksum_cancel: None,
             code_task: None,
@@ -1231,23 +1233,6 @@ impl PropertiesDialog {
         else {
             return;
         };
-        let cache_key = match file_checksum_cache_key(&path) {
-            Ok(cache_key) => cache_key,
-            Err(error) => {
-                self.checksum_state = PropertyChecksumState::Failed(error.to_string());
-                cx.notify();
-                return;
-            }
-        };
-        if let Some(checksums) = cx
-            .try_global::<FileChecksumCache>()
-            .and_then(|cache| cache.get(&cache_key))
-        {
-            self.checksum_state = PropertyChecksumState::Ready(checksums);
-            cx.notify();
-            return;
-        }
-
         self.cancel_checksum_task();
         self.checksum_generation = self.checksum_generation.wrapping_add(1);
         let generation = self.checksum_generation;
@@ -1256,6 +1241,39 @@ impl PropertiesDialog {
         self.checksum_cancel = Some(cancel.clone());
         self.checksum_state = PropertyChecksumState::Loading;
         let task = cx.spawn(async move |this, cx| {
+            let source = path.clone();
+            let key = cx
+                .background_executor()
+                .spawn(async move { file_checksum_cache_key(&source) })
+                .await;
+            let cache_key = match this.update(cx, |dialog, cx| {
+                if dialog.checksum_generation != generation
+                    || super::image_memory::session(cx) != cache_session
+                {
+                    return None;
+                }
+                match key {
+                    Ok(key) => {
+                        let Some(value) = cx
+                            .try_global::<FileChecksumCache>()
+                            .and_then(|cache| cache.get(&key))
+                        else {
+                            return Some(key);
+                        };
+                        dialog.checksum_state = PropertyChecksumState::Ready(value);
+                    }
+                    Err(error) => {
+                        dialog.checksum_state = PropertyChecksumState::Failed(error.to_string())
+                    }
+                }
+                dialog.checksum_cancel = None;
+                dialog.checksum_task = None;
+                cx.notify();
+                None
+            }) {
+                Ok(Some(key)) => key,
+                _ => return,
+            };
             let result = cx
                 .background_executor()
                 .spawn({
@@ -2063,13 +2081,26 @@ impl PropertiesDialog {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(path) = self.ready_snapshot().and_then(|snapshot| {
-            adjacent_property_path(&snapshot.target, snapshot.item_kind, direction)
-        }) else {
+        let Some(snapshot) = self.ready_snapshot() else {
             return;
         };
-
-        self.retarget_to_path_preserving_tab(path, window, cx);
+        let target = snapshot.target.clone();
+        let kind = snapshot.item_kind;
+        let generation = self.snapshot_generation;
+        self.adjacent_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let path = cx
+                .background_executor()
+                .spawn(async move { adjacent_property_path(&target, kind, direction) })
+                .await;
+            let _ = this.update_in(cx, |dialog, window, cx| {
+                dialog.adjacent_task = None;
+                if dialog.snapshot_generation == generation
+                    && let Some(path) = path
+                {
+                    dialog.retarget_to_path_preserving_tab(path, window, cx);
+                }
+            });
+        }));
     }
 
     fn select_adjacent_property_tab(
@@ -2281,8 +2312,11 @@ impl PropertiesDialog {
         let before = snapshot.default_app.clone();
         let _ = window;
         let task = cx.spawn(async move |this, cx| {
-            let result =
-                crate::explorer::open_with::change_default_application_for_file(&path).await;
+            let result = crate::explorer::open_with::change_default_application_for_file(
+                &path,
+                cx.background_executor().clone(),
+            )
+            .await;
             let _ = this.update(cx, |dialog, cx| {
                 dialog.refresh_after_default_app_change(path, before, result, cx);
             });

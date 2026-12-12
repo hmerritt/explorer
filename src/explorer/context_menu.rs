@@ -649,6 +649,8 @@ impl ExplorerView {
             ),
             selected_context.native_icon_entry,
         ));
+        #[cfg(target_os = "macos")]
+        self.resolve_mac_menu_applications(cx);
         true
     }
 
@@ -718,6 +720,8 @@ impl ExplorerView {
             ),
             selected_context.native_icon_entry,
         ));
+        #[cfg(target_os = "macos")]
+        self.resolve_mac_menu_applications(cx);
         true
     }
 
@@ -786,9 +790,7 @@ impl ExplorerView {
                 self.open_file_with_application(target, application, window, cx);
             }
             ContextMenuCommand::OpenSelectedDirectoriesInNewTabs => {
-                for path in self.selected_directory_new_tab_targets() {
-                    cx.emit(crate::explorer::view::ExplorerViewEvent::OpenDirectoryInNewTab(path));
-                }
+                self.open_archive_targets(self.selected_directory_new_tab_targets(), true, cx);
             }
             ContextMenuCommand::CutSelected => self.cut_selected_to_clipboard(cx),
             ContextMenuCommand::CopySelected => self.copy_selected_to_clipboard(cx),
@@ -1015,7 +1017,9 @@ impl ExplorerView {
         let file_open_targets = self.selected_file_open_targets();
         let directory_new_tab_targets = self.selected_directory_new_tab_targets();
         let single_directory_open_target = if selected_count == 1 && file_open_targets.is_empty() {
-            directory_new_tab_targets.first().cloned()
+            directory_new_tab_targets
+                .first()
+                .map(|(path, _)| path.clone())
         } else {
             None
         };
@@ -1050,17 +1054,18 @@ impl ExplorerView {
             .collect()
     }
 
-    fn selected_directory_new_tab_targets(&self) -> Vec<PathBuf> {
+    fn selected_directory_new_tab_targets(&self) -> Vec<(PathBuf, bool)> {
         self.selection
             .selected_indices
             .iter()
             .filter_map(|ix| self.entries.get(*ix))
             .filter_map(|entry| {
-                directory_new_tab_target(entry).or_else(|| {
-                    crate::explorer::archive_fs::is_supported_archive_file(&entry.path)
-                        .then(|| crate::explorer::archive_fs::mount(&entry.path).ok())
-                        .flatten()
-                })
+                directory_new_tab_target(entry)
+                    .map(|path| (path, false))
+                    .or_else(|| {
+                        super::archive_fs::is_archive_entry(entry)
+                            .then(|| (entry.path.clone(), true))
+                    })
             })
             .collect()
     }
@@ -1080,7 +1085,11 @@ impl ExplorerView {
     ) {
         let targets = self.selected_file_open_targets();
         if let [path] = targets.as_slice()
-            && crate::explorer::archive_fs::is_supported_archive_file(path)
+            && self
+                .entries
+                .iter()
+                .find(|e| &e.path == path)
+                .is_some_and(super::archive_fs::is_archive_entry)
         {
             self.perform_entry_action(
                 crate::explorer::navigation::EntryAction::OpenArchive(path.clone()),

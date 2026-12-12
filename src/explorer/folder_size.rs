@@ -35,9 +35,14 @@ impl FolderSizeCache {
     }
 
     pub(super) fn get(&self, path: &Path) -> Option<u64> {
-        self.get_at(path, Instant::now())
+        self.entries
+            .borrow()
+            .get(path)
+            .filter(|value| value.calculated_at.elapsed() < FOLDER_SIZE_CACHE_TTL)
+            .map(|value| value.size)
     }
 
+    #[cfg(test)]
     fn get_at(&self, path: &Path, now: Instant) -> Option<u64> {
         let mut entries = self.entries.borrow_mut();
         entries.retain(|_, value| {
@@ -46,31 +51,46 @@ impl FolderSizeCache {
         entries.get(path).map(|cached| cached.size)
     }
 
+    #[cfg(test)]
     pub(super) fn insert(&self, path: PathBuf, size: u64) {
         self.insert_at(path, size, Instant::now());
     }
 
+    #[cfg(test)]
     fn insert_at(&self, path: PathBuf, size: u64, calculated_at: Instant) {
+        self.insert_batch([(path, size)], calculated_at);
+    }
+
+    pub(super) fn insert_batch(
+        &self,
+        sizes: impl IntoIterator<Item = (PathBuf, u64)>,
+        calculated_at: Instant,
+    ) {
         let mut entries = self.entries.borrow_mut();
-        entries.retain(|_, value| {
-            calculated_at.saturating_duration_since(value.calculated_at) < FOLDER_SIZE_CACHE_TTL
+        entries.retain(|_, v| {
+            calculated_at.saturating_duration_since(v.calculated_at) < FOLDER_SIZE_CACHE_TTL
         });
-        if !entries.contains_key(&path) && entries.len() >= 4096 {
-            if let Some(oldest) = entries
+        entries.extend(sizes.into_iter().map(|(path, size)| {
+            (
+                path,
+                CachedFolderSize {
+                    size,
+                    calculated_at,
+                },
+            )
+        }));
+        if entries.len() > 4096 {
+            let excess = entries.len() - 4096;
+            let mut oldest: Vec<_> = entries
                 .iter()
-                .min_by_key(|(_, value)| value.calculated_at)
-                .map(|(key, _)| key.clone())
-            {
-                entries.remove(&oldest);
+                .map(|(path, v)| (v.calculated_at, path))
+                .collect();
+            oldest.select_nth_unstable(excess);
+            let expired: Vec<_> = oldest[..excess].iter().map(|(_, p)| (*p).clone()).collect();
+            for path in expired {
+                entries.remove(&path);
             }
         }
-        entries.insert(
-            path,
-            CachedFolderSize {
-                size,
-                calculated_at,
-            },
-        );
     }
 
     pub(super) fn invalidate<'a>(&self, paths: impl IntoIterator<Item = &'a PathBuf>) {

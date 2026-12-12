@@ -185,6 +185,7 @@ struct Pending {
     step: Step,
     tag: u64,
     started: Instant,
+    foreground_delays_ms: Vec<f64>,
     frames: Vec<BenchmarkFrame>,
     scroll_events: usize,
     refresh_requested: bool,
@@ -306,6 +307,26 @@ fn program(request: &WorkerRequest) -> VecDeque<Step> {
                 false,
             ));
             measured.expected.selected = Some((0..10).collect());
+        }
+        "pending_delete" => {
+            let mut prep = Step::new("select_all", base.clone(), scenario.entries, false);
+            prep.expected.selected = Some((0..scenario.entries).collect());
+            steps.push_back(prep);
+            measured.expected.entries = 0;
+            measured.expected.selected = Some(Vec::new());
+        }
+        "stalled_worker" => measured.expected.selected = Some(vec![0]),
+        "select_all_sort" | "select_all_refresh" => {
+            let mut prep = Step::new("select_all", base.clone(), scenario.entries, false);
+            prep.expected.selected = Some((0..scenario.entries).collect());
+            measured.expected.selected = prep.expected.selected.clone();
+            steps.push_back(prep);
+            if flow == "select_all_sort" {
+                measured.operation = "sort_name_desc".into();
+                measured.expected.sort = Some("Name/Descending".into());
+            } else {
+                measured.operation = "refresh".into();
+            }
         }
         "select_all" => measured.expected.selected = Some((0..scenario.entries).collect()),
         "new_tab" => {
@@ -609,6 +630,7 @@ fn start_step(
             step,
             tag,
             started: Instant::now(),
+            foreground_delays_ms: Vec::new(),
             frames: Vec::new(),
             scroll_events: 0,
             refresh_requested: false,
@@ -632,7 +654,9 @@ fn start_step(
     if let Some(pending) = &mut driver.borrow_mut().pending {
         if !pending.step.expected.directory_frame {
             pending.step.expected.generation = Some(match operation.as_str() {
-                "idle" => current.generation.max(1),
+                // The first load of a newly created tab may start after
+                // Windows finishes checking the path for credentials.
+                "idle" | "new_tab" => current.generation.max(1),
                 "open" | "navigate" | "back" | "forward" | "up"
                     if current.generation == old.generation =>
                 {
@@ -649,12 +673,19 @@ fn start_step(
 }
 
 fn schedule(driver: Rc<RefCell<Driver>>, tabs: Entity<ExplorerTabs>, window: &Window, cx: &App) {
+    let start = driver
+        .borrow()
+        .pending
+        .as_ref()
+        .filter(|p| p.foreground_delays_ms.is_empty())
+        .map_or_else(Instant::now, |p| p.started);
+    let due = start + Duration::from_millis(10);
     window
         .spawn(cx, async move |cx| {
             cx.background_executor()
-                .timer(Duration::from_millis(10))
+                .timer(due.saturating_duration_since(Instant::now()))
                 .await;
-            let _ = cx.update(|window, cx| tick(driver, tabs, window, cx));
+            let _ = cx.update(|window, cx| tick(driver, tabs, window, cx, due));
         })
         .detach();
 }
@@ -664,6 +695,7 @@ fn tick(
     tabs: Entity<ExplorerTabs>,
     window: &mut Window,
     cx: &mut App,
+    due: Instant,
 ) {
     if driver.borrow().finished {
         return;
@@ -682,6 +714,27 @@ fn tick(
                 completed = true;
                 break;
             }
+        }
+    }
+    let delay = due.elapsed();
+    if let Some(p) = driver.borrow_mut().pending.as_mut() {
+        p.foreground_delays_ms.push(delay.as_secs_f64() * 1000.);
+        if delay >= Duration::from_millis(100) {
+            let severity = match delay.as_millis() {
+                2000.. => "critical",
+                500.. => "severe",
+                _ => "slow",
+            };
+            let snapshot = adapter::snapshot(&tabs, cx, false);
+            eprintln!(
+                "foreground {severity} {delay:?} operation={} rows={} selected={} loading={} searching={} renderer={:?}",
+                p.step.operation,
+                snapshot.entries,
+                snapshot.selected.len(),
+                snapshot.loading,
+                snapshot.searching,
+                p.frames.last().map(|f| f.renderer_submission)
+            );
         }
     }
     if completed {
@@ -775,6 +828,7 @@ fn sample(pending: &Pending) -> Sample {
         .iter()
         .position(|frame| frame.submitted_at >= pending.started);
     Sample {
+        foreground_delays_ms: pending.foreground_delays_ms.clone(),
         action_to_rows_ms: pending
             .rows_ready_at
             .map(|ready| ready.duration_since(pending.started).as_secs_f64() * 1000.),

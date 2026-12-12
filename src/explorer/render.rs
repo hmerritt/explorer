@@ -5679,7 +5679,11 @@ fn add_entry_middle_click(
             if let Some(path) = this
                 .handle_entry_middle_click(&entry, SelectionModifiers::from_gpui(event.modifiers))
             {
-                cx.emit(ExplorerViewEvent::OpenDirectoryInNewTab(path));
+                this.open_archive_targets(
+                    vec![(path, super::archive_fs::is_archive_entry(&entry))],
+                    true,
+                    cx,
+                );
             }
             cx.stop_propagation();
             cx.notify();
@@ -7448,7 +7452,7 @@ fn add_header_sort_click(
     cell.on_click(move |_: &ClickEvent, _, cx| {
         let _ = entity.update(cx, |this, cx| {
             this.close_context_menu();
-            let sort = this.sort_entries_from_header(column);
+            let sort = this.sort_header(column, Some(cx));
             this.persist_view_sort(sort, cx);
             cx.notify();
         });
@@ -9055,8 +9059,9 @@ mod tests {
                         };
                         crate::explorer::entry::FileEntry::test(&name, false, Some(1), None)
                     })
-                    .collect();
-                view.entries = view.all_entries.clone();
+                    .collect::<Vec<_>>()
+                    .into();
+                view.entries = view.all_entries.to_vec();
                 view.invalidate_visible_entries();
                 cx.notify();
             })
@@ -10140,7 +10145,7 @@ mod tests {
         cx.update(|_, app| {
             view.update(app, |view, cx| {
                 view.entries = vec![FileEntry::from_path(path.clone()).unwrap()];
-                view.all_entries = view.entries.clone();
+                view.all_entries = view.entries.clone().into();
                 view.read_error = None;
                 view.git_entry_status = Some(super::super::git_status::GitEntryStatusSnapshot {
                     directory: temp.path().to_path_buf(),

@@ -40,7 +40,7 @@ pub(crate) fn snapshot(tabs: &Entity<ExplorerTabs>, cx: &App, validate_sort: boo
     UiSnapshot {
         path: view.path.clone(),
         generation: view.directory_load_generation,
-        loading: view.loading_path.is_some(),
+        loading: view.loading_path.is_some() || view.listing_task.is_some(),
         entries: view.entries.len(),
         selected: view.selection.selected_indices.iter().copied().collect(),
         tab,
@@ -113,6 +113,22 @@ pub(crate) fn apply(
                 view.extend_selection_to_index(9);
             }
             "select_all" => view.handle_select_all(&SelectAll, window, cx),
+            "pending_delete" => {
+                // Exercise the actual optimistic deletion path without ever
+                // submitting the shared fixture files to the OS trash.
+                let paths = view.selected_paths();
+                let _ = view.mark_pending_deletions(&paths);
+            }
+            "stalled_worker" => {
+                let wait = cx
+                    .background_executor()
+                    .timer(std::time::Duration::from_secs(5));
+                view.pending_drop_task = Some(cx.spawn(async move |this, cx| {
+                    wait.await;
+                    let _ = this.update(cx, |view, _| view.pending_drop_task = None);
+                }));
+                view.handle_move_down(&MoveDown, window, cx);
+            }
             "image_viewer" => {
                 let entry = view.entries.first().ok_or("viewer fixture has no entry")?;
                 crate::image_viewer::open_image_window(entry.path.clone(), cx)?;
@@ -125,7 +141,7 @@ pub(crate) fn apply(
                     "size" => FileSortColumn::Size,
                     _ => return Err("unknown sort column".into()),
                 };
-                view.sort_entries_from_header(column);
+                view.sort_header(column, Some(cx));
             }
             _ => return Err(format!("unknown UI operation {kind}")),
         }

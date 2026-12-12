@@ -11,6 +11,8 @@ pub struct Sample {
     pub cpu_frame_work_ms: Vec<f64>,
     pub renderer_submission_ms: Vec<f64>,
     pub submission_intervals_ms: Vec<f64>,
+    #[serde(default)]
+    pub foreground_delays_ms: Vec<f64>,
     pub input_events: usize,
 }
 
@@ -27,6 +29,10 @@ pub struct WorkerResult {
 pub struct Distribution {
     pub count: usize,
     pub median_ms: Option<f64>,
+    #[serde(default)]
+    pub p99_ms: Option<f64>,
+    #[serde(default)]
+    pub max_ms: Option<f64>,
     pub p95_ms: Option<f64>,
 }
 
@@ -51,6 +57,8 @@ pub fn distribution(values: impl IntoIterator<Item = f64>) -> Distribution {
         } else {
             Some(values[values.len() / 2])
         },
+        p99_ms: percentile(0.99),
+        max_ms: values.last().copied(),
         p95_ms: percentile(0.95),
     }
 }
@@ -60,6 +68,8 @@ pub struct Case {
     pub samples: Vec<Sample>,
     pub errors: Vec<String>,
     pub skipped: Option<String>,
+    #[serde(default)]
+    pub foreground_delay: Distribution,
     pub action_to_submission: Distribution,
     #[serde(default)]
     pub action_to_rows: Distribution,
@@ -72,6 +82,11 @@ pub struct Case {
 
 impl Case {
     pub fn summarize(&mut self) {
+        self.foreground_delay = distribution(
+            self.samples
+                .iter()
+                .flat_map(|s| s.foreground_delays_ms.iter().copied()),
+        );
         self.action_to_submission =
             distribution(self.samples.iter().map(|s| s.action_to_submission_ms));
         self.action_to_rows = distribution(self.samples.iter().filter_map(|s| s.action_to_rows_ms));
@@ -152,6 +167,19 @@ impl Report {
                 number(case.submission_intervals.p95_ms),
                 status.replace('|', "\\|").replace('\n', " ")
             ));
+        }
+        markdown.push_str("\n## Foreground scheduling delay\n\nTime past a 10 ms timer deadline during measured steps. Short runs provide few observations.\n\n| Scenario | Probes | p95 ms | p99 ms | Max ms |\n|---|---:|---:|---:|---:|\n");
+        for (id, case) in &self.cases {
+            let d = &case.foreground_delay;
+            if d.count > 0 {
+                markdown.push_str(&format!(
+                    "| {id} | {} | {} | {} | {} |\n",
+                    d.count,
+                    number(d.p95_ms),
+                    number(d.p99_ms),
+                    number(d.max_ms)
+                ));
+            }
         }
         if self
             .cases
@@ -373,6 +401,8 @@ mod tests {
         let d = distribution([4., 1., 3., 2., f64::NAN, -1., f64::INFINITY]);
         assert_eq!(d.count, 4);
         assert_eq!(d.median_ms, Some(2.5));
+        assert_eq!(d.p99_ms, Some(4.));
+        assert_eq!(d.max_ms, Some(4.));
         assert_eq!(d.p95_ms, Some(4.));
         assert_eq!(distribution([3., 1., 2.]).median_ms, Some(2.));
         assert_eq!(distribution([1.]).median_ms, Some(1.));

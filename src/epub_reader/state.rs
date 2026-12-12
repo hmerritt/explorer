@@ -243,16 +243,29 @@ struct ReaderState {
 
 impl Global for ReaderState {}
 
-pub(super) fn initialize(cx: &mut App) {
-    if cx.has_global::<ReaderState>() {
-        return;
-    }
+pub(super) fn needs_load(cx: &App) -> bool {
+    !cx.has_global::<ReaderState>()
+}
+
+pub(super) fn load_store() -> (Option<PathBuf>, Store) {
     let path = if cfg!(test) {
         None
     } else {
         crate::settings::config_dir().map(|path| path.join("epub-reader-state.json"))
     };
     let store = path.as_deref().map(Store::load).unwrap_or_default();
+    (path, store)
+}
+
+#[cfg(test)]
+pub(super) fn initialize(cx: &mut App) {
+    install_store(cx, load_store());
+}
+
+pub(super) fn install_store(cx: &mut App, (path, store): (Option<PathBuf>, Store)) {
+    if !needs_load(cx) {
+        return;
+    }
     cx.set_global(ReaderState {
         store,
         path,

@@ -938,7 +938,7 @@ impl ExplorerView {
 
         self.entry_click_sequence = None;
 
-        if crate::explorer::archive_fs::is_supported_archive_file(&entry.path) {
+        if super::archive_fs::is_archive_entry(entry) {
             Some(match directory_open_mode {
                 DirectoryOpenMode::CurrentTab => EntryAction::OpenArchive(entry.path.clone()),
                 DirectoryOpenMode::NewTab => EntryAction::OpenArchiveInNewTab(entry.path.clone()),
@@ -1023,14 +1023,8 @@ impl ExplorerView {
             return None;
         }
 
-        let target = if crate::explorer::archive_fs::is_supported_archive_file(&entry.path) {
-            match crate::explorer::archive_fs::mount(&entry.path) {
-                Ok(root) => root,
-                Err(error) => {
-                    self.set_error_notice(error);
-                    return None;
-                }
-            }
+        let target = if super::archive_fs::is_archive_entry(entry) {
+            entry.path.clone()
         } else {
             directory_new_tab_target(entry)?
         };
@@ -1089,7 +1083,7 @@ impl ExplorerView {
             return None;
         }
 
-        if crate::explorer::archive_fs::is_supported_archive_file(&entry.path) {
+        if super::archive_fs::is_archive_entry(&entry) {
             Some(match directory_open_mode {
                 DirectoryOpenMode::CurrentTab => EntryAction::OpenArchive(entry.path),
                 DirectoryOpenMode::NewTab => EntryAction::OpenArchiveInNewTab(entry.path),
@@ -1143,16 +1137,69 @@ impl ExplorerView {
             EntryAction::OpenDirectoryInNewTab(path) => {
                 cx.emit(ExplorerViewEvent::OpenDirectoryInNewTab(path));
             }
-            EntryAction::OpenArchive(path) => match crate::explorer::archive_fs::mount(&path) {
-                Ok(root) => self.navigate_to_directory_with_watcher(root, HistoryMode::Record, cx),
-                Err(error) => self.set_error_notice(error),
-            },
-            EntryAction::OpenArchiveInNewTab(path) => {
-                match crate::explorer::archive_fs::mount(&path) {
-                    Ok(root) => cx.emit(ExplorerViewEvent::OpenDirectoryInNewTab(root)),
-                    Err(error) => self.set_error_notice(error),
-                }
+            EntryAction::OpenArchive(path) => {
+                self.open_archive_targets(vec![(path, true)], false, cx)
             }
+            EntryAction::OpenArchiveInNewTab(path) => {
+                self.open_archive_targets(vec![(path, true)], true, cx)
+            }
+        }
+    }
+
+    pub(super) fn open_archive_targets(
+        &mut self,
+        targets: Vec<(PathBuf, bool)>,
+        new_tab: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if targets.iter().all(|(_, archive)| !archive) {
+            for (path, _) in targets {
+                cx.emit(ExplorerViewEvent::OpenDirectoryInNewTab(path));
+            }
+            return;
+        }
+        let revision = self.clipboard_target_revision;
+        let task = cx.spawn(async move |this, cx| {
+            let results = cx
+                .background_executor()
+                .spawn(async move {
+                    targets
+                        .into_iter()
+                        .map(|(path, archive)| {
+                            if archive {
+                                super::archive_fs::mount(&path)
+                            } else {
+                                Ok(path)
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if !new_tab {
+                    view.archive_open_task = None;
+                }
+                if !new_tab && revision != view.clipboard_target_revision {
+                    return;
+                }
+                for result in results {
+                    match result {
+                        Ok(root) if new_tab => {
+                            cx.emit(ExplorerViewEvent::OpenDirectoryInNewTab(root))
+                        }
+                        Ok(root) => {
+                            view.navigate_to_directory_with_watcher(root, HistoryMode::Record, cx)
+                        }
+                        Err(error) => view.set_error_notice(error),
+                    }
+                }
+                cx.notify();
+            });
+        });
+        if new_tab {
+            task.detach();
+        } else {
+            self.archive_open_task = Some(task);
         }
     }
 

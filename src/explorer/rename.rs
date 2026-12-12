@@ -917,6 +917,9 @@ impl ExplorerView {
     }
 
     pub(super) fn can_start_selected_rename(&self) -> bool {
+        if self.rename_pending || self.undo_pending {
+            return false;
+        }
         if self.is_trash_view() {
             return false;
         }
@@ -1235,14 +1238,7 @@ impl ExplorerView {
 
     fn commit_active_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.close_text_context_menu(ActiveTextInput::Rename);
-        let will_change_filesystem = self
-            .active_rename
-            .as_ref()
-            .is_some_and(|rename| rename.target_file_name() != rename.original_name);
         let committed = self.apply_active_rename_commit_with_context(cx);
-        if committed && will_change_filesystem {
-            self.emit_filesystem_changed(cx);
-        }
         if !committed {
             self.refocus_rename_input(window);
             cx.notify();
@@ -1252,14 +1248,7 @@ impl ExplorerView {
 
     pub(super) fn finish_active_rename_on_focus_out(&mut self, cx: &mut Context<Self>) {
         self.close_text_context_menu(ActiveTextInput::Rename);
-        let will_change_filesystem = self
-            .active_rename
-            .as_ref()
-            .is_some_and(|rename| rename.target_file_name() != rename.original_name);
-        let committed = self.apply_active_rename_commit_or_cancel_with_context(cx);
-        if committed && will_change_filesystem {
-            self.emit_filesystem_changed(cx);
-        }
+        self.apply_active_rename_commit_or_cancel_with_context(cx);
     }
 
     #[cfg(test)]
@@ -1316,98 +1305,78 @@ impl ExplorerView {
         let original_path = rename.original_path.clone();
         let target_path = original_path.with_file_name(&target_name);
 
-        if super::remote_fs::is_remote(&original_path) {
-            let Some(cx) = cx else {
-                return false;
-            };
-            self.rename_focus_out = None;
-            self.active_rename = None;
-            cx.spawn(async move |this, cx| {
-                let result = cx
-                    .background_executor()
-                    .spawn(async move { super::remote_fs::rename(&original_path, &target_name) })
-                    .await;
-                let _ = this.update(cx, |view, cx| {
-                    match result {
-                        Ok(path) => {
-                            view.reload_async_with_options(
-                                super::view::ReloadMode {
-                                    cache_policy:
-                                        super::remote_directory_cache::DirectoryLoadPolicy::Fresh,
-                                    preserve_selection: true,
-                                    rebuild_sidebar: false,
-                                    preserve_context_menu: false,
-                                },
-                                vec![path],
-                                true,
-                                false,
-                                false,
-                                cx,
-                            );
-                            view.emit_filesystem_changed(cx);
-                        }
-                        Err(error) => view.set_error_notice(error),
-                    }
-                    cx.notify();
-                });
-            })
-            .detach();
-            return true;
+        if self.rename_pending {
+            return false;
         }
-        match rename_path(&original_path, &target_path) {
-            Ok(()) => {
-                self.rename_focus_out = None;
-                self.active_rename = None;
-                self.clear_operation_notice();
-                self.remove_cut_paths(&[original_path]);
-                if let Some(cx) = cx {
-                    if select_target_after_reload {
-                        self.reload_async_with_options(
-                            crate::explorer::view::ReloadMode {
-                                cache_policy: crate::explorer::remote_directory_cache::DirectoryLoadPolicy::Fresh,
-                                preserve_selection: true,
-                                rebuild_sidebar: true,
-                                preserve_context_menu: false,
-                            },
-                            vec![target_path],
-                            true,
-                            false,
-                            false,
-                            cx,
-                        );
-                    } else {
-                        self.reload_async_with_options_preserving_live_selection(
-                            crate::explorer::view::ReloadMode {
-                                cache_policy: crate::explorer::remote_directory_cache::DirectoryLoadPolicy::Fresh,
-                                preserve_selection: true,
-                                rebuild_sidebar: true,
-                                preserve_context_menu: false,
-                            },
-                            Vec::new(),
-                            true,
-                            false,
-                            false,
-                            cx,
-                        );
-                        self.hide_live_entries_during_load = true;
-                    }
-                } else {
+        let Some(cx) = cx else {
+            // Synchronous, context-free views are only constructed in unit tests.
+            return match rename_path(&original_path, &target_path) {
+                Ok(()) => {
+                    self.cancel_active_rename();
+                    self.remove_cut_paths(&[original_path]);
                     self.reload();
                     self.select_single_path(&target_path);
+                    true
                 }
-                true
-            }
-            Err(error) => {
-                let source = original_path
-                    .file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| original_path.display().to_string());
-                self.set_error_notice(format!(
-                    "Could not rename \"{source}\" to \"{target_name}\": {error}"
-                ));
-                false
-            }
-        }
+                Err(error) => {
+                    self.set_error_notice(format!(
+                        "Could not rename \"{}\" to \"{target_name}\": {error}",
+                        rename.original_name
+                    ));
+                    false
+                }
+            };
+        };
+        let revision = self.clipboard_target_revision;
+        let editor = self.active_rename.take();
+        let focus_out = self.rename_focus_out.take();
+        self.rename_pending = true;
+        let old = original_path.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_executor().spawn(async move {
+                if super::remote_fs::is_remote(&old) {
+                    super::remote_fs::rename(&old, &target_name)
+                } else {
+                    rename_path(&old, &target_path).map(|_| target_path)
+                        .map_err(|error| format!("Could not rename \"{}\" to \"{target_name}\": {error}", old.file_name().unwrap_or_default().to_string_lossy()))
+                }
+            }).await;
+            let _ = this.update(cx, |view, cx| {
+                view.rename_pending = false;
+                let current = view.clipboard_target_revision == revision;
+                match result {
+                    Ok(path) => {
+                        view.remove_cut_paths(std::slice::from_ref(&original_path));
+                        if current {
+                            view.clear_operation_notice();
+                            if select_target_after_reload && (view.selection.selected_indices.is_empty() || view.selected_paths() == [original_path]) {
+                                view.reload_with_entry_metadata_resolution_selecting(vec![path], cx);
+                            } else {
+                                view.reload_async_with_options_preserving_live_selection(
+                                    super::view::ReloadMode { cache_policy: super::remote_directory_cache::DirectoryLoadPolicy::Fresh,
+                                        preserve_selection: true, rebuild_sidebar: true, preserve_context_menu: false },
+                                    Vec::new(), true, false, false, cx);
+                                view.hide_live_entries_during_load = !select_target_after_reload;
+                            }
+                        }
+                        view.emit_filesystem_changed(cx);
+                    }
+                    Err(error) if current && select_target_after_reload => {
+                        if view.active_rename.is_none() && view.selected_paths() == [original_path] {
+                            view.active_rename = editor;
+                            view.rename_focus_out = focus_out;
+                            if let Some(focus) = view.active_rename_focus_handle() && let Some(host) = view.hosted_window {
+                                let _ = host.update(cx, |_, window, _| focus.focus(window));
+                            }
+                        }
+                        view.set_error_notice(error);
+                    }
+                    Err(_) => {}
+                }
+                cx.notify();
+            });
+        }).detach();
+        true
     }
 
     fn refocus_rename_input(&self, window: &mut Window) {
@@ -2418,11 +2387,13 @@ mod tests {
                 rename.select_all();
                 rename.replace_text_as_typing(None, "renamed with words");
                 view.handle_rename_commit(&RenameCommit, window, cx);
-                assert!(temp.path().join("renamed with words.txt").exists());
+                assert!(view.rename_pending);
+                assert!(!view.can_start_selected_rename());
                 assert!(view.active_rename.is_none());
             })
         });
         cx.run_until_parked();
+        assert!(temp.path().join("renamed with words.txt").exists());
         cx.update(|_, app| {
             entity.update(app, |view, _| assert_eq!(view.large_icon_rename_tail, 0.0))
         });
@@ -2860,10 +2831,8 @@ mod tests {
 
                 assert!(view.apply_active_rename_commit_with_context(cx));
 
-                assert!(target.exists());
+                assert!(view.rename_pending);
                 assert!(view.active_rename.is_none());
-                assert_eq!(view.loading_path.as_deref(), Some(root.as_path()));
-                assert!(view.directory_load_task.is_some());
             });
         });
         cx.run_until_parked();
@@ -2871,6 +2840,7 @@ mod tests {
         cx.read_entity(&view, |view, _| {
             assert!(view.directory_load_task.is_none());
             assert!(view.loading_path.is_none());
+            assert!(target.exists());
             assert_eq!(selected_names(view), vec!["b.txt"]);
         });
     }

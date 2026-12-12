@@ -283,6 +283,60 @@ impl TransferPanelParts {
     }
 }
 
+#[derive(Default)]
+struct TransferFeed {
+    revision: u64,
+    jobs: Vec<JobSnapshot>,
+    completion: u64,
+}
+#[derive(Default)]
+struct TransferControls(Option<gpui::Task<()>>);
+impl gpui::Global for TransferControls {}
+impl gpui::Global for TransferFeed {}
+
+// Exactly one worker reads manifests and builds progress snapshots per application.
+fn start_transfer_feed(cx: &mut App) {
+    if cx.has_global::<TransferFeed>() {
+        return;
+    }
+    cx.set_global(TransferFeed {
+        completion: remote_transfer::completion_revision(),
+        ..Default::default()
+    });
+    cx.spawn(async move |cx| {
+        loop {
+            let (completion, jobs) = cx
+                .background_executor()
+                .spawn(async {
+                    (
+                        remote_transfer::completion_revision(),
+                        remote_transfer::snapshots(),
+                    )
+                })
+                .await;
+            if cx
+                .update(|cx| {
+                    let feed = cx.global::<TransferFeed>();
+                    if feed.completion != completion || feed.jobs != jobs {
+                        cx.set_global(TransferFeed {
+                            revision: feed.revision.wrapping_add(1),
+                            completion,
+                            jobs,
+                        });
+                    }
+                })
+                .is_err()
+            {
+                break;
+            }
+            cx.background_executor()
+                .timer(TRANSFER_UI_UPDATE_INTERVAL)
+                .await;
+        }
+    })
+    .detach();
+}
+
 impl ExplorerView {
     pub(super) fn request_transfer_panel_expansion(&mut self, cx: &mut Context<Self>) {
         self.remote_transfer_panel_collapsed = false;
@@ -290,44 +344,37 @@ impl ExplorerView {
     }
 
     pub(super) fn start_remote_events(&mut self, cx: &mut Context<Self>) {
-        self.remote_transfer_snapshots = super::remote_transfer::snapshots();
+        start_transfer_feed(cx);
+        let feed = cx.global::<TransferFeed>();
+        let mut revision = feed.revision;
+        let mut completion = feed.completion;
+        self.remote_transfer_snapshots = feed.jobs.clone();
         self.update_transfer_completion_retention(cx);
-        cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(TRANSFER_UI_UPDATE_INTERVAL)
-                    .await;
-                if this
-                    .update(cx, |view, cx| {
-                        let snapshots = super::remote_transfer::snapshots();
-                        view.apply_remote_transfer_snapshots(snapshots, cx);
-                    })
-                    .is_err()
-                {
-                    break;
-                }
+        cx.observe_global::<TransferFeed>(move |view, cx| {
+            let feed = cx.global::<TransferFeed>();
+            if revision == feed.revision {
+                return;
             }
+            revision = feed.revision;
+            let snapshots = feed.jobs.clone();
+            if completion != feed.completion {
+                completion = feed.completion;
+                if !view.complete_pending_transfer_reveal(&snapshots, cx) {
+                    view.reload_with_entry_metadata_resolution(cx);
+                }
+                view.emit_filesystem_changed(cx);
+            }
+            view.apply_remote_transfer_snapshots(snapshots, cx);
         })
         .detach();
 
         cx.spawn(async move |this, cx| {
-            let mut completion = super::remote_transfer::completion_revision();
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(150))
                     .await;
                 if this
                     .update(cx, |view, cx| {
-                        let revision = super::remote_transfer::completion_revision();
-                        if revision != completion {
-                            completion = revision;
-                            let snapshots = super::remote_transfer::snapshots();
-                            if !view.complete_pending_transfer_reveal(&snapshots, cx) {
-                                view.reload_with_entry_metadata_resolution(cx);
-                            }
-                            view.apply_remote_transfer_snapshots(snapshots, cx);
-                            view.emit_filesystem_changed(cx);
-                        }
                         if view.active_dialog_window.is_some() {
                             return;
                         }
@@ -467,7 +514,10 @@ impl ExplorerView {
                 .await;
             let _ = this.update(cx, |view, cx| {
                 view.transfer_completion_cleanup_task = None;
-                let fresh = super::remote_transfer::snapshots();
+                let fresh = cx
+                    .try_global::<TransferFeed>()
+                    .map(|feed| feed.jobs.clone())
+                    .unwrap_or_default();
                 let has_new_completion = fresh.iter().any(|job| {
                     job.auto_dismiss
                         && !view
@@ -492,7 +542,13 @@ impl ExplorerView {
                     .collect::<Vec<_>>();
                 view.remote_transfer_snapshots
                     .retain(|job| !job.auto_dismiss);
-                super::remote_transfer::forget_clean_completions(&completed_server_ids);
+                if !completed_server_ids.is_empty() {
+                    cx.background_executor()
+                        .spawn(async move {
+                            remote_transfer::forget_clean_completions(&completed_server_ids);
+                        })
+                        .detach();
+                }
                 cx.notify();
             });
         }));
@@ -506,15 +562,26 @@ impl ExplorerView {
         cx: &mut Context<Self>,
     ) {
         let sftp = cx.global::<SettingsState>().value.sftp;
-        match super::remote_transfer::enqueue(paths, destination, move_sources, sftp) {
-            Ok(_) => {
-                self.cancel_transfer_completion_cleanup();
-                self.request_transfer_panel_expansion(cx);
-                self.clear_operation_notice();
-            }
-            Err(error) => self.set_error_notice(error),
-        }
-        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(
+                    async move { remote_transfer::enqueue(paths, destination, move_sources, sftp) },
+                )
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                match result {
+                    Ok(_) => {
+                        view.cancel_transfer_completion_cleanup();
+                        view.request_transfer_panel_expansion(cx);
+                        view.clear_operation_notice();
+                    }
+                    Err(error) => view.set_error_notice(error),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(super) fn cancel_pending_transfer_reveal(&mut self) {
@@ -532,7 +599,7 @@ impl ExplorerView {
         let paths = row
             .output_paths
             .iter()
-            .filter(|path| path.parent() == Some(directory.as_path()) && path.is_file())
+            .filter(|path| path.parent() == Some(directory.as_path()))
             .cloned()
             .collect();
         Some((RevealTarget { directory, paths }, row.status.is_active()))
@@ -581,7 +648,7 @@ impl ExplorerView {
         }
         let paths = paths
             .iter()
-            .filter(|path| path.parent() == Some(self.path.as_path()) && path.is_file())
+            .filter(|path| path.parent() == Some(self.path.as_path()))
             .cloned()
             .collect::<Vec<_>>();
         if !paths.is_empty() {
@@ -736,13 +803,19 @@ impl ExplorerView {
             .try_global::<SettingsState>()
             .map(|settings| settings.value.sftp)
             .unwrap_or_default();
-        remote_transfer::control(id, action, sftp);
-        if action == "dismiss" {
-            self.remote_transfer_snapshots.retain(|job| job.id != id);
-        }
-        let snapshots = remote_transfer::snapshots();
-        self.apply_remote_transfer_snapshots(snapshots, cx);
-        cx.notify();
+        // Order rapid pause/resume/discard requests even when the previous
+        // command is waiting for a manifest write.
+        let previous = cx
+            .has_global::<TransferControls>()
+            .then(|| cx.remove_global::<TransferControls>())
+            .and_then(|state| state.0);
+        let task = cx.background_executor().spawn(async move {
+            if let Some(previous) = previous {
+                previous.await;
+            }
+            remote_transfer::control(id, action, sftp);
+        });
+        cx.set_global(TransferControls(Some(task)));
     }
 
     pub(super) fn render_transfers(&mut self, cx: &mut Context<Self>) -> AnyElement {

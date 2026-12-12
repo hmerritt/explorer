@@ -37,11 +37,11 @@ use crate::explorer::{
     },
     entry::FileEntry,
     navigation::EntryAction,
-    rename::ActiveTextInput,
     recursive_search::{
         RecursiveSearchCache, RecursiveSearchOutput, RecursiveSearchProgress,
         RecursiveSearchProgressSnapshot, recursive_search_entries,
     },
+    rename::ActiveTextInput,
     sorting::sort_entries,
     text_input::{
         EDITABLE_TEXT_SELECTION_BACKGROUND, EditableTextEditKind, EditableTextState,
@@ -181,6 +181,18 @@ impl ExplorerView {
         &self.search.content
     }
 
+    // Until a recursive query is long enough to run, display the ordinary
+    // directory, even though the search field contains the first character.
+    pub(super) fn listing_query(&self) -> &str {
+        if self.recursive_search_is_enabled()
+            && !recursive_search_query_is_ready(self.search_query())
+        {
+            ""
+        } else {
+            self.search_query()
+        }
+    }
+
     pub(super) fn search_is_active(&self) -> bool {
         !self.search.content.is_empty()
     }
@@ -225,6 +237,7 @@ impl ExplorerView {
         format!("Search {folder}")
     }
 
+    #[cfg(test)]
     pub(super) fn set_search_query(&mut self, query: String) {
         let selected_paths = self.selected_paths();
         self.search.content = query;
@@ -233,6 +246,7 @@ impl ExplorerView {
         self.search.selection_reversed = false;
         self.search.marked_range = None;
         self.search.reset_history();
+        self.listing_task = None;
         self.cancel_recursive_search();
         self.apply_search_filter_preserving_selection(&selected_paths);
         self.scroll_to_top();
@@ -246,16 +260,18 @@ impl ExplorerView {
         cx: &mut Context<Self>,
     ) {
         self.set_recursive_search_enabled(recursive, cx);
-        self.set_search_query(query);
+        self.search.content = query;
         self.refresh_search_filter(cx);
         cx.notify();
     }
 
+    #[cfg(test)]
     pub(super) fn clear_search(&mut self) {
         self.set_search_query(String::new());
     }
 
     pub(super) fn reset_search_for_navigation(&mut self) {
+        self.listing_task = None;
         self.search.content.clear();
         self.search.selected_range = 0..0;
         self.search.selection_reversed = false;
@@ -300,7 +316,7 @@ impl ExplorerView {
     fn restore_normal_entries_preserving_selection(&mut self, selected_paths: &[PathBuf]) {
         self.search.recursive_results_active = false;
         self.recursive_file_sort_override = None;
-        self.entries = self.all_entries.clone();
+        self.entries = self.all_entries.to_vec();
         self.invalidate_visible_entries();
         sort_entries(&mut self.entries, self.file_sort);
         self.apply_trash_location_sort();
@@ -325,11 +341,10 @@ impl ExplorerView {
             self.refresh_search_filter(cx);
             return;
         }
-        let selected_paths = self.selected_paths();
         self.search.recursive_enabled = !self.search.recursive_enabled;
         self.search.recursive_generation = self.search.recursive_generation.wrapping_add(1);
         self.search.recursive_cache = None;
-        self.refresh_search_filter_with_selection(&selected_paths, cx);
+        self.refresh_search_rows(cx);
     }
 
     fn set_recursive_search_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
@@ -343,24 +358,22 @@ impl ExplorerView {
             return;
         }
 
-        let selected_paths = self.selected_paths();
         self.search.recursive_enabled = enabled;
         self.search.recursive_generation = self.search.recursive_generation.wrapping_add(1);
         self.search.recursive_cache = None;
-        self.refresh_search_filter_with_selection(&selected_paths, cx);
+        self.refresh_search_rows(cx);
     }
 
     pub(super) fn refresh_search_after_external_change(&mut self, cx: &mut Context<Self>) -> bool {
-        let previous_entries = self.entries.clone();
+        let previous_entries = self.visible_entries_revision;
         let previous_selection = self.selection.clone();
         let previous_recursive_status = self.search.recursive_status;
         let previous_recursive_results_active = self.search.recursive_results_active;
         let previous_recursive_file_sort_override = self.recursive_file_sort_override;
 
-        let selected_paths = self.selected_paths();
-        self.refresh_search_filter_with_selection(&selected_paths, cx);
+        self.refresh_search_rows(cx);
 
-        self.entries != previous_entries
+        self.visible_entries_revision != previous_entries
             || self.selection != previous_selection
             || self.search.recursive_status != previous_recursive_status
             || self.search.recursive_results_active != previous_recursive_results_active
@@ -462,7 +475,8 @@ impl ExplorerView {
             cx.notify();
             return;
         }
-        self.clear_search();
+        self.reset_search_for_navigation();
+        self.refresh_search_filter(cx);
         self.finish_search_edit();
         self.focus_explorer(window);
         cx.stop_propagation();
@@ -819,30 +833,33 @@ impl ExplorerView {
     }
 
     fn refresh_search_filter(&mut self, cx: &mut Context<Self>) {
-        let selected_paths = self.selected_paths();
-        self.refresh_search_filter_with_selection(&selected_paths, cx);
+        self.refresh_search_rows(cx);
         self.scroll_to_top();
     }
 
-    fn refresh_search_filter_with_selection(
-        &mut self,
-        selected_paths: &[PathBuf],
-        cx: &mut Context<Self>,
-    ) {
+    fn refresh_search_rows(&mut self, cx: &mut Context<Self>) {
+        self.listing_task = None;
         if self.is_sidebar_group_view() {
             self.cancel_recursive_search();
-            self.rebuild_sidebar_group_entries(selected_paths);
+            self.rebuild_sidebar_group_entries(&self.selected_paths());
             return;
         }
-        if self.search.recursive_enabled {
-            if !recursive_search_query_is_ready(&self.search.content) {
-                self.reset_recursive_search_below_minimum(selected_paths);
-                return;
-            };
+        if self.search.recursive_enabled && recursive_search_query_is_ready(&self.search.content) {
             self.schedule_recursive_search(cx);
-        } else {
-            self.cancel_recursive_search();
-            self.apply_search_filter_preserving_selection(selected_paths);
+            return;
+        }
+        self.cancel_recursive_search();
+        self.search.recursive_results_active = false;
+        self.recursive_file_sort_override = None;
+        // A large listing uses the selection at completion. Avoid copying
+        // the entire selection here on every keystroke.
+        if !self.schedule_listing(cx) {
+            let selected_paths = self.selected_paths();
+            if self.search.recursive_enabled {
+                self.reset_recursive_search_below_minimum(&selected_paths);
+            } else {
+                self.apply_search_filter_preserving_selection(&selected_paths);
+            }
         }
     }
 
@@ -1181,7 +1198,7 @@ mod tests {
         navigation::HistoryMode,
         test_support::{TempDir, test_view_entity, test_view_with_entries},
     };
-    use gpui::{ClipboardItem, Keystroke, TestAppContext};
+    use gpui::{AppContext, ClipboardItem, Keystroke, TestAppContext};
     use std::fs;
 
     fn names(entries: &[FileEntry]) -> Vec<&str> {
@@ -1343,6 +1360,35 @@ mod tests {
         assert!(recursive_search_query_is_ready("ab"));
         assert!(!recursive_search_query_is_ready("文"));
         assert!(recursive_search_query_is_ready("文件"));
+    }
+
+    #[gpui::test]
+    fn large_search_edits_keep_only_the_latest_listing(cx: &mut TestAppContext) {
+        let (_temp, view, cx) = test_view_entity(cx, &["first"]);
+        cx.update(|_, app| {
+            view.update(app, |v, cx| {
+                v.entries = (0..10_000)
+                    .map(|i| FileEntry::test(&format!("file-{i}"), false, None, None))
+                    .collect();
+                v.all_entries = v.entries.clone().into();
+                v.search.recursive_enabled = false;
+                v.search.content = "file-15".into();
+                v.refresh_search_filter(cx);
+                assert!(v.listing_task.is_some());
+                v.search.recursive_enabled = true;
+                v.search.content = "z".into();
+                v.refresh_search_filter(cx);
+                assert!(v.listing_task.is_some());
+                v.select_single_index(42);
+            });
+        });
+        cx.run_until_parked();
+        cx.read_entity(&view, |v, _| {
+            assert!(v.listing_task.is_none());
+            assert_eq!(v.search_query(), "z");
+            assert_eq!(v.entries.len(), 10_000);
+            assert_eq!(v.selected_paths(), [std::path::PathBuf::from("file-42")]);
+        });
     }
 
     #[test]

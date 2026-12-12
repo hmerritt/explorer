@@ -1,10 +1,56 @@
-use std::{cmp::Ordering, ffi::OsStr};
+use std::cmp::Ordering;
 
 use crate::explorer::entry::FileEntry;
 use crate::settings::{FileSortColumn, FileSortSettings, SortDirection};
 
 pub(super) fn sort_entries(entries: &mut [FileEntry], sort: FileSortSettings) {
-    entries.sort_by(|a, b| compare_entries(a, b, sort));
+    if entries.len() < 64 {
+        entries.sort_by(|a, b| compare_entries(a, b, sort));
+        return;
+    }
+    let names: Vec<_> = entries.iter().map(|entry| name_key(&entry.name)).collect();
+    let types = (sort.column == FileSortColumn::Type).then(|| {
+        entries
+            .iter()
+            .map(|entry| name_key(&entry.type_label()))
+            .collect::<Vec<_>>()
+    });
+    let mut order: Vec<_> = (0..entries.len()).collect();
+    order.sort_by(|&i, &j| {
+        let (a, b) = (&entries[i], &entries[j]);
+        b.sorts_as_directory()
+            .cmp(&a.sorts_as_directory())
+            .then_with(|| {
+                let name = || compare_keys(&names[i], &names[j]);
+                match sort.column {
+                    FileSortColumn::Name => compare_with_direction(name(), sort.direction),
+                    FileSortColumn::DateModified => {
+                        compare_optional_values(a.modified, b.modified, sort.direction)
+                            .then_with(name)
+                    }
+                    FileSortColumn::Size => {
+                        compare_optional_values(a.size, b.size, sort.direction).then_with(name)
+                    }
+                    FileSortColumn::Type => {
+                        let keys = types.as_ref().unwrap();
+                        compare_with_direction(compare_keys(&keys[i], &keys[j]), sort.direction)
+                            .then_with(name)
+                    }
+                }
+            })
+    });
+    // Invert the permutation so every swap puts one entry in its final slot.
+    let mut destinations = vec![0; entries.len()];
+    for (to, from) in order.into_iter().enumerate() {
+        destinations[from] = to;
+    }
+    for i in 0..entries.len() {
+        while destinations[i] != i {
+            let to = destinations[i];
+            entries.swap(i, to);
+            destinations.swap(i, to);
+        }
+    }
 }
 
 #[cfg(feature = "benchmarks")]
@@ -65,27 +111,29 @@ fn compare_with_direction(ordering: Ordering, direction: SortDirection) -> Order
     }
 }
 
-#[cfg(target_os = "windows")]
-fn compare_names(a: &str, b: &str) -> Ordering {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::UI::Shell::StrCmpLogicalW;
-
-    let a = OsStr::new(a)
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect::<Vec<_>>();
-    let b = OsStr::new(b)
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect::<Vec<_>>();
-    let result = unsafe { StrCmpLogicalW(a.as_ptr(), b.as_ptr()) };
-
-    result.cmp(&0)
+#[cfg(windows)]
+fn name_key(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(windows)]
+fn compare_keys(a: &[u16], b: &[u16]) -> Ordering {
+    // SAFETY: name_key always appends a terminating NUL.
+    unsafe { windows_sys::Win32::UI::Shell::StrCmpLogicalW(a.as_ptr(), b.as_ptr()) }.cmp(&0)
+}
+
+#[cfg(not(windows))]
+fn name_key(s: &str) -> (Vec<NaturalPart>, String) {
+    (natural_key(s), s.to_owned())
+}
+
+#[cfg(not(windows))]
+fn compare_keys(a: &(Vec<NaturalPart>, String), b: &(Vec<NaturalPart>, String)) -> Ordering {
+    a.cmp(b)
+}
+
 fn compare_names(a: &str, b: &str) -> Ordering {
-    natural_key(a).cmp(&natural_key(b)).then_with(|| a.cmp(b))
+    compare_keys(&name_key(a), &name_key(b))
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -145,6 +193,35 @@ mod tests {
             .iter()
             .map(|entry| entry.name.as_str())
             .collect::<Vec<_>>()
+    }
+
+    #[test]
+    fn cached_keys_match_reference_comparator() {
+        let entries: Vec<_> = (0..500)
+            .rev()
+            .map(|i| {
+                FileEntry::test(
+                    &format!("a{}-{}.{}", i % 37, i % 9, i % 5),
+                    i % 7 == 0,
+                    Some(i % 11),
+                    None,
+                )
+            })
+            .collect();
+        for column in [
+            FileSortColumn::Name,
+            FileSortColumn::Type,
+            FileSortColumn::Size,
+            FileSortColumn::DateModified,
+        ] {
+            for direction in [SortDirection::Ascending, SortDirection::Descending] {
+                let mut expected = entries.clone();
+                let mut actual = entries.clone();
+                expected.sort_by(|a, b| compare_entries(a, b, sort(column, direction)));
+                sort_entries(&mut actual, sort(column, direction));
+                assert_eq!(actual, expected);
+            }
+        }
     }
 
     #[test]

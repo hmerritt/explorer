@@ -773,6 +773,30 @@ impl ExplorerTabs {
         self.tabs.iter().find(|tab| tab.id == self.active_tab)
     }
 
+    pub(crate) fn log_foreground_stall(&self, cx: &App) {
+        if let Some(tab) = self.active_tab() {
+            let entity = tab.active_view();
+            let v = entity.read(cx);
+            eprintln!(
+                "  tabs={} rows={} selected={} loading={} listing={} search={} folder_sizes={} archive={} rename={} undo={} preparing={} operation={} downloading={} server_jobs={}",
+                self.tabs.len(),
+                v.entries.len(),
+                v.selection.selected_indices.len(),
+                v.loading_path.is_some(),
+                v.listing_task.is_some(),
+                v.recursive_search_is_working(),
+                v.folder_size_task.is_some(),
+                v.archive_open_task.is_some(),
+                v.rename_pending,
+                v.undo_pending,
+                v.pending_drop_task.is_some(),
+                v.has_background_operation(),
+                v.has_active_downloads(),
+                v.remote_transfer_snapshots.len()
+            );
+        }
+    }
+
     pub(crate) fn active_path(&self, cx: &App) -> Option<PathBuf> {
         self.active_tab()
             .map(|tab| tab.active_view().read(cx).path().to_path_buf())
@@ -786,7 +810,7 @@ impl ExplorerTabs {
     }
 
     fn add_new_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let path = cx.global::<SettingsState>().startup_path();
+        let path = crate::settings::tab_startup_path(cx);
         self.add_foreground_tab(path, window, cx);
     }
 
@@ -1047,7 +1071,7 @@ impl ExplorerTabs {
         }
 
         if closes_only_split {
-            let path = cx.global::<SettingsState>().startup_path();
+            let path = crate::settings::tab_startup_path(cx);
             self.add_foreground_tab(path, window, cx);
         } else if self.active_tab == id {
             if let Some(next_active) = active_id_after_close_from_removed(&self.tabs, index) {
@@ -1352,7 +1376,7 @@ impl ExplorerTabs {
             return false;
         }
 
-        let path = cx.global::<SettingsState>().startup_path();
+        let path = crate::settings::tab_startup_path(cx);
         let focus_handle = cx.focus_handle();
         let pane = self.create_pane(path, focus_handle, window, cx);
         debug_assert_eq!(pane.id, inserted_pane);

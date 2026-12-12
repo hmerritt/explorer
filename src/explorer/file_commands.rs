@@ -1,6 +1,6 @@
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     fs, io,
     path::{Path, PathBuf},
     sync::{
@@ -600,12 +600,7 @@ impl ExplorerView {
         self.pending_drop_task = Some(task);
     }
 
-    fn paste_clipboard_image(
-        &mut self,
-        image: Image,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn paste_clipboard_image(&mut self, image: Image, window: &mut Window, cx: &mut Context<Self>) {
         if super::remote_fs::is_remote(&self.path) {
             self.set_error_notice(
                 "Paste the image into a local folder, then copy that file to the server.",
@@ -634,7 +629,9 @@ impl ExplorerView {
             return;
         }
         self.paste_materialized_file(
-            move |directory| create_clipboard_materialization_in_directory(directory, &materialization),
+            move |directory| {
+                create_clipboard_materialization_in_directory(directory, &materialization)
+            },
             window,
             cx,
         );
@@ -656,7 +653,10 @@ impl ExplorerView {
         let target_revision = self.clipboard_target_revision;
         let focus = window.focused(cx);
         cx.spawn_in(window, async move |this, cx| {
-            let result = cx.background_executor().spawn(async move { write(&directory) }).await;
+            let result = cx
+                .background_executor()
+                .spawn(async move { write(&directory) })
+                .await;
             let _ = this.update_in(cx, |view, window, cx| {
                 if view.clipboard_target_revision == target_revision
                     && window.is_window_active()
@@ -668,7 +668,8 @@ impl ExplorerView {
                     view.emit_filesystem_changed(cx);
                 }
             });
-        }).detach();
+        })
+        .detach();
     }
 
     fn finish_materialized_paste(
@@ -732,10 +733,20 @@ impl ExplorerView {
         if paths.is_empty() {
             return;
         }
-        self.handle_prepared_file_command_result_and_open_dialog(
-            prepare_compress_paths(&paths),
-            cx,
-        );
+        if self.pending_drop_task.is_some() || self.has_active_mutating_operation() {
+            return;
+        }
+        self.pending_drop_task = Some(cx.spawn(async move |this, cx| {
+            let prepared = cx
+                .background_executor()
+                .spawn(async move { prepare_compress_paths(&paths) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.pending_drop_task = None;
+                view.handle_prepared_file_command_result_and_open_dialog(prepared, cx);
+                cx.notify();
+            });
+        }));
     }
 
     pub(super) fn trash_selected_paths(&mut self, cx: &mut Context<Self>) {
@@ -748,11 +759,11 @@ impl ExplorerView {
         {
             return;
         }
-        if self.has_active_mutating_operation() {
-            self.set_error_notice("Another file operation is already running.".to_owned());
+        if self.pending_trash_task.is_some() {
             return;
         }
-        if self.pending_trash_task.is_some() {
+        if self.has_active_mutating_operation() {
+            self.set_error_notice("Another file operation is already running.".to_owned());
             return;
         }
 
@@ -816,28 +827,82 @@ impl ExplorerView {
         self.pending_trash = None;
     }
 
-    fn start_trash_operation(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
-        debug_assert!(!paths.is_empty());
-        debug_assert!(self.pending_trash_task.is_none());
-
-        let selection_after_delete = self.selection_after_removing_paths(&paths);
-        let operation_path = self.path.clone();
-        self.pending_deleted_paths = paths.clone();
-        self.filter_pending_deleted_entries();
-        if let Some(path) = selection_after_delete.as_ref() {
-            self.restore_selection_from_paths(std::slice::from_ref(path));
-            self.reveal_selection_after_delete();
-        } else {
+    pub(super) fn mark_pending_deletions(&mut self, paths: &[PathBuf]) -> Option<PathBuf> {
+        // Select All already supplies the paths in display order. Confirm
+        // identity as well as length because the listing may have changed
+        // while confirmation was open. Reuse the rows' path allocations.
+        if !paths.is_empty()
+            && self.entries.len() == paths.len()
+            && self
+                .entries
+                .iter()
+                .zip(paths)
+                .all(|(entry, path)| entry.path.as_os_str() == path.as_os_str())
+        {
+            self.pending_deleted_paths = std::mem::take(&mut self.entries)
+                .into_iter()
+                .map(|entry| entry.path)
+                .collect();
+            self.invalidate_visible_entries();
             self.clear_selection();
+            return None;
         }
+        self.pending_deleted_paths = paths.to_vec();
+        let deleted: std::collections::HashSet<_> = paths.iter().collect();
+        let mut first = None;
+        let mut kept = 0;
+        self.entries.retain(|entry| {
+            if deleted.contains(&entry.path) {
+                first.get_or_insert(kept);
+                false
+            } else {
+                kept += 1;
+                true
+            }
+        });
+        if let Some(index) = first {
+            self.invalidate_visible_entries();
+            if kept > 0 {
+                let row = index.min(kept - 1);
+                self.restore_selection_from_paths(&[self.entries[row].path.clone()]);
+                self.reveal_selection_after_delete();
+                return Some(self.entries[row].path.clone());
+            }
+        }
+        self.clear_selection();
+        None
+    }
+
+    fn start_trash_operation(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        self.start_delete_operation(paths, run_trash_operation, cx);
+    }
+
+    fn start_delete_operation(
+        &mut self,
+        paths: Vec<PathBuf>,
+        operation: fn(&[PathBuf]) -> Result<Option<FileOperationUndo>, String>,
+        cx: &mut Context<Self>,
+    ) {
+        if paths.is_empty() || self.pending_trash_task.is_some() {
+            return;
+        }
+
+        if self.has_active_mutating_operation() || self.pending_drop_task.is_some() {
+            self.set_error_notice("Another file operation is already running.".to_owned());
+            return;
+        }
+        let operation_path = self.path.clone();
+        let selection_after_delete = self.mark_pending_deletions(&paths);
         self.clear_operation_notice();
         cx.notify();
 
-        let paths_for_operation = paths.clone();
         let task = cx.spawn(async move |this, cx| {
-            let result: Result<Option<FileOperationUndo>, String> = cx
+            let (paths, result) = cx
                 .background_executor()
-                .spawn(async move { run_trash_operation(paths_for_operation) })
+                .spawn(async move {
+                    let result = operation(&paths);
+                    (paths, result)
+                })
                 .await;
 
             let _ = this.update(cx, move |explorer, cx| {
@@ -866,23 +931,28 @@ impl ExplorerView {
 
         match result {
             Ok(trash_undo) => {
-                let (completed_paths, failures) = match &trash_undo {
+                let failures = match &trash_undo {
                     Some(FileOperationUndo::Trash(TrashUndo::Native {
                         original_paths,
                         failures,
                         ..
-                    })) => (original_paths.clone(), failures.clone()),
-                    _ => (paths.clone(), Vec::new()),
+                    })) => {
+                        self.remove_cut_paths(original_paths);
+                        failures.join("\n")
+                    }
+                    _ => {
+                        self.remove_cut_paths(&paths);
+                        String::new()
+                    }
                 };
                 self.push_file_operation_undo(trash_undo);
-                self.remove_cut_paths(&completed_paths);
                 if self.path == operation_path {
                     self.reload_after_successful_delete(selection_after_delete, cx);
                 }
                 if failures.is_empty() {
                     self.clear_operation_notice();
                 } else {
-                    self.set_error_notice(failures.join("\n"));
+                    self.set_error_notice(failures);
                 }
                 self.emit_filesystem_changed(cx);
             }
@@ -935,19 +1005,11 @@ impl ExplorerView {
             return;
         }
 
-        let selection_after_delete = self.selection_after_removing_paths(&pending.paths);
-        match remove_paths_permanently(&pending.paths) {
-            Ok(()) => {
-                self.remove_cut_paths(&pending.paths);
-                self.reload_after_successful_delete(selection_after_delete, cx);
-                self.clear_operation_notice();
-                self.emit_filesystem_changed(cx);
-            }
-            Err(error) => {
-                self.set_error_notice(error);
-                self.reload_with_entry_metadata_resolution(cx);
-            }
-        }
+        self.start_delete_operation(
+            pending.paths,
+            |paths| remove_paths_permanently(paths).map(|()| None),
+            cx,
+        );
     }
 
     pub(super) fn cancel_pending_permanent_delete(&mut self) {
@@ -969,16 +1031,8 @@ impl ExplorerView {
             return;
         }
 
-        let selection_after_delete = self.selection_after_removing_paths(&paths);
         let operation_path = self.path.clone();
-        self.pending_deleted_paths = paths.clone();
-        self.filter_pending_deleted_entries();
-        if let Some(path) = selection_after_delete.as_ref() {
-            self.restore_selection_from_paths(std::slice::from_ref(path));
-            self.reveal_selection_after_delete();
-        } else {
-            self.clear_selection();
-        }
+        let selection_after_delete = self.mark_pending_deletions(&paths);
 
         let cancel = Arc::new(AtomicBool::new(false));
         let progress = RemoteDeleteProgress {
@@ -996,9 +1050,9 @@ impl ExplorerView {
         self.open_remote_delete_operation_window(cx);
         cx.notify();
 
-        let (progress_tx, progress_rx) = mpsc::channel();
+        let progress_rx = Arc::new(std::sync::Mutex::new(None));
+        let progress_tx = progress_rx.clone();
         let finished = Arc::new(AtomicBool::new(false));
-        let paths_for_operation = paths.clone();
         let task = cx.spawn({
             let cancel = cancel.clone();
             let finished = finished.clone();
@@ -1008,14 +1062,14 @@ impl ExplorerView {
                     let finished = finished.clone();
                     async move {
                         let result = remove_remote_paths_permanently_with_progress(
-                            &paths_for_operation,
+                            &paths,
                             &cancel,
                             |progress| {
-                                let _ = progress_tx.send(progress);
+                                *progress_tx.lock().unwrap() = Some(progress);
                             },
                         );
                         finished.store(true, Ordering::Relaxed);
-                        result
+                        (paths, result)
                     }
                 });
 
@@ -1026,7 +1080,7 @@ impl ExplorerView {
                     Self::drain_remote_delete_progress(&this, cx, &progress_rx);
                 }
 
-                let result = operation_task.await;
+                let (paths, result) = operation_task.await;
                 Self::drain_remote_delete_progress(&this, cx, &progress_rx);
                 let _ = this.update(cx, |explorer, cx| {
                     explorer.complete_remote_delete_operation(
@@ -1049,12 +1103,9 @@ impl ExplorerView {
     fn drain_remote_delete_progress(
         this: &gpui::WeakEntity<Self>,
         cx: &mut gpui::AsyncApp,
-        progress_rx: &mpsc::Receiver<RemoteDeleteProgress>,
+        progress_rx: &std::sync::Mutex<Option<RemoteDeleteProgress>>,
     ) {
-        let mut latest = None;
-        while let Ok(progress) = progress_rx.try_recv() {
-            latest = Some(progress);
-        }
+        let latest = progress_rx.try_lock().ok().and_then(|mut slot| slot.take());
 
         if let Some(progress) = latest {
             let _ = this.update(cx, |explorer, cx| {
@@ -1132,21 +1183,39 @@ impl ExplorerView {
         };
 
         if cleanup_source {
-            match remove_existing_paths_permanently(source_paths) {
-                Ok(removed_any) => {
-                    self.remove_cut_paths(source_paths);
-                    self.reload_with_entry_metadata_resolution(cx);
-                    self.clear_selection();
-                    self.clear_operation_notice();
-                    if removed_any || operation == ExternalPathDragOperation::Move {
-                        self.emit_filesystem_changed(cx);
+            let origin = self.path.clone();
+            let paths = source_paths.to_vec();
+            self.pending_source_cleanup += 1;
+            cx.spawn(async move |this, cx| {
+                let (paths, result) = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let result = remove_existing_paths_permanently(&paths);
+                        (paths, result)
+                    })
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    view.pending_source_cleanup -= 1;
+                    if view.path == origin {
+                        view.reload_with_entry_metadata_resolution(cx);
+                        if result.is_ok() {
+                            view.clear_selection();
+                            view.clear_operation_notice();
+                        }
                     }
-                }
-                Err(error) => {
-                    self.set_error_notice(error);
-                    self.reload_with_entry_metadata_resolution(cx);
-                }
-            }
+                    match result {
+                        Ok(removed_any) => {
+                            view.remove_cut_paths(&paths);
+                            if removed_any || operation == ExternalPathDragOperation::Move {
+                                view.emit_filesystem_changed(cx);
+                            }
+                        }
+                        Err(error) => view.set_error_notice(error),
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
         } else {
             self.refresh_with_entry_metadata_resolution(cx);
             self.clear_operation_notice();
@@ -1200,7 +1269,10 @@ impl ExplorerView {
     }
 
     pub(super) fn remove_cut_paths(&mut self, paths: &[PathBuf]) {
-        let paths = paths.iter().collect::<BTreeSet<_>>();
+        if self.cut_paths.is_empty() {
+            return;
+        }
+        let paths = paths.iter().collect::<std::collections::HashSet<_>>();
         self.cut_paths.retain(|path| !paths.contains(path));
     }
 
@@ -1314,7 +1386,8 @@ impl ExplorerView {
             diagnostics.mark_progress_dialog_visible();
         }
 
-        let (progress_tx, progress_rx) = mpsc::channel();
+        let progress_rx = Arc::new(std::sync::Mutex::new(None));
+        let progress_tx = progress_rx.clone();
         let finished = Arc::new(AtomicBool::new(false));
         let task = cx.spawn({
             let cancel = cancel.clone();
@@ -1331,7 +1404,7 @@ impl ExplorerView {
                             cancel,
                             terminate,
                             |progress| {
-                                let _ = progress_tx.send(progress);
+                                *progress_tx.lock().unwrap() = Some(progress);
                             },
                         );
                         finished.store(true, Ordering::Relaxed);
@@ -1364,12 +1437,9 @@ impl ExplorerView {
     fn drain_file_operation_progress(
         this: &gpui::WeakEntity<Self>,
         cx: &mut gpui::AsyncApp,
-        progress_rx: &mpsc::Receiver<crate::explorer::filesystem::FileOperationProgress>,
+        progress_rx: &std::sync::Mutex<Option<crate::explorer::filesystem::FileOperationProgress>>,
     ) {
-        let mut latest = None;
-        while let Ok(progress) = progress_rx.try_recv() {
-            latest = Some(progress);
-        }
+        let latest = progress_rx.try_lock().ok().and_then(|mut slot| slot.take());
 
         if let Some(progress) = latest {
             let _ = this.update(cx, |explorer, cx| {
@@ -1478,65 +1548,103 @@ impl ExplorerView {
     }
 
     pub(super) fn undo_file_operation(&mut self, cx: &mut Context<Self>) {
-        if self.has_background_operation() {
+        if self.has_background_operation() || self.pending_drop_task.is_some() {
             return;
         }
-        if let Some(FileOperationUndo::Trash(TrashUndo::Native {
-            ids,
-            original_paths,
-            ..
-        })) = self.file_operation_undo_stack.last().cloned()
-        {
-            self.undo_bin_delete(ids, original_paths, cx);
-            return;
-        }
-        if let Some(FileOperationUndo::Recovery(undo)) =
-            self.file_operation_undo_stack.last().cloned()
-        {
-            self.undo_bin_recovery(undo, cx);
-            return;
-        }
-        let Some(undo) = self.file_operation_undo_stack.last().cloned() else {
-            return;
-        };
-
-        match self.apply_file_operation_undo(undo) {
-            Ok(selection) => {
-                if let Some(applied) = self.file_operation_undo_stack.pop() {
-                    cleanup_file_operation_undo(applied);
-                }
-                self.clear_operation_notice();
-                self.reload_with_entry_metadata_resolution(cx);
-                match selection {
-                    UndoSelection::Clear => self.clear_selection(),
-                    UndoSelection::Paths(paths) => self.restore_selection_from_paths(&paths),
-                }
-                self.emit_filesystem_changed(cx);
+        match self.file_operation_undo_stack.last() {
+            Some(FileOperationUndo::Trash(TrashUndo::Native {
+                ids,
+                original_paths,
+                ..
+            })) => {
+                self.undo_bin_delete(ids.clone(), original_paths.clone(), cx);
+                return;
             }
-            Err(error) => {
-                self.reload_with_entry_metadata_resolution(cx);
-                self.set_error_notice(error);
+            Some(FileOperationUndo::Recovery(undo)) => {
+                self.undo_bin_recovery(undo.clone(), cx);
+                return;
             }
+            None => return,
+            _ => {}
         }
+        // Transfer ownership, including the backups, until the worker finishes.
+        let undo = self.file_operation_undo_stack.pop().unwrap();
+        let verify = self.copy_verify.unwrap_or(true);
+        let origin = self.path.clone();
+        self.undo_pending = true;
+        cx.spawn(async move |this, cx| {
+            let (result, undo) = cx
+                .background_executor()
+                .spawn(async move {
+                    let result = execute_undo(&undo, verify);
+                    (result, undo)
+                })
+                .await;
+            let result_failed = result.is_err();
+            let mut retained = Some(undo);
+            let _ = this.update(cx, |view, cx| {
+                view.undo_pending = false;
+                match result {
+                    Ok(selection) => {
+                        if let UndoSelection::Paths(paths) = &selection {
+                            view.remove_cut_paths(paths);
+                        }
+                        if view.path == origin {
+                            view.clear_operation_notice();
+                            match selection {
+                                UndoSelection::Clear => {
+                                    view.clear_selection();
+                                    view.reload_with_entry_metadata_resolution(cx);
+                                }
+                                UndoSelection::Paths(paths) => {
+                                    view.reload_with_entry_metadata_resolution_selecting(paths, cx)
+                                }
+                            }
+                        }
+                        view.emit_filesystem_changed(cx);
+                    }
+                    Err(error) => {
+                        view.push_file_operation_undo(retained.take());
+                        if view.path == origin {
+                            view.reload_with_entry_metadata_resolution(cx);
+                        }
+                        view.set_error_notice(error);
+                    }
+                }
+                cx.notify();
+            });
+            if let Some(undo) = retained
+                && result_failed
+            {
+                cleanup_file_operation_undo(undo);
+            }
+        })
+        .detach();
     }
 
+    #[cfg(test)]
     fn apply_file_operation_undo(
         &mut self,
         undo: FileOperationUndo,
     ) -> Result<UndoSelection, String> {
-        match undo {
-            FileOperationUndo::Copy { undo } => {
-                undo_copied_paths(&undo)?;
-                Ok(UndoSelection::Clear)
-            }
-            FileOperationUndo::Move { paths } => {
-                let restored_paths = undo_moved_paths(&paths, self.copy_verify.unwrap_or(true))?;
-                self.remove_cut_paths(&restored_paths);
-                Ok(UndoSelection::Paths(restored_paths))
-            }
-            FileOperationUndo::Trash(trash) => undo_trash_paths(trash).map(UndoSelection::Paths),
-            FileOperationUndo::Recovery(_) => unreachable!("recovery undo runs in the background"),
+        let selection = execute_undo(&undo, self.copy_verify.unwrap_or(true))?;
+        if let UndoSelection::Paths(paths) = &selection {
+            self.remove_cut_paths(paths);
         }
+        Ok(selection)
+    }
+}
+
+fn execute_undo(undo: &FileOperationUndo, verify: bool) -> Result<UndoSelection, String> {
+    match undo {
+        FileOperationUndo::Copy { undo } => undo_copied_paths(undo).map(|_| UndoSelection::Clear),
+        FileOperationUndo::Move { paths } => {
+            undo_moved_paths(paths, verify).map(UndoSelection::Paths)
+        }
+        FileOperationUndo::Trash(trash) => {
+            undo_trash_paths(trash.clone()).map(UndoSelection::Paths)
+        }
+        FileOperationUndo::Recovery(_) => unreachable!("recovery undo runs separately"),
     }
 }
 
@@ -1553,7 +1661,21 @@ impl Drop for ExplorerView {
 
 fn cleanup_file_operation_undo(undo: FileOperationUndo) {
     if let FileOperationUndo::Copy { undo } = undo {
-        cleanup_copy_undo_backups(&undo);
+        if undo.replaced_files.is_empty() {
+            return;
+        }
+        static CLEANUP: std::sync::OnceLock<mpsc::Sender<FileOperationCopyUndo>> =
+            std::sync::OnceLock::new();
+        let queue = CLEANUP.get_or_init(|| {
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                for expired in rx {
+                    cleanup_copy_undo_backups(&expired);
+                }
+            });
+            tx
+        });
+        let _ = queue.send(undo);
     }
 }
 
@@ -1733,8 +1855,8 @@ fn preflight_move_undo(paths: &[FileOperationMove]) -> Result<(), String> {
     Ok(())
 }
 
-fn run_trash_operation(paths: Vec<PathBuf>) -> Result<Option<FileOperationUndo>, String> {
-    let outcome = super::trash::trash_paths_batch(&paths)?;
+fn run_trash_operation(paths: &[PathBuf]) -> Result<Option<FileOperationUndo>, String> {
+    let outcome = super::trash::trash_paths_batch(paths)?;
     if outcome.paths.is_empty() && !outcome.failures.is_empty() {
         return Err(outcome.failures.join("\n"));
     }
@@ -2529,11 +2651,44 @@ mod tests {
                 view.confirm_pending_permanent_delete(cx);
                 assert!(view.pending_permanent_delete.is_none());
                 assert!(view.operation_notice.is_none());
-                assert!(!view.entry_is_cut(&file));
+                assert!(view.has_active_mutating_operation());
+                assert!(file.exists());
             });
         });
-
+        cx.run_until_parked();
+        cx.read_entity(&view, |v, _| {
+            assert!(!v.entry_is_cut(&file));
+            assert!(!v.has_active_mutating_operation());
+        });
         assert!(!file.exists());
+    }
+
+    #[gpui::test]
+    fn permanent_delete_failure_restores_survivors_and_allows_retry(cx: &mut TestAppContext) {
+        let temp = TempDir::new();
+        let file = temp.path().join("survivor");
+        let missing = temp.path().join("missing");
+        fs::write(&file, b"data").unwrap();
+        let (view, cx) = test_view_entity_at_path(cx, temp.path().to_owned());
+        cx.update(|_, app| {
+            view.update(app, |view, cx| {
+                view.pending_permanent_delete = Some(PendingPermanentDelete {
+                    paths: vec![file.clone(), missing],
+                });
+                view.confirm_pending_permanent_delete(cx);
+                assert!(view.has_active_mutating_operation());
+                assert!(view.entries.is_empty());
+            })
+        });
+        cx.run_until_parked();
+        cx.read_entity(&view, |v, _| {
+            assert!(!v.has_active_mutating_operation());
+            assert!(v.pending_deleted_paths.is_empty());
+            assert!(v.operation_notice.is_some());
+            assert_eq!(v.selected_paths(), [file.clone()]);
+            assert!(v.file_operation_undo_stack.is_empty());
+        });
+        assert_eq!(fs::read(file).unwrap(), b"data");
     }
 
     #[gpui::test]
@@ -2800,10 +2955,15 @@ mod tests {
                 );
 
                 assert!(view.operation_notice.is_none());
-                assert!(!view.entry_is_cut(&file));
+                assert!(view.has_active_mutating_operation());
+                assert!(file.exists());
             });
         });
-
+        cx.run_until_parked();
+        cx.read_entity(&view, |v, _| {
+            assert!(!v.entry_is_cut(&file));
+            assert!(!v.has_active_mutating_operation());
+        });
         assert!(!file.exists());
     }
 
@@ -3210,6 +3370,43 @@ mod tests {
     }
 
     #[gpui::test]
+    fn pending_undo_is_exclusive_and_does_not_consume_the_next_record(cx: &mut TestAppContext) {
+        let temp = TempDir::new();
+        let files: Vec<_> = (0..128)
+            .map(|i| temp.path().join(format!("copy-{i}")))
+            .collect();
+        for path in &files {
+            fs::write(path, b"copied").unwrap();
+        }
+        let (view, cx) = test_view_entity_at_path(cx, temp.path().to_owned());
+        cx.update(|_, app| {
+            view.update(app, |view, cx| {
+                for group in files.chunks(64) {
+                    view.push_file_operation_undo(Some(FileOperationUndo::Copy {
+                        undo: FileOperationCopyUndo {
+                            created_files: group.to_vec(),
+                            ..Default::default()
+                        },
+                    }));
+                }
+                view.undo_file_operation(cx);
+                view.undo_file_operation(cx);
+                assert!(view.undo_pending);
+                assert_eq!(view.file_operation_undo_stack.len(), 1);
+            })
+        });
+        cx.run_until_parked();
+        assert!(files[..64].iter().all(|p| p.exists()));
+        assert!(files[64..].iter().all(|p| !p.exists()));
+        cx.update(|_, app| {
+            view.update(app, |view, _| {
+                assert!(!view.undo_pending);
+                assert_eq!(view.file_operation_undo_stack.len(), 1);
+            })
+        });
+    }
+
+    #[gpui::test]
     fn undo_action_noops_empty_stack_and_reports_unsupported(cx: &mut TestAppContext) {
         let temp = TempDir::new();
         let (view, cx) = test_view_entity_at_path(cx, temp.path().to_path_buf());
@@ -3226,6 +3423,13 @@ mod tests {
                     }));
                 view.handle_undo_file_operation(&crate::explorer::UndoFileOperation, window, cx);
 
+                assert!(view.undo_pending);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|_, app| {
+            view.update(app, |view, _| {
+                assert!(!view.undo_pending);
                 assert_eq!(
                     view.operation_notice
                         .as_ref()

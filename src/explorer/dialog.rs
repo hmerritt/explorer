@@ -2977,6 +2977,11 @@ mod tests {
                 assert!(view.operation_notice.is_none());
             });
         });
+        cx.run_until_parked();
+        cx.read_entity(&explorer, |view, _| {
+            assert!(view.pending_trash_task.is_none());
+            assert!(view.operation_notice.is_none());
+        });
         assert!(!file.exists());
     }
 

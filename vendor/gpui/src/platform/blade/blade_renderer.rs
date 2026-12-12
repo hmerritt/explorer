@@ -13,7 +13,11 @@ use bytemuck::{Pod, Zeroable};
 use media::core_video::CVMetalTextureCache;
 use std::sync::Arc;
 
-const MAX_FRAME_TIME_MS: u32 = 10000;
+const MAX_FRAME_TIME_MS: u32 = if cfg!(target_os = "linux") {
+    200
+} else {
+    10_000
+};
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -324,7 +328,31 @@ pub struct BladeSurfaceConfig {
 // so that they are shared between windows. E.g. `pipelines`.
 // But that is complicated by the fact that pipelines depend on
 // the format and alpha mode.
-pub struct BladeRenderer {
+pub struct BladeRenderer(Option<Box<BladeResources>>);
+
+impl std::ops::Deref for BladeRenderer {
+    type Target = BladeResources;
+    fn deref(&self) -> &Self::Target {
+        self.0.as_deref().unwrap()
+    }
+}
+impl std::ops::DerefMut for BladeRenderer {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.0.as_deref_mut().unwrap()
+    }
+}
+impl Drop for BladeRenderer {
+    fn drop(&mut self) {
+        // A timed-out fence gives no assurance that any resources can be freed.
+        // Retain this renderer (including its device) until process exit.
+        if self.failed {
+            std::mem::forget(self.0.take());
+        }
+    }
+}
+
+pub struct BladeResources {
+    failed: bool,
     gpu: Arc<gpu::Context>,
     surface: gpu::Surface,
     surface_config: gpu::SurfaceConfig,
@@ -410,7 +438,8 @@ impl BladeRenderer {
             .unwrap()
         };
 
-        Ok(Self {
+        Ok(Self(Some(Box::new(BladeResources {
+            failed: false,
             gpu: Arc::clone(&context.gpu),
             surface,
             surface_config,
@@ -427,14 +456,41 @@ impl BladeRenderer {
             path_intermediate_msaa_texture,
             path_intermediate_msaa_texture_view,
             rendering_parameters,
-        })
+        }))))
     }
+}
 
-    fn wait_for_gpu(&mut self) {
+fn fence_ready(failed: &mut bool, wait: impl FnOnce(u32) -> bool) -> bool {
+    if !*failed {
+        *failed = !wait(MAX_FRAME_TIME_MS);
+    }
+    !*failed
+}
+
+#[test]
+fn timeout_is_terminal_even_on_destroy() {
+    let mut failed = false;
+    assert!(!fence_ready(&mut failed, |timeout| {
+        assert!(timeout > 0);
+        false
+    }));
+    assert!(!fence_ready(&mut failed, |_| panic!(
+        "retried a stalled fence"
+    )));
+}
+
+impl BladeResources {
+    fn wait_for_gpu(&mut self) -> bool {
+        if self.failed {
+            return false;
+        }
         if let Some(last_sp) = self.last_sync_point.take()
-            && !self.gpu.wait_for(&last_sp, MAX_FRAME_TIME_MS)
+            && !fence_ready(&mut self.failed, |timeout| {
+                self.gpu.wait_for(&last_sp, timeout)
+            })
         {
-            log::error!("GPU hung");
+            self.last_sync_point = Some(last_sp);
+            log::error!("GPU fence timed out after {MAX_FRAME_TIME_MS}ms, disabling renderer");
             #[cfg(target_os = "linux")]
             if self.gpu.device_information().driver_name == "radv" {
                 log::error!(
@@ -448,8 +504,9 @@ impl BladeRenderer {
                 "your device information is: {:?}",
                 self.gpu.device_information()
             );
-            while !self.gpu.wait_for(&last_sp, MAX_FRAME_TIME_MS) {}
+            return false;
         }
+        true
     }
 
     pub fn update_drawable_size(&mut self, size: Size<DevicePixels>) {
@@ -475,7 +532,9 @@ impl BladeRenderer {
         };
 
         if always_resize || gpu_size != self.surface_config.size {
-            self.wait_for_gpu();
+            if !self.wait_for_gpu() {
+                return;
+            }
             self.surface_config.size = gpu_size;
             self.gpu
                 .reconfigure_surface(&mut self.surface, self.surface_config);
@@ -513,7 +572,9 @@ impl BladeRenderer {
 
     pub fn update_transparency(&mut self, transparent: bool) {
         if transparent != self.surface_config.transparent {
-            self.wait_for_gpu();
+            if !self.wait_for_gpu() {
+                return;
+            }
             self.surface_config.transparent = transparent;
             self.gpu
                 .reconfigure_surface(&mut self.surface, self.surface_config);
@@ -622,7 +683,9 @@ impl BladeRenderer {
     }
 
     pub fn destroy(&mut self) {
-        self.wait_for_gpu();
+        if !self.wait_for_gpu() {
+            return;
+        }
         self.atlas.destroy();
         self.gpu.destroy_sampler(self.atlas_sampler);
         self.instance_belt.destroy(&self.gpu);
@@ -641,6 +704,9 @@ impl BladeRenderer {
     }
 
     pub fn draw(&mut self, scene: &Scene) {
+        if self.failed {
+            return;
+        }
         self.command_encoder.start();
         self.atlas.before_frame(&mut self.command_encoder);
 
@@ -913,6 +979,7 @@ impl BladeRenderer {
         self.instance_belt.flush(&sync_point);
         self.atlas.after_frame(&sync_point);
 
+        // The latest submission covers all earlier work on this queue.
         self.wait_for_gpu();
         self.last_sync_point = Some(sync_point);
     }

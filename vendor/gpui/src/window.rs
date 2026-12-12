@@ -2392,7 +2392,12 @@ impl Window {
             .benchmark_frame_observer
             .as_ref()
             .map(|_| std::time::Instant::now());
+        static MONITOR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let probe = MONITOR.get_or_init(|| std::env::var_os("EXPLORER_MONITOR_UI").as_deref() == Some(std::ffi::OsStr::new("1"))).then(std::time::Instant::now);
         self.platform_window.draw(&self.rendered_frame.scene);
+        if let Some(start) = probe && start.elapsed() >= std::time::Duration::from_millis(100) {
+            eprintln!("foreground renderer submission={:?}",start.elapsed());
+        }
         #[cfg(feature = "benchmark-support")]
         if let (Some(started), Some(observer)) = (started, &self.benchmark_frame_observer) {
             let submitted_at = std::time::Instant::now();

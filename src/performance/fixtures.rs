@@ -25,6 +25,21 @@ impl Fixtures {
         self.root.join("directory-open")
     }
 
+    pub(super) fn ensure_large(&self) -> Result<(), String> {
+        let dest = self.mixed(100_000);
+        if !dest.is_dir() {
+            let staging = tempfile::tempdir_in(&self.root).map_err(|e| e.to_string())?;
+            create_mixed(staging.path(), 100_000).map_err(|e| e.to_string())?;
+            fs::rename(staging.path().join("mixed-100000"), &dest).or_else(|e| {
+                if dest.is_dir() {
+                    Ok(())
+                } else {
+                    Err(e.to_string())
+                }
+            })?;
+        }
+        Ok(())
+    }
     pub fn ensure(parent: &Path, video: bool) -> Result<Self, String> {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         let root = parent.join(FIXTURE_VERSION);
@@ -189,6 +204,40 @@ fn canonical_fixture_path(path: &Path) -> Result<PathBuf, String> {
     Ok(path)
 }
 
+fn create_mixed(root: &Path, count: usize) -> std::io::Result<()> {
+    let folder = root.join(format!("mixed-{count}"));
+    fs::create_dir(&folder)?;
+    if count == 0 {
+        return Ok(());
+    }
+    let child = folder.join("child");
+    fs::create_dir(&child)?;
+    for i in 0..24 {
+        fs::write(
+            child.join(format!(
+                "{}-{i:03}.txt",
+                if i % 8 == 0 { "needle" } else { "nested" }
+            )),
+            b"nested fixture\n",
+        )?;
+    }
+    for i in 1..count {
+        let name = mixed_name(i);
+        let path = folder.join(name);
+        if i % 17 == 0 {
+            fs::create_dir(&path)?;
+        } else {
+            fs::write(&path, vec![(i % 251) as u8; 32 + i % 2_048])?;
+        }
+        filetime::set_file_mtime(
+            &path,
+            filetime::FileTime::from_unix_time(1_700_000_000 + (i % 173) as i64, 0),
+        )?;
+    }
+    fs::write(folder.join(".hidden.txt"), b"hidden fixture")?;
+    Ok(())
+}
+
 fn create(root: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let small = root.join("directory-open");
     fs::create_dir(&small)?;
@@ -199,36 +248,7 @@ fn create(root: &Path) -> Result<(), Box<dyn std::error::Error>> {
         )?;
     }
     for count in [0, 100, 1_000, 10_000] {
-        let folder = root.join(format!("mixed-{count}"));
-        fs::create_dir(&folder)?;
-        if count == 0 {
-            continue;
-        }
-        let child = folder.join("child");
-        fs::create_dir(&child)?;
-        for i in 0..24 {
-            fs::write(
-                child.join(format!(
-                    "{}-{i:03}.txt",
-                    if i % 8 == 0 { "needle" } else { "nested" }
-                )),
-                b"nested fixture\n",
-            )?;
-        }
-        for i in 1..count {
-            let name = mixed_name(i);
-            let path = folder.join(name);
-            if i % 17 == 0 {
-                fs::create_dir(&path)?;
-            } else {
-                fs::write(&path, vec![(i % 251) as u8; 32 + i % 2_048])?;
-            }
-            filetime::set_file_mtime(
-                &path,
-                filetime::FileTime::from_unix_time(1_700_000_000 + (i % 173) as i64, 0),
-            )?;
-        }
-        fs::write(folder.join(".hidden.txt"), b"hidden fixture")?;
+        create_mixed(root, count)?;
     }
     for folder in ["image", "viewer", "text", "pdf", "epub", "image_thumbnails"] {
         fs::create_dir(root.join(folder))?;

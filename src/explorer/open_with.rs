@@ -159,44 +159,109 @@ struct LinuxDesktopEntryInfo {
     mime_types: Vec<String>,
 }
 
+#[cfg(target_os = "macos")]
+fn mac_menu_item(path: &Path, applications: Vec<MacApplication>) -> ContextMenuItem {
+    let mut children = applications
+        .into_iter()
+        .enumerate()
+        .map(|(index, application)| ContextMenuItem::Action {
+            id: format!("context-menu-entry-open-with-application-{index}"),
+            icon: Some(ContextMenuIcon::NativePathOptional(
+                application.path.clone(),
+            )),
+            label: application.name,
+            command: ContextMenuCommand::OpenWithApplication {
+                target: path.to_path_buf(),
+                application: application.path,
+            },
+            enabled: true,
+        })
+        .collect::<Vec<_>>();
+    if !children.is_empty() {
+        children.push(ContextMenuItem::Separator);
+    }
+    children.push(ContextMenuItem::Action {
+        id: "context-menu-entry-open-with-other".to_owned(),
+        icon: None,
+        label: "Other...".to_owned(),
+        command: ContextMenuCommand::ChooseApplication {
+            path: path.to_path_buf(),
+        },
+        enabled: true,
+    });
+
+    ContextMenuItem::Submenu {
+        id: "context-menu-entry-open-with".to_owned(),
+        icon: Some(ContextMenuIcon::OpenWith),
+        label: "Open with".to_owned(),
+        children,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn mac_menu_target(item: &ContextMenuItem) -> Option<&Path> {
+    let ContextMenuItem::Submenu { id, children, .. } = item else {
+        return None;
+    };
+    if id != "context-menu-entry-open-with" {
+        return None;
+    }
+    match children.last()? {
+        ContextMenuItem::Action {
+            command: ContextMenuCommand::ChooseApplication { path },
+            ..
+        } => Some(path.as_path()),
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl ExplorerView {
+    pub(super) fn resolve_mac_menu_applications(&self, cx: &mut Context<Self>) {
+        let Some(path) = self
+            .context_menu
+            .as_ref()
+            .and_then(|m| m.items.iter().find_map(mac_menu_target))
+            .map(Path::to_owned)
+        else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let source = path.clone();
+            let applications = cx
+                .background_executor()
+                .spawn(async move { mac_compatible_applications(&source) })
+                .await;
+            if applications.is_empty() {
+                return;
+            }
+            let _ = this.update(cx, |view, cx| {
+                let Some(menu) = view.context_menu.as_mut() else {
+                    return;
+                };
+                let Some(index) = menu
+                    .items
+                    .iter()
+                    .position(|item| mac_menu_target(item) == Some(path.as_path()))
+                else {
+                    return;
+                };
+                // Never move the command under a pointer already on Other.
+                if menu.hovered_path.first() == Some(&index) && menu.hovered_path.len() > 1 {
+                    return;
+                }
+                menu.items[index] = mac_menu_item(&path, applications);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+}
+
 pub(super) fn context_menu_item(path: &Path) -> ContextMenuItem {
     #[cfg(target_os = "macos")]
     {
-        let mut children = mac_compatible_applications(path)
-            .into_iter()
-            .enumerate()
-            .map(|(index, application)| ContextMenuItem::Action {
-                id: format!("context-menu-entry-open-with-application-{index}"),
-                icon: Some(ContextMenuIcon::NativePathOptional(
-                    application.path.clone(),
-                )),
-                label: application.name,
-                command: ContextMenuCommand::OpenWithApplication {
-                    target: path.to_path_buf(),
-                    application: application.path,
-                },
-                enabled: true,
-            })
-            .collect::<Vec<_>>();
-        if !children.is_empty() {
-            children.push(ContextMenuItem::Separator);
-        }
-        children.push(ContextMenuItem::Action {
-            id: "context-menu-entry-open-with-other".to_owned(),
-            icon: None,
-            label: "Other...".to_owned(),
-            command: ContextMenuCommand::ChooseApplication {
-                path: path.to_path_buf(),
-            },
-            enabled: true,
-        });
-
-        ContextMenuItem::Submenu {
-            id: "context-menu-entry-open-with".to_owned(),
-            icon: Some(ContextMenuIcon::OpenWith),
-            label: "Open with".to_owned(),
-            children,
-        }
+        mac_menu_item(path, Vec::new())
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -236,8 +301,9 @@ pub(super) fn default_application_for_file(path: &Path) -> Option<DefaultApplica
 #[cfg(target_os = "macos")]
 pub(super) async fn change_default_application_for_file(
     path: &Path,
+    executor: gpui::BackgroundExecutor,
 ) -> io::Result<DefaultAppChangeOutcome> {
-    mac_change_default_application_for_file(path).await
+    mac_change_default_application_for_file(path, executor).await
 }
 
 impl ExplorerView {
@@ -364,26 +430,44 @@ impl ExplorerView {
             return;
         }
 
-        let paths = match paths
-            .into_iter()
-            .map(|path| {
-                if crate::explorer::archive_fs::is_archive_path(&path) {
-                    crate::explorer::archive_fs::materialize_for_open(&path)
-                } else if crate::explorer::portable_devices::is_portable_path(&path) {
-                    crate::explorer::portable_devices::materialize_for_open(&path)
-                } else {
-                    Ok(path)
-                }
-            })
-            .collect::<io::Result<Vec<_>>>()
-        {
-            Ok(paths) => paths,
-            Err(error) => {
-                self.set_error_notice(format!("Could not open the selected file: {error}"));
-                cx.notify();
-                return;
-            }
-        };
+        if paths.iter().any(|path| {
+            super::archive_fs::is_archive_path(path)
+                || super::portable_devices::is_portable_path(path)
+        }) {
+            let revision = self.clipboard_target_revision;
+            self.open_with_task = Some(cx.spawn_in(window, async move |this, cx| {
+                let result = cx
+                    .background_executor()
+                    .spawn(async move {
+                        paths
+                            .into_iter()
+                            .map(|path| {
+                                if super::archive_fs::is_archive_path(&path) {
+                                    super::archive_fs::materialize_for_open(&path)
+                                } else if super::portable_devices::is_portable_path(&path) {
+                                    super::portable_devices::materialize_for_open(&path)
+                                } else {
+                                    Ok(path)
+                                }
+                            })
+                            .collect::<io::Result<Vec<_>>>()
+                    })
+                    .await;
+                let _ = this.update_in(cx, |view, window, cx| {
+                    view.open_with_task = None;
+                    if revision != view.clipboard_target_revision {
+                        return;
+                    }
+                    match result {
+                        Ok(paths) => view.open_files_with_intent(paths, intent, window, cx),
+                        Err(error) => view
+                            .set_error_notice(format!("Could not open the selected file: {error}")),
+                    }
+                    cx.notify();
+                });
+            }));
+            return;
+        }
 
         #[cfg(target_os = "linux")]
         {
@@ -393,7 +477,12 @@ impl ExplorerView {
                 let mut result_path = paths.first().cloned();
                 for path in paths {
                     if intent == OpenFileIntent::Default {
-                        if let Some(url) = super::url_shortcut::desktop_link_url(&path) {
+                        let candidate = path.clone();
+                        if let Some(url) = cx
+                            .background_executor()
+                            .spawn(async move { super::url_shortcut::desktop_link_url(&candidate) })
+                            .await
+                        {
                             let _ = cx.update(|cx| cx.open_url(&url));
                             continue;
                         }
@@ -514,35 +603,28 @@ impl ExplorerView {
         #[cfg(target_os = "macos")]
         {
             let _ = window;
+            let executor = cx.background_executor().clone();
+            let choose = move |path| mac_choose_application_and_open(path, executor.clone());
             match &intent {
                 OpenFileIntent::Default => {
-                    self.open_files_with_mac_dispatch(
-                        paths,
-                        mac_open_default_file,
-                        |path| async move { mac_choose_application_and_open(&path).await },
-                        cx,
-                    );
+                    self.open_files_with_mac_dispatch(paths, mac_open_default_file, choose, cx);
                 }
                 OpenFileIntent::ChooseApplication => {
                     self.open_files_with_mac_dispatch(
                         paths,
                         |_| Ok(MacOpenAction::ChooseApplication),
-                        |path| async move { mac_choose_application_and_open(&path).await },
+                        choose,
                         cx,
                     );
                 }
                 OpenFileIntent::SpecificApplication(application) => {
-                    for path in paths {
-                        let result = mac_open_with_application(&path, application, false)
-                            .and_then(|action| complete_mac_open_action(&path, action, cx));
-                        let completed = result.as_ref().is_ok_and(|outcome| outcome.is_opened());
-                        if self.handle_open_with_result(&path, result) {
-                            refresh_file_type_icons_after_default_app_may_have_changed(&path, cx);
-                        }
-                        if !completed {
-                            break;
-                        }
-                    }
+                    let application = application.clone();
+                    self.open_files_with_mac_dispatch(
+                        paths,
+                        move |path| mac_open_with_application(path, &application, false),
+                        choose,
+                        cx,
+                    );
                 }
             }
         }
@@ -1360,14 +1442,21 @@ struct MacApplicationSelection {
 #[cfg(target_os = "macos")]
 async fn mac_change_default_application_for_file(
     path: &Path,
+    executor: gpui::BackgroundExecutor,
 ) -> io::Result<DefaultAppChangeOutcome> {
     let Some(selection) =
         mac_choose_application(MacApplicationPickerOptions::change_default()).await?
     else {
         return Ok(DefaultAppChangeOutcome::Cancelled);
     };
-    mac_set_default_application_for_file_type(path, &selection.application)?;
-    Ok(DefaultAppChangeOutcome::Changed)
+    let path = path.to_owned();
+    executor
+        .spawn(async move {
+            validate_mac_application(&selection.application)?;
+            mac_set_default_application_for_file_type(&path, &selection.application)?;
+            Ok(DefaultAppChangeOutcome::Changed)
+        })
+        .await
 }
 
 #[cfg(target_os = "macos")]
@@ -1388,15 +1477,23 @@ fn mac_open_default_file(path: &Path) -> io::Result<MacOpenAction> {
 }
 
 #[cfg(target_os = "macos")]
-async fn mac_choose_application_and_open(path: &Path) -> io::Result<MacOpenAction> {
+async fn mac_choose_application_and_open(
+    path: PathBuf,
+    executor: gpui::BackgroundExecutor,
+) -> io::Result<MacOpenAction> {
     let Some(selection) = mac_choose_application(MacApplicationPickerOptions::open_with()).await?
     else {
         return Ok(MacOpenAction::Finished(OpenWithOutcome::Cancelled));
     };
-    if selection.always_open_with {
-        mac_set_default_application_for_file_type(path, &selection.application)?;
-    }
-    mac_open_with_application(path, &selection.application, selection.always_open_with)
+    executor
+        .spawn(async move {
+            validate_mac_application(&selection.application)?;
+            if selection.always_open_with {
+                mac_set_default_application_for_file_type(&path, &selection.application)?;
+            }
+            mac_open_with_application(&path, &selection.application, selection.always_open_with)
+        })
+        .await
 }
 
 #[cfg(target_os = "macos")]
@@ -1519,6 +1616,15 @@ fn mac_open_with_application(
         })();
         let _: () = msg_send![pool, drain];
         result
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn validate_mac_application(application: &Path) -> io::Result<()> {
+    if mac_is_application_bundle(application) {
+        Ok(())
+    } else {
+        Err(io::Error::other("selected item is not an application"))
     }
 }
 
@@ -1724,11 +1830,6 @@ fn mac_begin_choose_application(
                     mac_path_from_url(panel.URL())
                         .ok_or_else(|| io::Error::other("selected application path is unavailable"))
                         .and_then(|application| {
-                            if !mac_is_application_bundle(&application) {
-                                return Err(io::Error::other(
-                                    "selected item is not an application",
-                                ));
-                            }
                             Ok(Some(MacApplicationSelection {
                                 application,
                                 always_open_with: always_open_with_checkbox

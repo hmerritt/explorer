@@ -98,7 +98,9 @@ impl ExplorerView {
         self.apply_view_columns(columns);
         if self.file_sort != sort {
             self.file_sort = sort;
-            self.apply_file_sort_preserving_selection();
+            if !self.schedule_listing(cx) {
+                self.apply_file_sort_preserving_selection();
+            }
         }
         cx.notify();
     }
