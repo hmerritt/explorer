@@ -96,6 +96,14 @@ pub(crate) fn visible_entries() -> Vec<PathBuf> {
         .unwrap_or_default()
 }
 
+pub(crate) fn video_grid_progress(ready: usize, visible: usize) {
+    if let Some(driver) = active()
+        && let Some(pending) = driver.borrow_mut().pending.as_mut()
+    {
+        pending.video_progress = (ready, visible);
+    }
+}
+
 #[derive(Clone, Debug)]
 struct Expected {
     path: PathBuf,
@@ -202,6 +210,9 @@ struct Pending {
     refresh_requested: bool,
     rows_ready_at: Option<Instant>,
     first_icon: Option<Instant>,
+    video_progress: (usize, usize),
+    first_thumbnail: Option<Instant>,
+    half_thumbnails: Option<Instant>,
     icons_ready_at: Option<Instant>,
     first_directory_frame: Option<Instant>,
 }
@@ -390,7 +401,11 @@ fn program(request: &WorkerRequest) -> VecDeque<Step> {
             measured.expected.scroll_direction = Some(flow == "scroll_down");
         }
         "image_thumbnails" | "video_thumbnails" => {
-            let folder = fixture.media(flow);
+            let folder = fixture.media(if flow == "video_thumbnails" {
+                super::fixtures::VIDEO_GRID
+            } else {
+                flow
+            });
             measured = Step::navigate(folder.clone(), 12, true);
             measured.expected.media = Some(flow.into());
             if scenario.cache == "primed" {
@@ -577,6 +592,17 @@ fn submission_callback(driver: Weak<RefCell<Driver>>, image: bool) -> impl FnMut
             return;
         };
         let mut state = driver.borrow_mut();
+        if frame.drew_scene
+            && let Some(pending) = state.pending.as_mut()
+        {
+            let (ready, visible) = std::mem::take(&mut pending.video_progress);
+            if ready > 0 {
+                pending.first_thumbnail.get_or_insert(frame.submitted_at);
+                if ready * 2 >= visible {
+                    pending.half_thumbnails.get_or_insert(frame.submitted_at);
+                }
+            }
+        }
         if let Some(pending) = state
             .pending
             .as_ref()
@@ -713,6 +739,9 @@ fn start_step(
             refresh_requested: false,
             rows_ready_at: None,
             first_icon: None,
+            video_progress: (0, 0),
+            first_thumbnail: None,
+            half_thumbnails: None,
             icons_ready_at: None,
             first_directory_frame: None,
         });
@@ -919,6 +948,14 @@ fn sample(pending: &Pending) -> Sample {
         .iter()
         .position(|frame| frame.submitted_at >= pending.started);
     Sample {
+        first_thumbnail_ms: pending
+            .first_thumbnail
+            .map(|t| t.duration_since(pending.started).as_secs_f64() * 1000.),
+        half_thumbnails_ms: pending
+            .half_thumbnails
+            .map(|t| t.duration_since(pending.started).as_secs_f64() * 1000.),
+        worker_cpu_percent: None,
+        worker_peak_commit_mib: None,
         foreground_delays_ms: pending.foreground_delays_ms.clone(),
         action_to_first_icon_ms: pending
             .first_icon

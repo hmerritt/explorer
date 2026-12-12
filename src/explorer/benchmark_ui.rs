@@ -176,15 +176,17 @@ pub(crate) fn media_ready(
     if kind.ends_with("thumbnails") {
         let visible = crate::performance::ui::visible_entries();
         let mut count = 0;
+        let mut ready = 0;
         for entry in &view.entries {
             if visible.contains(&entry.path) {
-                if !view.benchmark_cached_thumbnail(entry, false, cx)? {
-                    return Ok(false);
-                }
+                ready += usize::from(view.benchmark_cached_thumbnail(entry, false, cx)?);
                 count += 1;
             }
         }
-        return Ok(count > 0);
+        if kind == "video_thumbnails" {
+            crate::performance::ui::video_grid_progress(ready, count);
+        }
+        return Ok(count > 0 && ready == count);
     }
     let Some(preview) = &view.image_hover_preview else {
         return Ok(false);

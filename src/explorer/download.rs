@@ -434,6 +434,38 @@ impl WindowsJob {
             .map_err(|error| format!("Could not track the Windows process tree: {error}"))
     }
 
+    #[cfg(feature = "benchmarks")]
+    pub(crate) fn cpu_and_peak_commit(&self) -> windows::core::Result<(Duration, usize)> {
+        use windows::Win32::System::JobObjects::{
+            JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JobObjectBasicAccountingInformation,
+            QueryInformationJobObject,
+        };
+        let mut times = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        // Both buffers match their respective information classes and live through the calls.
+        unsafe {
+            QueryInformationJobObject(
+                Some(self.handle()),
+                JobObjectBasicAccountingInformation,
+                std::ptr::from_mut(&mut times).cast(),
+                size_of_val(&times) as u32,
+                None,
+            )?;
+            QueryInformationJobObject(
+                Some(self.handle()),
+                JobObjectExtendedLimitInformation,
+                std::ptr::from_mut(&mut limits).cast(),
+                size_of_val(&limits) as u32,
+                None,
+            )?;
+        }
+        let ticks = times.TotalKernelTime + times.TotalUserTime;
+        Ok((
+            Duration::from_nanos(ticks as u64 * 100),
+            limits.PeakJobMemoryUsed,
+        ))
+    }
+
     fn terminate(&self) -> windows::core::Result<()> {
         unsafe { TerminateJobObject(self.handle(), 1) }
     }

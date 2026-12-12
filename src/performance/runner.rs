@@ -327,10 +327,17 @@ fn run(options: Options, scenarios: Vec<Scenario>, suites: Vec<&str>) -> Result<
     let video =
         report.metadata["ffmpeg"] != "unavailable" && report.metadata["ffprobe"] != "unavailable";
     report.save(&root)?;
-    let fixtures = match Fixtures::ensure(
+    let fixtures = Fixtures::ensure(
         &target_dir(),
-        video && (scenarios.iter().any(|s| s.video) || suites.contains(&"video_thumbnails")),
-    ) {
+        video && scenarios.iter().any(|s| s.flow == "hover_video"),
+    )
+    .and_then(|fixtures| {
+        if video && scenarios.iter().any(|s| s.flow == "video_thumbnails") {
+            super::fixtures::ensure_video_grid(&fixtures.root, 12)?;
+        }
+        Ok(fixtures)
+    });
+    let fixtures = match fixtures {
         Ok(fixtures) => fixtures,
         Err(error) => {
             report.cases.insert(
@@ -693,6 +700,10 @@ fn worker(
         thread::sleep(Duration::from_millis(10));
     };
     let completed_at = Instant::now();
+    #[cfg(target_os = "windows")]
+    let resources = (request.scenario.flow == "video_thumbnails")
+        .then(|| job.cpu_and_peak_commit().ok())
+        .flatten();
     // A worker can submit the first rows while FFmpeg is still generating
     // thumbnails. Close its process job before waiting for inherited pipes.
     #[cfg(target_os = "windows")]
@@ -707,6 +718,15 @@ fn worker(
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default();
+    #[cfg(target_os = "windows")]
+    if let (Some((cpu, peak)), Some(sample)) = (resources, &mut result.sample) {
+        let workers = thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1);
+        let elapsed = completed_at.duration_since(started).as_secs_f64();
+        sample.worker_cpu_percent = Some(100. * cpu.as_secs_f64() / elapsed / workers as f64);
+        sample.worker_peak_commit_mib = Some(peak as f64 / 1048576.);
+    }
     if let Some(reason) = timeout {
         result.error = Some(match reason {
             WorkerTimeout::Startup => {

@@ -12,6 +12,7 @@ pub(super) const ICON_TYPES: &[&str] = &[
 ];
 
 pub const FIXTURE_VERSION: &str = "performance-fixtures-v2";
+pub const VIDEO_GRID: &str = "video_thumbnails_mixed_v1";
 pub(super) const SMALL_DIRECTORY_ENTRIES: usize = 16;
 
 #[derive(Clone, Debug)]
@@ -121,12 +122,6 @@ impl Fixtures {
             let video_root = fixture.root.join("video");
             fs::create_dir_all(&video_root).map_err(|e| e.to_string())?;
             fs::copy(&video_path, video_root.join("video.mp4")).map_err(|e| e.to_string())?;
-            let folder = fixture.root.join("video_thumbnails");
-            fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
-            for i in 0..12 {
-                fs::copy(&video_path, folder.join(format!("video-{i:02}.mp4")))
-                    .map_err(|e| e.to_string())?;
-            }
             fs::write(video_root.join(".complete"), FIXTURE_VERSION).map_err(|e| e.to_string())?;
         }
         Ok(fixture)
@@ -211,6 +206,61 @@ impl Fixtures {
         }
         Ok(())
     }
+}
+
+/// Both benchmarks use distinct paths so the thumbnail cache cannot coalesce requests.
+/// Stage the entire directory before publishing it, without a visible marker file.
+pub fn ensure_video_grid(root: &Path, count: usize) -> Result<PathBuf, String> {
+    let folder = root.join(VIDEO_GRID);
+    if folder.is_dir() {
+        if fs::read_dir(&folder).map_err(|e| e.to_string())?.count() != count {
+            return Err(format!(
+                "expected {count} video fixtures in {}",
+                folder.display()
+            ));
+        }
+        return Ok(folder);
+    }
+    let staging = tempfile::tempdir_in(root).map_err(|e| e.to_string())?;
+    let files = staging.path().join("files");
+    fs::create_dir(&files).map_err(|e| e.to_string())?;
+    let formats = [
+        ("mp4", "1280x720", "libx264", "60", "6"),
+        ("mkv", "1920x1080", "mpeg4", "300", "6"),
+        ("ts", "1280x720", "mpeg2video", "30", "6"),
+        ("m2ts", "1280x720", "mpeg2video", "30", "6"),
+        ("mp4", "360x640", "libx264", "90", "6"),
+        ("mp4", "640x360", "mpeg4", "12", "2"),
+    ];
+    for i in 0..count {
+        let (extension, size, codec, gop, duration) = formats[i % formats.len()];
+        let path = files.join(format!("video-{i:02}.{extension}"));
+        if i >= formats.len() {
+            let source = files.join(format!("video-{:02}.{extension}", i % formats.len()));
+            fs::copy(source, path).map_err(|e| e.to_string())?;
+            continue;
+        }
+        let input = format!("testsrc2=size={size}:rate=30");
+        let mut command = Command::new("ffmpeg");
+        command.args([
+            "-v", "error", "-nostdin", "-f", "lavfi", "-i", &input, "-t", duration, "-an", "-c:v",
+            codec, "-threads", "4", "-g", gop,
+        ]);
+        if codec == "libx264" {
+            command.args(["-preset", "veryfast", "-sc_threshold", "0"]);
+        } else {
+            command.args(["-q:v", "8", "-sc_threshold", "0"]);
+        }
+        let output = command.arg(path).output().map_err(|e| e.to_string())?;
+        if !output.status.success() {
+            return Err(format!(
+                "generate {codec} {extension} fixture: {}",
+                String::from_utf8_lossy(&output.stderr)
+            ));
+        }
+    }
+    fs::rename(files, &folder).map_err(|e| e.to_string())?;
+    Ok(folder)
 }
 
 fn canonical_fixture_path(path: &Path) -> Result<PathBuf, String> {

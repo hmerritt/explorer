@@ -11,6 +11,7 @@ use explorer::benchmark_support::{
     load_video_hover_first_frame_for_benchmark, load_video_properties_frames_for_benchmark,
     load_video_thumbnail_batch_for_benchmark, load_video_thumbnail_for_benchmark,
 };
+use explorer::performance::fixtures::ensure_video_grid;
 
 const FIXTURE_VERSION: &str = "video-thumbnails-benchmark-v2";
 const REAL_FOLDER_ENV: &str = "EXPLORER_VIDEO_THUMBNAIL_BENCH_DIR";
@@ -23,6 +24,7 @@ struct VideoFixtures {
     long: PathBuf,
     sparse_keyframes: PathBuf,
     malformed: PathBuf,
+    mixed: Vec<PathBuf>,
 }
 
 fn fixtures() -> &'static VideoFixtures {
@@ -45,7 +47,15 @@ fn fixtures() -> &'static VideoFixtures {
                 .expect("write malformed video fixture");
             fs::write(&marker, FIXTURE_VERSION).expect("write video fixture marker");
         }
+        let mixed = ensure_video_grid(&root, FOLDER_VIDEO_COUNT).expect("create mixed grid");
+        let mut mixed = fs::read_dir(mixed)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect::<Vec<_>>();
+        mixed.sort();
+        assert_eq!(mixed.len(), FOLDER_VIDEO_COUNT);
         VideoFixtures {
+            mixed,
             sub_second: root.join("sub-second.mp4"),
             ordinary: root.join("ordinary.mp4"),
             long: root.join("long.mp4"),
@@ -196,6 +206,19 @@ fn video_thumbnail_benchmarks(criterion: &mut Criterion) {
                 black_box(THUMBNAIL_SIZE),
             );
             assert_eq!(ready, paths.len());
+            black_box(ready)
+        });
+    });
+
+    let mixed = fixture
+        .mixed
+        .iter()
+        .map(PathBuf::as_path)
+        .collect::<Vec<_>>();
+    criterion.bench_function("video_thumbnails/mixed_24_time_to_ready", |bencher| {
+        bencher.iter(|| {
+            let ready = load_video_thumbnail_batch_for_benchmark(black_box(&mixed), THUMBNAIL_SIZE);
+            assert_eq!(ready, mixed.len());
             black_box(ready)
         });
     });

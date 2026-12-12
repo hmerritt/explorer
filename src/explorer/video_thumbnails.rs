@@ -19,12 +19,87 @@ use crate::explorer::video::{ffmpeg_executable_path, ffmpeg_seek_argument};
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 const STATIC_THUMBNAIL_SEEK_SECONDS: f64 = 4.0;
-const STATIC_THUMBNAIL_DECODER_THREADS: u32 = 1;
 const CHILD_POLL_INTERVAL: Duration = Duration::from_millis(4);
 const STDERR_LIMIT: u64 = 64 * 1024;
 const MAX_PPM_DIMENSION: u32 = 16_384;
 const MAX_PPM_FRAME_BYTES: usize = 512 * 1024 * 1024;
 const WINDOWS_COMMAND_LINE_SAFETY_LIMIT: usize = 24 * 1024;
+
+/// Share a bounded CPU budget between independent static FFmpeg processes.
+/// Filtering and encoding only work on one small output frame.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct VideoThumbnailBudget {
+    pub(super) shared: usize,
+    pub(super) total: usize,
+    decoder_threads: usize,
+}
+
+impl VideoThumbnailBudget {
+    pub(super) fn current() -> Self {
+        static BUDGET: std::sync::OnceLock<VideoThumbnailBudget> = std::sync::OnceLock::new();
+        *BUDGET.get_or_init(|| {
+            Self::for_cpus(
+                thread::available_parallelism()
+                    .map(usize::from)
+                    .unwrap_or(4),
+            )
+        })
+    }
+
+    pub(super) fn for_cpus(cpus: usize) -> Self {
+        let shared = super::thumbnail_io::concurrency_for(cpus);
+        let total = (cpus / 3).clamp(shared, 8);
+        Self {
+            shared,
+            total,
+            decoder_threads: (cpus / total).clamp(1, 3),
+        }
+    }
+}
+
+// Launching eight Windows processes at once can delay both the first frame
+// and the UI timer. Give the first group a head start on a cold grid. Apply
+// this only after a cache miss, never to an individual seek retry.
+#[cfg(any(target_os = "windows", test))]
+#[derive(Default)]
+struct VideoLaunchBurst {
+    started: Option<Instant>,
+    count: usize,
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl VideoLaunchBurst {
+    fn delay(&mut self, now: Instant, budget: VideoThumbnailBudget) -> Duration {
+        const HEAD_START: Duration = Duration::from_millis(10);
+        if budget.total == budget.shared {
+            return Duration::ZERO;
+        }
+        let started = self.started.get_or_insert(now);
+        if now.duration_since(*started) >= HEAD_START {
+            *started = now;
+            self.count = 0;
+        }
+        self.count += 1;
+        if self.count > budget.shared {
+            HEAD_START.saturating_sub(now.duration_since(*started))
+        } else {
+            Duration::ZERO
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn pace_video_launch() {
+    use std::sync::{LazyLock, Mutex};
+    static BURST: LazyLock<Mutex<VideoLaunchBurst>> = LazyLock::new(Default::default);
+    let delay = BURST
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .delay(Instant::now(), VideoThumbnailBudget::current());
+    if !delay.is_zero() {
+        thread::sleep(delay);
+    }
+}
 
 #[derive(Debug)]
 pub(super) struct VideoFrameRgba {
@@ -109,6 +184,8 @@ pub(super) fn load_video_thumbnail_rgba(
     }
 
     let total_started = Instant::now();
+    #[cfg(target_os = "windows")]
+    pace_video_launch();
     match extract_static_video_thumbnail(path, size, cancel, |args| {
         run_ffmpeg_ppm_stream(args, cancel, |_, frame| Some(frame))
     }) {
@@ -248,7 +325,9 @@ fn static_video_thumbnail_args(
         OsString::from("error"),
         OsString::from("-nostdin"),
         OsString::from("-threads"),
-        OsString::from(STATIC_THUMBNAIL_DECODER_THREADS.to_string()),
+        OsString::from(VideoThumbnailBudget::current().decoder_threads.to_string()),
+        OsString::from("-filter_threads"),
+        OsString::from("1"),
     ];
     if limited_probe {
         // A single frame at a fixed timestamp does not need an end-of-file duration scan.
@@ -280,6 +359,8 @@ fn static_video_thumbnail_args(
         OsString::from("image2pipe"),
         OsString::from("-vcodec"),
         OsString::from("ppm"),
+        OsString::from("-threads"),
+        OsString::from("1"),
         OsString::from("-"),
     ]);
     args
@@ -697,7 +778,7 @@ pub mod benchmark_support {
         );
         let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let ready = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let workers = super::super::image_thumbnails::image_thumbnail_loader_concurrency();
+        let workers = super::VideoThumbnailBudget::current().total;
         thread::scope(|scope| {
             for _ in 0..workers {
                 let paths = paths.clone();
@@ -809,7 +890,55 @@ mod tests {
     }
 
     #[test]
-    fn static_thumbnail_primary_args_seek_to_four_seconds_with_one_thread() {
+    fn windows_only_delays_extra_launches_within_the_same_burst() {
+        let mut burst = VideoLaunchBurst::default();
+        let budget = VideoThumbnailBudget::for_cpus(32);
+        let start = Instant::now();
+        for _ in 0..4 {
+            assert!(burst.delay(start, budget).is_zero());
+        }
+        assert_eq!(
+            burst.delay(start + Duration::from_millis(3), budget),
+            Duration::from_millis(7)
+        );
+        assert!(
+            burst
+                .delay(start + Duration::from_millis(10), budget)
+                .is_zero()
+        );
+        for _ in 0..8 {
+            assert!(
+                burst
+                    .delay(start, VideoThumbnailBudget::for_cpus(8))
+                    .is_zero()
+            );
+        }
+    }
+
+    #[test]
+    fn static_thumbnail_budget_bounds_processes_and_decoder_threads() {
+        for (cpus, shared, total, decoder) in [
+            (1, 2, 2, 1),
+            (2, 2, 2, 1),
+            (3, 3, 3, 1),
+            (4, 4, 4, 1),
+            (8, 4, 4, 2),
+            (12, 4, 4, 3),
+            (16, 4, 5, 3),
+            (24, 4, 8, 3),
+            (32, 4, 8, 3),
+            (128, 4, 8, 3),
+        ] {
+            let budget = VideoThumbnailBudget::for_cpus(cpus);
+            assert_eq!(
+                (budget.shared, budget.total, budget.decoder_threads),
+                (shared, total, decoder)
+            );
+        }
+    }
+
+    #[test]
+    fn static_thumbnail_primary_args_seek_to_four_seconds_with_bounded_threads() {
         let args = static_video_thumbnail_args(
             Path::new("clip.mp4"),
             Some(STATIC_THUMBNAIL_SEEK_SECONDS),
@@ -826,13 +955,77 @@ mod tests {
         assert_eq!(args[index("-ss") + 1], "4.000");
         assert!(!args.iter().any(|arg| arg == "-noaccurate_seek"));
         assert!(!args.iter().any(|arg| arg == "-skip_frame"));
-        assert_eq!(args[index("-threads") + 1], "1");
+        let threads = args
+            .iter()
+            .enumerate()
+            .filter(|(_, arg)| *arg == "-threads")
+            .map(|(i, _)| (i, args[i + 1].as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(threads.len(), 2);
+        assert!(threads[0].0 < index("-i"));
+        assert_eq!(
+            threads[0].1,
+            VideoThumbnailBudget::current().decoder_threads.to_string()
+        );
+        assert!(threads[1].0 > index("-i"));
+        assert_eq!(threads[1].1, "1");
+        assert_eq!(args[index("-filter_threads") + 1], "1");
         assert_eq!(args[index("-i") + 1], "clip.mp4");
         assert_eq!(args[index("-map") + 1], "0:v:0");
         assert_eq!(args[index("-frames:v") + 1], "1");
         assert_eq!(args[index("-vcodec") + 1], "ppm");
         assert!(args[index("-vf") + 1].contains("fast_bilinear"));
         assert!(args[index("-vf") + 1].contains("format=rgb24"));
+    }
+
+    #[cfg(feature = "benchmarks")]
+    #[test]
+    #[ignore = "requires FFmpeg with libx264 and MPEG-2 encoding"]
+    fn static_grid_matches_single_threaded_pixels_and_fallbacks() {
+        let temp = tempfile::tempdir().unwrap();
+        let grid = crate::performance::fixtures::ensure_video_grid(temp.path(), 6).unwrap();
+        let cancel = AtomicBool::new(false);
+        for entry in std::fs::read_dir(grid).unwrap() {
+            let path = entry.unwrap().path();
+            let reference = extract_static_video_thumbnail(&path, 128, &cancel, |args| {
+                // Reproduce the old invocation with one decoder thread and FFmpeg's
+                // default filter and encoder settings.
+                let mut original = Vec::new();
+                let mut args = args.iter();
+                while let Some(arg) = args.next() {
+                    if arg == "-threads" || arg == "-filter_threads" {
+                        args.next().unwrap();
+                    } else {
+                        original.push(arg.clone());
+                    }
+                }
+                original.splice(3..3, ["-threads", "1"].map(OsString::from));
+                run_ffmpeg_ppm_stream(&original, &cancel, |_, frame| Some(frame))
+            })
+            .unwrap();
+            let actual = load_video_thumbnail_rgba(&path, 128, &cancel).unwrap();
+            assert!(
+                actual.value == reference.value,
+                "pixel mismatch for {path:?}"
+            );
+            assert_eq!(
+                actual.metrics.used_fallback,
+                path.ends_with("video-05.mp4"),
+                "{path:?}"
+            );
+            assert_eq!(
+                actual.metrics.processes, reference.metrics.processes,
+                "{path:?}"
+            );
+        }
+        let malformed = temp.path().join("malformed.mp4");
+        std::fs::write(&malformed, b"not a video").unwrap();
+        assert_eq!(
+            load_video_thumbnail_rgba(&malformed, 128, &cancel)
+                .unwrap_err()
+                .kind,
+            VideoExtractionErrorKind::Process
+        );
     }
 
     fn static_frame_result(frames: Vec<VideoFrameRgba>) -> VideoExtraction<Vec<VideoFrameRgba>> {

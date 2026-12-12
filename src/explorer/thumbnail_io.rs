@@ -8,10 +8,15 @@ use std::{
 };
 
 pub(super) fn concurrency() -> usize {
-    std::thread::available_parallelism()
-        .map(usize::from)
-        .unwrap_or(4)
-        .clamp(2, 4)
+    concurrency_for(
+        std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(4),
+    )
+}
+
+pub(super) fn concurrency_for(cpus: usize) -> usize {
+    cpus.clamp(2, 4)
 }
 
 pub(super) fn pool() -> &'static rayon::ThreadPool {

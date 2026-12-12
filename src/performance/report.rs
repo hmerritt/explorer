@@ -5,6 +5,14 @@ pub const REPORT_VERSION: u32 = 1;
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct Sample {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_thumbnail_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub half_thumbnails_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_cpu_percent: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_peak_commit_mib: Option<f64>,
     pub action_to_submission_ms: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action_to_rows_ms: Option<f64>,
@@ -178,6 +186,30 @@ impl Report {
                 number(case.submission_intervals.p95_ms),
                 status.replace('|', "\\|").replace('\n', " ")
             ));
+        }
+        if self
+            .cases
+            .keys()
+            .any(|id| id.starts_with("ui/video_thumbnails/"))
+        {
+            markdown.push_str("\n## Visible video thumbnails\n\nMedian submission times from navigation. Windows resource figures cover the entire worker process tree, including startup and FFmpeg.\n\n| Scenario | First ms | Half ms | All ms | CPU % | Peak commit MiB |\n|---|---:|---:|---:|---:|---:|\n");
+            for (id, case) in self
+                .cases
+                .iter()
+                .filter(|(id, _)| id.starts_with("ui/video_thumbnails/"))
+            {
+                let median = |field: fn(&Sample) -> Option<f64>| {
+                    number(distribution(case.samples.iter().filter_map(field)).median_ms)
+                };
+                markdown.push_str(&format!(
+                    "| {id} | {} | {} | {} | {} | {} |\n",
+                    median(|s| s.first_thumbnail_ms),
+                    median(|s| s.half_thumbnails_ms),
+                    number(case.action_to_submission.median_ms),
+                    median(|s| s.worker_cpu_percent),
+                    median(|s| s.worker_peak_commit_mib)
+                ));
+            }
         }
         if self
             .cases

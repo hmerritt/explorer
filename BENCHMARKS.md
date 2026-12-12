@@ -240,6 +240,23 @@ measure navigation plus readiness of the visible thumbnails, rather than all
 files in a folder. Filesystem caches are not flushed; these are not cold-disk
 benchmarks. Criterion children receive their own isolated cache roots too.
 
+The Large Icons video grid uses 12 files in `video_thumbnails_mixed_v1`.
+It includes landscape and portrait H.264 MP4, long-GOP MKV, TS, M2TS and a
+two-second MP4. Generating this mix requires FFmpeg with `libx264`, `mpeg4`
+and `mpeg2video` encoders. Compare runs using the same mix. Older video grid
+runs used only two-second clips and exercised the opening-frame fallback.
+
+The video table reports time from navigation to the first submitted frame
+showing at least one, half and all visible thumbnails. On Windows it also
+reports average CPU as a percentage of available logical CPUs and peak committed
+memory for the entire worker process tree, including startup, preparation and
+FFmpeg. The resource values for primed runs include the warm-up navigation.
+
+```sh
+cargo run --locked --release --features benchmarks --bin explorer-bench -- run --preset full --filter ui/video_thumbnails
+cargo test --locked --features benchmarks --lib static_grid_matches_single_threaded_pixels_and_fallbacks -- --ignored
+```
+
 To add a scenario, extend the catalog in `src/performance/mod.rs`, its preparation
 and expected outcome in `ui.rs`, and, if needed, a feature-gated adapter under
 `explorer::benchmark_support`. Call production code and capture readiness before
@@ -449,10 +466,11 @@ Fixtures cover opaque and transparent PNG, JPEG
 TIFF, WebP, and SVG under `target/image-thumbnails-benchmark-v6`.
 
 The video-thumbnail benchmark measures uncached sub-second, ordinary, long,
-long-GOP Matroska, and malformed video thumbnails, a 24-video folder batch,
-the 20-frame Properties strip, and Alt-hover time to first frame. It generates
-MPEG-4 fixtures with FFmpeg under `target/video-thumbnails-benchmark-v2`;
-`ffmpeg` and `ffprobe` must be available on `PATH`.
+long-GOP Matroska, and malformed video thumbnails, the 20-frame Properties
+strip, and Alt-hover time to first frame. The two 24-video batches measure
+repeated ordinary MP4 extraction and the mixed grid above with distinct paths.
+Both use the production local video worker limit. Fixtures live under
+`target/video-thumbnails-benchmark-v2`. Put `ffmpeg` and `ffprobe` on `PATH`.
 
 Set `EXPLORER_VIDEO_THUMBNAIL_BENCH_DIR` to include an optional real video
 directory in the same benchmark run:

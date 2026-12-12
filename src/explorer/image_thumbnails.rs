@@ -1,6 +1,6 @@
 use std::{
     cell::RefCell,
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, VecDeque},
     fs, io,
     path::{Path, PathBuf},
     sync::{
@@ -31,7 +31,7 @@ use crate::{
         image_resize::dimensions_for_longest_side,
         pdf_hover_preview::{load_pdf_first_page_rgba, path_may_have_pdf_preview},
         video::path_may_have_video_metadata,
-        video_thumbnails::load_video_thumbnail_rgba,
+        video_thumbnails::{VideoThumbnailBudget, load_video_thumbnail_rgba},
         view::ExplorerView,
     },
     settings::{ConfigPlatform, config_dir_for},
@@ -147,10 +147,37 @@ struct ImageThumbnailCacheInner {
     cache_writer: Option<Sender<ImageThumbnailCacheWriteJob>>,
     states: HashMap<String, ImageThumbnailState>,
     pending: VecDeque<String>,
+    // Jobs from another pane or an earlier loader can still be running.
+    active: HashMap<String, ThumbnailSlot>,
+    budget: VideoThumbnailBudget,
     loader_running: bool,
     loader_generation: u64,
     retention: super::image_memory::ImageRetention,
     retired_images: Vec<Arc<RenderImage>>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ThumbnailSlot {
+    Shared,
+    Remote(PathBuf),
+    LocalVideo,
+}
+
+impl ImageThumbnailRequest {
+    fn slot(&self) -> ThumbnailSlot {
+        if self.source_policy == ThumbnailSourcePolicy::CacheOnly {
+            ThumbnailSlot::Shared
+        } else if path_is_remote_drive(&self.directory) {
+            ThumbnailSlot::Remote(self.directory.clone())
+        } else if self.kind == ImageThumbnailKind::Video
+            && self.usage == ImageThumbnailUsage::Standard
+            && !super::portable_devices::is_portable_path(&self.path)
+        {
+            ThumbnailSlot::LocalVideo
+        } else {
+            ThumbnailSlot::Shared
+        }
+    }
 }
 
 enum ImageThumbnailState {
@@ -213,6 +240,7 @@ impl ImageThumbnailCacheInner {
         self.loader_generation = self.loader_generation.wrapping_add(1);
         self.loader_running = false;
         self.pending = VecDeque::new();
+        self.active.clear();
         self.retention.clear();
         for state in std::mem::take(&mut self.states).into_values() {
             if let ImageThumbnailState::Loading { cancel, .. } = &state {
@@ -236,6 +264,8 @@ impl ImageThumbnailCacheInner {
             cache_writer,
             states: HashMap::new(),
             pending: VecDeque::new(),
+            active: HashMap::new(),
+            budget: VideoThumbnailBudget::current(),
             loader_running: false,
             loader_generation: 0,
             retention: super::image_memory::ImageRetention::new(32 * 1024 * 1024, 2048),
@@ -337,79 +367,73 @@ impl ImageThumbnailCacheInner {
         Some(self.loader_generation)
     }
 
-    #[cfg(test)]
     fn next_load_job(&mut self, generation: u64) -> Option<ImageThumbnailLoadJob> {
-        self.next_load_job_matching(generation, |_| true)
-    }
-
-    fn next_load_job_matching(
-        &mut self,
-        generation: u64,
-        mut should_start: impl FnMut(&ImageThumbnailRequest) -> bool,
-    ) -> Option<ImageThumbnailLoadJob> {
         if !self.loader_running || self.loader_generation != generation {
             return None;
         }
 
-        let pending_count = self.pending.len();
-        if pending_count == 0 {
+        let shared_full = self
+            .active
+            .values()
+            .filter(|slot| **slot != ThumbnailSlot::LocalVideo)
+            .count()
+            >= self.budget.shared;
+        // Leave blocked requests in place, especially hover requests at the front.
+        let next = if self.active.len() < self.budget.total {
+            self.pending.iter().enumerate().find_map(|(index, key)| {
+                let ImageThumbnailState::Pending { request, .. } = self.states.get(key)? else {
+                    return None;
+                };
+                if shared_full && request.kind != ImageThumbnailKind::Video {
+                    return None;
+                }
+                let slot = request.slot();
+                if shared_full && slot != ThumbnailSlot::LocalVideo
+                    || matches!(slot, ThumbnailSlot::Remote(_))
+                        && self.active.values().any(|existing| existing == &slot)
+                {
+                    return None;
+                }
+                Some((index, slot))
+            })
+        } else {
+            None
+        };
+        let Some((index, slot)) = next else {
+            // A completion from any generation can resume dispatch.
             self.loader_running = false;
             return None;
-        }
-
-        for _ in 0..pending_count {
-            let Some(key) = self.pending.pop_front() else {
-                break;
-            };
-            let Some(ImageThumbnailState::Pending {
-                request,
-                queued_at,
+        };
+        let key = self.pending.remove(index)?;
+        let Some(ImageThumbnailState::Pending {
+            request,
+            queued_at,
+            preview_dimensions,
+            loading_thumbnail,
+        }) = self.states.remove(&key)
+        else {
+            unreachable!("selected a pending request")
+        };
+        self.active.insert(key.clone(), slot);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.states.insert(
+            key,
+            ImageThumbnailState::Loading {
+                request: request.clone(),
+                generation,
+                cancel: cancel.clone(),
                 preview_dimensions,
                 loading_thumbnail,
-            }) = self.states.remove(&key)
-            else {
-                continue;
-            };
+            },
+        );
 
-            if !should_start(&request) {
-                self.states.insert(
-                    key.clone(),
-                    ImageThumbnailState::Pending {
-                        request,
-                        queued_at,
-                        preview_dimensions,
-                        loading_thumbnail,
-                    },
-                );
-                self.pending.push_back(key);
-                continue;
-            }
-
-            let cancel = Arc::new(AtomicBool::new(false));
-            self.states.insert(
-                key,
-                ImageThumbnailState::Loading {
-                    request: request.clone(),
-                    generation,
-                    cancel: cancel.clone(),
-                    preview_dimensions,
-                    loading_thumbnail,
-                },
-            );
-
-            return Some(ImageThumbnailLoadJob {
-                request,
-                queued_at,
-                cache_dir: self.cache_dir.clone(),
-                generation,
-                cancel,
-            });
-        }
-
-        if self.pending.is_empty() {
-            self.loader_running = false;
-        }
-        None
+        Some(ImageThumbnailLoadJob {
+            request,
+            queued_at,
+            cache_dir: self.cache_dir.clone(),
+            generation,
+            cancel,
+        })
     }
 
     fn finish_prepared_request(
@@ -432,6 +456,7 @@ impl ImageThumbnailCacheInner {
         if !should_finish {
             return false;
         }
+        self.active.remove(&request.key);
 
         let state = match image {
             Some(image) => ImageThumbnailState::Ready(image),
@@ -558,6 +583,7 @@ impl ImageThumbnailCacheInner {
             })
             .collect::<Vec<_>>();
         for key in keys {
+            self.active.remove(&key);
             if let Some(state) = self.states.remove(&key) {
                 self.retire_state(state);
             }
@@ -882,33 +908,21 @@ impl ExplorerView {
 fn start_image_thumbnail_loader(cx: &mut Context<ExplorerView>, generation: u64) {
     cx.spawn(async move |_, cx| {
         let mut timings = ImageThumbnailTimingBatch::start();
-        let concurrency = image_thumbnail_loader_concurrency();
-        let mut remote_directories_in_flight = HashSet::new();
+        let mut generation = generation;
         let mut in_flight = FuturesUnordered::new();
 
         loop {
-            while in_flight.len() < concurrency {
+            loop {
                 let job = cx
                     .update(|cx| {
-                        cx.try_global::<ImageThumbnailCache>().and_then(|cache| {
-                            cache
-                                .inner
-                                .borrow_mut()
-                                .next_load_job_matching(generation, |request| {
-                                    !thumbnail_request_reads_remote_source(request)
-                                        || !remote_directories_in_flight
-                                            .contains(&request.directory)
-                                })
-                        })
+                        cx.try_global::<ImageThumbnailCache>()
+                            .and_then(|cache| cache.inner.borrow_mut().next_load_job(generation))
                     })
                     .ok()
                     .flatten();
                 let Some(job) = job else {
                     break;
                 };
-                if thumbnail_request_reads_remote_source(&job.request) {
-                    remote_directories_in_flight.insert(job.request.directory.clone());
-                }
 
                 let request_started = timings.now();
                 timings.record_request();
@@ -930,9 +944,6 @@ fn start_image_thumbnail_loader(cx: &mut Context<ExplorerView>, generation: u64)
             let Some((job, request_started, mut thumbnail)) = in_flight.next().await else {
                 break;
             };
-            if thumbnail_request_reads_remote_source(&job.request) {
-                remote_directories_in_flight.remove(&job.request.directory);
-            }
             timings.record_load_result(&thumbnail);
             let cache_write = thumbnail.cache_write_job(&job);
 
@@ -944,6 +955,9 @@ fn start_image_thumbnail_loader(cx: &mut Context<ExplorerView>, generation: u64)
                         job.generation,
                         thumbnail.image,
                     );
+                    if finished && let Some(next) = cache.inner.borrow_mut().start_loader() {
+                        generation = next;
+                    }
                     let images = std::mem::take(&mut cache.inner.borrow_mut().retired_images);
                     super::image_memory::retire(images, cx);
                     finished
@@ -1060,13 +1074,9 @@ fn write_image_thumbnail_cache_batch(
     metrics
 }
 
+#[cfg(any(test, feature = "benchmarks"))]
 pub(super) fn image_thumbnail_loader_concurrency() -> usize {
     super::thumbnail_io::concurrency()
-}
-
-fn thumbnail_request_reads_remote_source(request: &ImageThumbnailRequest) -> bool {
-    request.source_policy == ThumbnailSourcePolicy::ReadSource
-        && path_is_remote_drive(&request.directory)
 }
 
 #[cfg(test)]
@@ -1925,14 +1935,14 @@ pub mod benchmark_support {
         for request in requests {
             cache.thumbnail_for_request(request);
         }
-        let generation = cache.loader_generation;
+        let mut generation = cache.loader_generation;
         let (send, receive) = std::sync::mpsc::channel();
         let mut active = 0;
         let mut first = None;
         let mut completed = 0;
         loop {
             while active < image_thumbnail_loader_concurrency() {
-                let Some(job) = cache.next_load_job_matching(generation, |_| true) else {
+                let Some(job) = cache.next_load_job(generation) else {
                     break;
                 };
                 active += 1;
@@ -1957,6 +1967,9 @@ pub mod benchmark_support {
                 job.request.path.display()
             );
             assert!(cache.finish_prepared_request(job.request, job.generation, loaded.image));
+            if let Some(next) = cache.start_loader() {
+                generation = next;
+            }
             first.get_or_insert(started.elapsed());
             completed += 1;
             active -= 1;
@@ -3829,6 +3842,112 @@ mod tests {
     #[test]
     fn thumbnail_loader_concurrency_is_capped_at_four() {
         assert!((2..=4).contains(&image_thumbnail_loader_concurrency()));
+    }
+
+    fn video_request(key: &str, directory: &str) -> ImageThumbnailRequest {
+        ImageThumbnailRequest {
+            kind: ImageThumbnailKind::Video,
+            path: PathBuf::from(directory).join(format!("{key}.mp4")),
+            ..request(key, directory)
+        }
+    }
+
+    #[test]
+    fn extra_slots_only_admit_local_standard_videos_and_keep_hover_priority() {
+        let mut cache = ImageThumbnailCacheInner::new(None);
+        cache.budget = VideoThumbnailBudget::for_cpus(32);
+        for i in 0..5 {
+            push_pending(&mut cache, request(&format!("image-{i}"), "folder"));
+        }
+        let generation = cache.start_loader().unwrap();
+        let jobs = (0..4)
+            .map(|_| cache.next_load_job(generation).unwrap())
+            .collect::<Vec<_>>();
+        let hover = ImageThumbnailRequest {
+            usage: ImageThumbnailUsage::HoverPreview,
+            ..request("hover", "folder")
+        };
+        cache.hover_preview_for_request(hover.clone(), None);
+        let mut cache_only = video_request("cached", "folder");
+        cache_only.source_policy = ThumbnailSourcePolicy::CacheOnly;
+        push_pending(&mut cache, cache_only);
+        let mut portable = video_request("portable", "folder");
+        portable.path = super::super::portable_devices::virtual_root().join("clip.mp4");
+        push_pending(&mut cache, portable);
+        for i in 0..5 {
+            let video = video_request(&format!("video-{i}"), "folder");
+            cache.thumbnail_for_request(video.clone());
+            cache.thumbnail_for_request(video);
+        }
+        for i in 0..4 {
+            assert_eq!(
+                cache.next_load_job(generation).unwrap().request.key,
+                format!("video-{i}")
+            );
+        }
+        assert!(cache.next_load_job(generation).is_none());
+        assert_eq!(cache.active.len(), 8);
+        assert_eq!(cache.pending.len(), 5);
+        assert!(cache.finish_request(jobs[0].request.clone(), generation, None));
+        let next = cache.start_loader().unwrap();
+        assert_eq!(cache.next_load_job(next).unwrap().request, hover);
+    }
+
+    #[test]
+    fn video_capacity_survives_loader_changes_and_stale_completions() {
+        let mut cache = ImageThumbnailCacheInner::new(None);
+        cache.budget = VideoThumbnailBudget::for_cpus(32);
+        for i in 0..8 {
+            push_pending(
+                &mut cache,
+                video_request(&format!("clip-{i}"), if i == 0 { "old" } else { "other" }),
+            );
+        }
+        let generation = cache.start_loader().unwrap();
+        let jobs = (0..8)
+            .map(|_| cache.next_load_job(generation).unwrap())
+            .collect::<Vec<_>>();
+        push_pending(&mut cache, video_request("next", "new"));
+        let new_generation = cache.cancel_directory(Path::new("old")).unwrap();
+        assert!(jobs[0].cancel.load(Ordering::Relaxed));
+        assert!(!jobs[1].cancel.load(Ordering::Relaxed));
+        cache.thumbnail_for_request(jobs[0].request.clone());
+        assert_eq!(
+            cache.next_load_job(new_generation).unwrap().request.key,
+            "next"
+        );
+        assert!(cache.next_load_job(new_generation).is_none());
+        assert!(cache.finish_request(jobs[1].request.clone(), generation, None));
+        let resumed = cache.start_loader().unwrap();
+        assert_eq!(
+            cache.next_load_job(resumed).unwrap().request,
+            jobs[0].request
+        );
+        assert!(!cache.finish_request(jobs[0].request.clone(), generation, None));
+        assert_eq!(cache.active.len(), 8);
+        cache.clear_memory();
+        assert!(cache.active.is_empty());
+    }
+
+    #[test]
+    fn remote_videos_remain_serialized_per_directory_across_loaders() {
+        let folder = TempDir::new();
+        let _remote = super::super::test_support::RemoteDriveForTest::new(folder.path());
+        let path = folder.path().to_str().unwrap();
+        let mut cache = ImageThumbnailCacheInner::new(None);
+        cache.budget = VideoThumbnailBudget::for_cpus(32);
+        push_pending(&mut cache, video_request("one", path));
+        push_pending(&mut cache, video_request("two", path));
+        let generation = cache.start_loader().unwrap();
+        let first = cache.next_load_job(generation).unwrap();
+        assert!(cache.next_load_job(generation).is_none());
+        let (_, next) = cache.thumbnail_for_request(video_request("local", "folder"));
+        let next = next.unwrap();
+        assert_eq!(cache.next_load_job(next).unwrap().request.key, "local");
+        assert!(cache.next_load_job(next).is_none());
+        assert!(cache.finish_request(first.request, generation, None));
+        let resumed = cache.start_loader().unwrap();
+        assert_eq!(cache.next_load_job(resumed).unwrap().request.key, "two");
     }
 
     #[test]
