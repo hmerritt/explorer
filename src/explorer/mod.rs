@@ -52,6 +52,8 @@ mod resource_images;
 mod resumable_copy;
 mod scrollbar;
 mod search;
+mod search_index;
+pub(crate) use search_index::initialize as initialize_search_index;
 mod selection;
 mod shortcut;
 mod shortcut_dialog;
@@ -161,6 +163,7 @@ pub mod benchmark_support {
     pub use super::properties::benchmark_support::*;
     pub use super::recursive_search::benchmark_support::*;
     pub use super::resumable_copy::set_fresh_copy_tuning;
+    pub use super::search_index::benchmark::IndexFixture;
     pub use super::video_hover_preview::benchmark_support::*;
     pub use super::video_thumbnails::benchmark_support::*;
 

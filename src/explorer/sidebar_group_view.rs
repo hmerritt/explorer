@@ -147,7 +147,7 @@ pub(super) fn query_drive_capacities(paths: Vec<PathBuf>) -> HashMap<PathBuf, Dr
 }
 
 #[cfg(target_os = "windows")]
-fn query_drive_capacity(path: &Path) -> Option<DriveCapacity> {
+pub(super) fn query_drive_capacity(path: &Path) -> Option<DriveCapacity> {
     use windows::{Win32::Storage::FileSystem::GetDiskFreeSpaceExW, core::PCWSTR};
 
     let wide = crate::os_paths::native_path_wide(path);
@@ -171,7 +171,7 @@ fn query_drive_capacity(path: &Path) -> Option<DriveCapacity> {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn query_drive_capacity(path: &Path) -> Option<DriveCapacity> {
+pub(super) fn query_drive_capacity(path: &Path) -> Option<DriveCapacity> {
     use std::{ffi::CString, os::unix::ffi::OsStrExt};
 
     let path = CString::new(path.as_os_str().as_bytes()).ok()?;

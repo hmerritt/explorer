@@ -1403,6 +1403,18 @@ impl ExplorerView {
                         cx.stop_propagation();
                         cx.notify();
                     }),
+                ))
+                .child(utility_menu_separator())
+                .child(utility_menu_row(
+                    "utility-index-options",
+                    None,
+                    "Indexing Options…",
+                    cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.open_utility_menu = None;
+                        super::search_index::open(None, window, cx);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
                 )),
         };
 
@@ -3297,6 +3309,7 @@ impl ExplorerView {
         }
         let start = row_ix * layout.columns;
         let end = (start + layout.columns).min(self.entries.len());
+        self.prefetch_index(start, end, cx);
         let mut row = div()
             .flex()
             .flex_row()
@@ -3447,6 +3460,7 @@ impl ExplorerView {
             self.large_icon_row_render_count = 0;
         }
         let viewport_width = (self.list_viewport_width(window) - SCROLLBAR_GUTTER_WIDTH).max(0.0);
+        let shift = self.index_grid_shift();
         let layout_key = LargeIconLayoutCacheKey::new(
             self.visible_entries_revision,
             self.entries.len(),
@@ -3477,6 +3491,19 @@ impl ExplorerView {
                 );
                 LargeIconLayout::from_measured_heights(heights, viewport_width)
             };
+            if shift != 0
+                && let Some(previous) = &self.large_icon_layout
+            {
+                let old_index =
+                    self.large_icon_list_state.logical_scroll_top().item_ix * previous.columns;
+                let new_index = old_index.saturating_add_signed(shift);
+                if let (Some((_, old_y, _, _)), Some((_, new_y, _, _))) = (
+                    previous.index_bounds(old_index),
+                    layout.index_bounds(new_index),
+                ) {
+                    scroll_top += new_y - old_y;
+                }
+            }
             self.large_icon_list_state
                 .reset_with_sizes(layout.row_sizes(viewport_width));
             self.large_icon_rename_tail = 0.0;
@@ -3883,6 +3910,7 @@ impl ExplorerView {
                                 "explorer-entries",
                                 self.entries.len(),
                                 cx.processor(|this, range: Range<usize>, window, cx| {
+                                    this.prefetch_index(range.start, range.end, cx);
                                     let mut rows = Vec::with_capacity(range.end - range.start);
                                     for ix in range {
                                         rows.push(this.render_row(ix, window, cx));
@@ -4018,7 +4046,14 @@ impl ExplorerView {
     }
 
     fn render_status_bar(&self, cx: &mut Context<Self>) -> AnyElement {
-        let summary = folder_status_summary(&self.entries, &self.selection.selected_indices);
+        let mut summary = folder_status_summary(&self.entries, &self.selection.selected_indices);
+        if let Some((total, _, loading)) = self.index_summary() {
+            summary.total_items = match total {
+                Some(n) if loading => format!("{} · Loading…", count_label(n, "item", "items")),
+                Some(n) => count_label(n, "item", "items"),
+                None => format!("{} · Searching…", summary.total_items),
+            };
+        }
         let codebase_summary = self
             .codebase_summary
             .as_ref()
@@ -4057,6 +4092,22 @@ impl ExplorerView {
                 )
             })
             .child(div().flex_1().min_w(px(12.0)))
+            .when_some(
+                cx.try_global::<super::search_index::SearchIndexService>(),
+                |this, service| {
+                    this.child(
+                        div()
+                            .id("index-status")
+                            .truncate()
+                            .px_2()
+                            .hover(|s| s.bg(rgb(0xe5f3ff)))
+                            .child(service.status(self.stale_index_search()))
+                            .on_click(cx.listener(|_, _: &ClickEvent, window, cx| {
+                                super::search_index::open(None, window, cx)
+                            })),
+                    )
+                },
+            )
             .when_some(codebase_summary, |this, codebase_summary| {
                 this.child(render_codebase_makeup_status(codebase_summary))
             })
@@ -4484,6 +4535,47 @@ impl ExplorerView {
                 .flex_1()
                 .w_full()
                 .overflow_hidden(),
+            )
+            .when(
+                self.index_summary()
+                    .is_some_and(|(_, incomplete, _)| incomplete),
+                |d| {
+                    d.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .px_3()
+                            .py_1()
+                            .text_size(px(13.))
+                            .bg(rgb(0xfff4ce))
+                            .child(if self.stale_index_search() {
+                                "Results may be incomplete"
+                            } else {
+                                "Index exclusions applied"
+                            })
+                            .when(self.stale_index_search(), |bar| {
+                                bar.child(
+                                    div()
+                                        .id("index-refresh")
+                                        .text_color(rgb(0x0067b8))
+                                        .child("Refresh index")
+                                        .on_click(cx.listener(|view, _: &ClickEvent, _, cx| {
+                                            super::search_index::refresh(cx, &view.path)
+                                        })),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id("search-live")
+                                    .text_color(rgb(0x0067b8))
+                                    .child("Search live")
+                                    .on_click(cx.listener(|view, _: &ClickEvent, _, cx| {
+                                        view.search_live(cx)
+                                    })),
+                            ),
+                    )
+                },
             )
             .when_some(self.operation_notice.as_ref(), |this, notice| {
                 this.child(render_operation_notice(notice))
@@ -11625,9 +11717,12 @@ mod tests {
         click(cx, grandchild_row, MouseButton::Right);
         cx.read_entity(&view, |view, _| {
             let menu = view.context_menu.as_ref().unwrap();
-            assert_eq!(menu.items.len(), 2);
+            assert_eq!(menu.items.len(), 3);
             assert!(matches!(&menu.items[0], ContextMenuItem::Action {
                 command: ContextMenuCommand::OpenDirectory { path }, ..
+            } if path == &grandchild));
+            assert!(matches!(&menu.items[2], ContextMenuItem::Action {
+                command: ContextMenuCommand::IndexLocation(path), ..
             } if path == &grandchild));
         });
         click(cx, "explorer-sidebar-row-0", MouseButton::Right);

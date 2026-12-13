@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::settings::{FileColumnSettings, FileSortSettings, FileViewMode};
 
-mod volume;
+pub(super) mod volume;
 
 const VERSION: u32 = 1;
 const WRITE_DELAY: Duration = Duration::from_millis(200);
@@ -405,7 +405,7 @@ fn save(path: &Path, index: &Index) -> io::Result<()> {
 // UTF-8 paths stay readable. The platform-specific representation also preserves
 // Unix non-UTF-8 filenames and Windows unpaired UTF-16 surrogates.
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct NativePath(PathBuf);
+pub(super) struct NativePath(pub(super) PathBuf);
 
 #[derive(Serialize, Deserialize)]
 #[serde(untagged)]

@@ -479,6 +479,26 @@ cargo bench --features benchmarks --bench recursive_search -- --save-baseline be
 cargo bench --features benchmarks --bench recursive_search -- --baseline before
 ```
 
+### Indexed recursive search
+
+Set `EXPLORER_INDEX_BENCH_COUNT` to `100000`, `1000000`, or `10000000` to
+enable the synthetic SQLite fixture. The largest size can use over a gigabyte
+of temporary storage. In PowerShell, run
+
+```powershell
+$env:EXPLORER_INDEX_BENCH_COUNT = '1000000'
+cargo bench --locked --features benchmarks --bench recursive_search -- recursive_search/indexed
+Remove-Item Env:EXPLORER_INDEX_BENCH_COUNT
+```
+
+For a single debug measurement, run
+`cargo test --locked --lib search_index::benchmark::measure_index -- --ignored --nocapture`.
+It defaults to 100,000 entries. The fixture prints build time and database
+bytes and creates physical files for the first page of matches. Remaining
+results are synthetic IDs. The timings measure the query engine up to the
+first verified page and through full ID collection. They exclude directory
+enumeration, the UI debounce, drawing, and operations on all matched files.
+
 The navigation benchmark creates its fixture under
 `target/navigation-pipeline-benchmark-v1`.
 

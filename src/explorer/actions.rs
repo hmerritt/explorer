@@ -282,12 +282,16 @@ impl ExplorerView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.select_edge(SelectionEdge::Home);
+        if !self.request_index_rows(super::search::Demand::Home, cx) {
+            self.select_edge(SelectionEdge::Home);
+        }
         cx.notify();
     }
 
     pub(super) fn handle_move_end(&mut self, _: &MoveEnd, _: &mut Window, cx: &mut Context<Self>) {
-        self.select_edge(SelectionEdge::End);
+        if !self.request_index_rows(super::search::Demand::End, cx) {
+            self.select_edge(SelectionEdge::End);
+        }
         cx.notify();
     }
 
@@ -297,7 +301,9 @@ impl ExplorerView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.extend_selection_to_edge(SelectionEdge::Home);
+        if !self.request_index_rows(super::search::Demand::ExtendHome, cx) {
+            self.extend_selection_to_edge(SelectionEdge::Home);
+        }
         cx.notify();
     }
 
@@ -307,7 +313,9 @@ impl ExplorerView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.extend_selection_to_edge(SelectionEdge::End);
+        if !self.request_index_rows(super::search::Demand::ExtendEnd, cx) {
+            self.extend_selection_to_edge(SelectionEdge::End);
+        }
         cx.notify();
     }
 
@@ -462,7 +470,9 @@ impl ExplorerView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.select_all_entries();
+        if !self.request_index_rows(super::search::Demand::SelectAll, cx) {
+            self.select_all_entries();
+        }
         cx.notify();
     }
 

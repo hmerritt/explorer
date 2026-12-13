@@ -68,7 +68,7 @@ scoop install hmerritt/explorer
 - Archive extraction (supported archive formats including `7z`, `bz2`, `gz`, `rar`, `tar`, `xz`, `zip`, `zst`)
 - Search
     - Type-to-search current directory
-    - Recursive search (no pre-indexing like Windows, but still pretty quick)
+    - Recursive search with optional [local drive and folder indexes](#faster-recursive-search)
 - Git repo support
     - Branch
     - Outgoing/Incoming commits
@@ -109,6 +109,36 @@ https://github.com/user-attachments/assets/cf7ca1d4-1609-4270-88e4-0798fad9b38a
 > Downloading a file URL directly into the current directory.
 
 ---
+
+## Faster recursive search
+
+Open **View → Indexing Options**, or right-click a drive or folder and choose
+**Indexing Options**. Use **Add location** to select multiple local drives or
+folders. Locations cannot overlap. Check the locations to edit together, then
+click **Start indexing**. Scans can be disk intensive and run one at a time.
+You can add more locations while a scan runs, pause or cancel the current
+scan, remove queued locations or cancel all scans. Closing the options window
+leaves submitted scans running. Quitting Explorer stops them.
+
+New locations exclude hidden items and dotfiles by default. Each location
+keeps its own exclusions. Use **Exclude folder** for an individual subfolder
+or add case-insensitive patterns. A name such as `node_modules` matches at any
+depth. A trailing slash limits matches to directories (`node_modules/`).
+Use `*.log` for matching filenames or `**/build/*.tmp` for files in any build
+directory. Patterns containing a path are relative to each selected location.
+Choose **Rebuild** to apply edits to an existing index.
+
+Use **Search subfolders** as usual. Explorer searches indexed filenames and
+watches for changes while it runs. Searches outside the index use the live
+filesystem. A search using a potentially outdated index shows a warning and
+offers **Refresh index** to rescan with saved exclusions. **Search live**
+searches the current folder tree directly, including folders excluded from
+the index, subject to the current visibility settings.
+
+Explorer stores filenames and directory relationships under
+`cache/search-index` in its configuration directory. It does not index file
+contents. Rebuilding temporarily needs room for both generations. **Remove
+index** deletes the saved index and leaves your files untouched.
 
 ## Configuration
 

@@ -1301,6 +1301,51 @@ fn macos_volume_drive_roots_from_dir(volumes_dir: &Path) -> Vec<PathBuf> {
     roots
 }
 
+#[cfg(target_os = "macos")]
+pub(super) fn index_mount_points() -> io::Result<std::collections::HashSet<PathBuf>> {
+    use std::{
+        ffi::{CStr, OsStr},
+        os::unix::ffi::OsStrExt,
+    };
+    // Compare actual mount points. Device IDs alone also change at APFS
+    // firmlinks such as /Users on the startup volume.
+    let flags = libc::MNT_NOWAIT as libc::c_int;
+    // SAFETY: a null buffer requests just the number of mount records.
+    let count = unsafe { libc::getfsstat(std::ptr::null_mut(), 0, flags) };
+    if count < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut mounts = Vec::<libc::statfs>::with_capacity(count as usize + 16);
+    let bytes = (mounts.capacity() * std::mem::size_of::<libc::statfs>())
+        .try_into()
+        .map_err(io::Error::other)?;
+    // SAFETY: the buffer holds 'bytes' writable bytes. Only records filled by
+    // getfsstat, including their terminated mount names, are read below.
+    unsafe {
+        let filled = libc::getfsstat(mounts.as_mut_ptr(), bytes, flags);
+        if filled < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        mounts.set_len((filled as usize).min(mounts.capacity()));
+        Ok(mounts
+            .iter()
+            .map(|m| {
+                let name = CStr::from_ptr(m.f_mntonname.as_ptr());
+                PathBuf::from(OsStr::from_bytes(name.to_bytes()))
+            })
+            .collect())
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn index_mount_points() -> io::Result<std::collections::HashSet<PathBuf>> {
+    Ok(fs::read_to_string("/proc/self/mountinfo")?
+        .lines()
+        .filter_map(linux_mountinfo_entry)
+        .map(|entry| entry.mount_point)
+        .collect())
+}
+
 #[cfg(any(target_os = "linux", test))]
 fn linux_mountinfo_drive_roots_from_path(path: &Path) -> io::Result<Vec<PathBuf>> {
     fs::read_to_string(path).map(|mountinfo| linux_mountinfo_drive_roots(&mountinfo))
@@ -2197,7 +2242,7 @@ pub(super) fn should_hide_entry_with_metadata(
                 || has_windows_hidden_attribute_with_metadata(path, metadata)))
 }
 
-fn is_always_hidden_entry(name: &OsStr, path: &Path) -> bool {
+pub(super) fn is_always_hidden_entry(name: &OsStr, path: &Path) -> bool {
     is_always_hidden_metadata_entry_name(name)
         || is_windows_drive_root_protected_directory(name, path)
 }

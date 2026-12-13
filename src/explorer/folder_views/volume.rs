@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use super::NativePath;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub(super) struct Volume {
+pub(in crate::explorer) struct Volume {
     root: NativePath,
     source: NativePath,
     #[cfg(unix)]
@@ -61,7 +61,7 @@ fn confirmed_absent_with(
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn for_path(path: &Path) -> Option<Volume> {
+pub(in crate::explorer) fn for_path(path: &Path) -> Option<Volume> {
     let path = fs::canonicalize(path).ok()?;
     let (root, source, filesystem) = crate::explorer::filesystem::folder_view_mount(&path)?;
     let source = NativePath(source.into());
@@ -93,7 +93,7 @@ fn volume_creation(root: &Path) -> Option<UnixIdentity> {
 }
 
 #[cfg(target_os = "macos")]
-pub(super) fn for_path(path: &Path) -> Option<Volume> {
+pub(in crate::explorer) fn for_path(path: &Path) -> Option<Volume> {
     use std::{
         ffi::{CStr, CString, OsStr},
         mem::MaybeUninit,
@@ -127,7 +127,7 @@ pub(super) fn for_path(path: &Path) -> Option<Volume> {
 }
 
 #[cfg(windows)]
-pub(super) fn for_path(path: &Path) -> Option<Volume> {
+pub(in crate::explorer) fn for_path(path: &Path) -> Option<Volume> {
     use std::{
         ffi::OsString,
         os::windows::ffi::OsStringExt,

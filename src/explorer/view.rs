@@ -569,6 +569,7 @@ impl ExplorerView {
             Self::new_unloaded_inner_with_settings(initial_path, Some(focus_handle), &settings);
         view.reset_folder_view_for_navigation(Some(cx));
         view.observe_folder_views(cx);
+        view.observe_index(cx);
         if let Some(window) = parent_window {
             view.hosted_window = Some(window.window_handle());
             view.dialog_placement =
@@ -2709,7 +2710,9 @@ impl ExplorerView {
         } else {
             self.file_sort = sort;
         }
-        if !cx.is_some_and(|cx| self.schedule_listing(cx)) {
+        if !cx.is_some_and(|cx| {
+            self.request_index_rows(super::search::Demand::Sort, cx) || self.schedule_listing(cx)
+        }) {
             self.apply_file_sort_preserving_selection();
         }
 

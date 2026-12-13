@@ -10778,7 +10778,7 @@ fn attribute_inline(
         .into_any_element()
 }
 
-fn check_box(value: Option<bool>) -> AnyElement {
+pub(super) fn check_box(value: Option<bool>) -> AnyElement {
     div()
         .w(px(16.0))
         .h(px(16.0))

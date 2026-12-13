@@ -1,0 +1,675 @@
+use super::filesystem::EntryVisibility;
+use super::*;
+use crate::explorer::recursive_search::{RecursiveSearchProgress, recursive_search_entries};
+
+fn fixture() -> (tempfile::TempDir, Source, Arc<Monitor>) {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    let cache = temp.path().join("cache");
+    fs::create_dir(&cache).unwrap();
+    for dir in ["a/deep", "b/deep", ".secret", "skip"] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    for file in [
+        "a/deep/Needle.txt",
+        "b/deep/needle.txt",
+        ".secret/needle",
+        "needle",
+        "skip/needle",
+        "a/needle",
+        "a/ĞÜŞ[ab]",
+        "a/test-aaaa",
+        "a/abc AND def",
+    ] {
+        fs::write(root.join(file), b"").unwrap();
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        fs::write(
+            root.join(std::ffi::OsString::from_vec(b"invalid-\xff".to_vec())),
+            b"",
+        )
+        .unwrap();
+    }
+    let record = prepare(
+        &cache,
+        &Registry::default(),
+        root.clone(),
+        Exclusions {
+            excluded: vec![NativePath(root.join("skip"))],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let monitor = build::build(&record, &cache, Arc::default()).unwrap();
+    let src = Source {
+        sink: Some(monitor.sink.clone()),
+        database: record.path(&cache),
+        record,
+        root,
+        visibility: EntryVisibility::new(false, false),
+        stale: false,
+        filtered: false,
+    };
+    (temp, src, monitor)
+}
+
+fn paths(s: &Source, q: &str) -> Vec<PathBuf> {
+    let mut paths = vec![];
+    let ids = s
+        .search(q, Arc::default(), |page| {
+            paths = page.into_iter().map(|e| e.path).collect()
+        })
+        .unwrap();
+    assert_eq!(ids.len(), paths.len());
+    paths
+}
+
+#[test]
+fn matches_live_search_and_prunes_subtrees() {
+    let (_tmp, mut s, _monitor) = fixture();
+    for show in [true, false] {
+        s.visibility = show.into();
+        for query in [
+            "ee",
+            "Needle",
+            "ĞÜŞ",
+            "[ab]",
+            "aaaa",
+            "abc AND",
+            "le.t",
+            "invalid-",
+            "no such file",
+            "   ",
+        ] {
+            let mut actual = paths(&s, query);
+            assert!(
+                actual
+                    .windows(2)
+                    .all(|pair| pair[0].components().count() <= pair[1].components().count())
+            );
+            let live = recursive_search_entries(
+                1,
+                s.root.clone(),
+                query.into(),
+                show,
+                None,
+                Arc::default(),
+                Arc::new(RecursiveSearchProgress::default()),
+            );
+            let mut expected = live
+                .entries
+                .into_iter()
+                .map(|e| e.path)
+                .filter(|p| !s.record.excluded(p))
+                .collect::<Vec<_>>();
+            actual.sort();
+            expected.sort();
+            assert_eq!(actual, expected, "{query}");
+        }
+    }
+    s.root.push("a");
+    assert_eq!(
+        paths(&s, "needle"),
+        vec![s.root.join("needle"), s.root.join("deep/Needle.txt")]
+    );
+}
+
+#[test]
+fn live_changes_and_reopened_database() {
+    let (_temp, mut s, m) = fixture();
+    let cache = s.database.parent().unwrap().to_owned();
+    let mut c = db::open(&s.database, true).unwrap();
+    let old = s.root.join("a/deep");
+    let new = s.root.join("a/moved");
+    fs::rename(&old, &new).unwrap();
+    for _ in 0..50 {
+        std::thread::sleep(Duration::from_millis(60));
+        build::update(&mut c, &s.record, &cache, &m).unwrap();
+        if paths(&s, "needle").contains(&new.join("Needle.txt")) {
+            break;
+        }
+    }
+    s.root.push("a");
+    assert_eq!(
+        paths(&s, "needle"),
+        vec![s.root.join("needle"), new.join("Needle.txt")]
+    );
+    assert!(db::directory(&c, Path::new("a/deep")).unwrap().is_none());
+    fs::remove_file(new.join("Needle.txt")).unwrap();
+    assert_eq!(paths(&s, "needle"), vec![s.root.join("needle")]);
+}
+
+#[test]
+fn cancellation_preserves_previous_generation() {
+    let (_temp, s, _m) = fixture();
+    let control = Arc::new(Control::default());
+    control.cancel.store(true, Ordering::Relaxed);
+    let cache = s.database.parent().unwrap();
+    assert!(build::build(&s.record, cache, control).is_err());
+    assert_eq!(paths(&s, "needle").len(), 4);
+    assert!(
+        prepare(
+            cache,
+            &Registry {
+                records: vec![s.record.clone()],
+            },
+            s.root.join("a"),
+            Exclusions::default()
+        )
+        .is_err()
+    );
+}
+
+#[gpui::test]
+fn indexed_view_pages_and_selects_all(cx: &mut gpui::TestAppContext) {
+    use crate::explorer::{search::Demand, test_support::test_view_entity_at_path};
+    use gpui::AppContext;
+    let (_temp, mut s, old_monitor) = fixture();
+    drop(old_monitor);
+    let cache = s.database.parent().unwrap().to_owned();
+    for i in 0..1200 {
+        fs::write(s.root.join(format!("paged-{i}.txt")), b"").unwrap()
+    }
+    s.record.id += 1;
+    let m = build::build(&s.record, &cache, Arc::default()).unwrap();
+    cx.set_global(SearchIndexService {
+        state: Snapshot {
+            cache,
+            locations: vec![Location {
+                record: s.record.clone(),
+                status: Status::Ready,
+                sink: Some(m.sink.clone()),
+                count: 1200,
+                bytes: 0,
+            }],
+            ..Default::default()
+        },
+        sender: None,
+        window: None,
+    });
+    let (view, cx) = test_view_entity_at_path(cx, s.root.clone());
+    cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.search.recursive_enabled = true;
+            v.search.content = "paged-".into();
+            v.refresh_search_after_external_change(cx);
+        })
+    });
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_millis(31));
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            assert_eq!(v.index_summary(), Some((Some(1200), true, false)));
+            assert_eq!(v.entries.len(), PAGE);
+            assert!(v.request_index_rows(Demand::More, cx));
+        })
+    });
+    cx.run_until_parked();
+    cx.update_entity(&view, |v, cx| {
+        assert_eq!(v.entries.len(), PAGE * 2);
+        assert!(v.request_index_rows(Demand::End, cx));
+    });
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            assert_eq!(v.selected_paths().len(), 1);
+            assert_eq!(v.index_summary().unwrap().0, Some(1200));
+            assert!(v.request_index_rows(Demand::SelectAll, cx));
+        })
+    });
+    cx.run_until_parked();
+    cx.read_entity(&view, |v, _| {
+        assert_eq!(v.entries.len(), 1200);
+        assert_eq!(v.selected_paths().len(), 1200);
+    });
+}
+
+#[test]
+fn paused_build_can_be_cancelled_and_does_not_publish() {
+    let (_tmp, s, _m) = fixture();
+    let cache = s.database.parent().unwrap().to_owned();
+    let mut record = s.record.clone();
+    record.id += 1;
+    let control = Arc::new(Control::default());
+    control.pause.store(true, Ordering::Relaxed);
+    let thread_control = control.clone();
+    let task = std::thread::spawn(move || build::build(&record, &cache, thread_control).is_err());
+    for _ in 0..100 {
+        if control.progress.lock().unwrap().phase == "Paused" {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    control.cancel.store(true, Ordering::Relaxed);
+    assert!(task.join().unwrap());
+    assert_eq!(control.progress.lock().unwrap().phase, "Paused");
+    assert_eq!(paths(&s, "needle").len(), 4);
+}
+
+#[test]
+fn opt_in_publish_restart_and_remove() {
+    let temp = tempfile::tempdir().unwrap();
+    let cache = temp.path().join("index");
+    let root = temp.path().join("root");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("report.txt"), b"").unwrap();
+    let mut first_id = None;
+    for restart in [false, true] {
+        let (tx, rx) = mpsc::channel();
+        let (mut updates, mut states) = futures::channel::mpsc::channel(16);
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread = std::thread::spawn({
+            let stop = stop.clone();
+            let tx = tx.clone();
+            let cache = cache.clone();
+            move || run(cache, tx, rx, &mut updates, stop).unwrap()
+        });
+        let mut wait = |condition: fn(&Snapshot) -> bool| {
+            for _ in 0..500 {
+                if let Ok(s) = states.try_recv() {
+                    assert!(s.error.is_none(), "{:?}", s.error);
+                    if condition(&s) {
+                        return s;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("Timed out waiting for index state")
+        };
+        if !restart {
+            wait(|s| s.locations.is_empty());
+            assert!(!cache.exists());
+            tx.send(Command::Build(root.clone(), Exclusions::default()))
+                .unwrap();
+            let ready = wait(|s| {
+                s.locations
+                    .first()
+                    .is_some_and(|l| l.status == Status::Ready)
+            });
+            assert_eq!(ready.locations[0].count, 1);
+            first_id = Some(ready.locations[0].record.id);
+        } else {
+            let stale = wait(|s| {
+                s.locations
+                    .first()
+                    .is_some_and(|l| l.status == Status::Stale)
+            });
+            assert!(stale.build.is_none());
+            assert_eq!(Some(stale.locations[0].record.id), first_id);
+            let index = stale.locations[0].record.path(&cache);
+            assert!(index.exists());
+            tx.send(Command::Remove(first_id.unwrap())).unwrap();
+            wait(|s| s.locations.is_empty());
+            assert!(!index.exists());
+            assert!(root.join("report.txt").exists());
+        }
+        stop.store(true, Ordering::Relaxed);
+        thread.join().unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn never_follows_directory_symlinks() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    let cache = root.join("cache");
+    fs::create_dir_all(&cache).unwrap();
+    fs::write(cache.join("secret.db"), b"").unwrap();
+    std::os::unix::fs::symlink(temp.path(), root.join("loop")).unwrap();
+    let record = prepare(
+        &cache,
+        &Registry::default(),
+        root.clone(),
+        Exclusions::default(),
+    )
+    .unwrap();
+    let _m = build::build(&record, &cache, Arc::default()).unwrap();
+    let c = db::open(&record.path(&cache), false).unwrap();
+    assert_eq!(db::Counter::load(&c).unwrap().count, 1);
+}
+
+#[gpui::test]
+fn options_requires_explicit_start(cx: &mut gpui::TestAppContext) {
+    use crate::settings::{ExplorerSettings, SettingsState};
+    use gpui::{AppContext, Modifiers, MouseButton};
+    let temp = tempfile::tempdir().unwrap();
+    let (tx, rx) = mpsc::channel();
+    cx.set_global(SettingsState::for_test(ExplorerSettings::default()));
+    cx.set_global(SearchIndexService {
+        state: Snapshot::default(),
+        sender: Some(tx),
+        window: None,
+    });
+    let (view, cx) = cx.add_window_view(|_, _| options::Options::default());
+    cx.run_until_parked();
+    assert!(rx.try_recv().is_err());
+    assert!(cx.debug_bounds("Start indexing").is_none());
+    cx.update_entity(&view, |v, cx| v.select(temp.path().to_owned(), cx));
+    cx.run_until_parked();
+    assert!(rx.try_recv().is_err());
+    let pos = cx.debug_bounds("Start indexing").unwrap().center();
+    cx.simulate_mouse_down(pos, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_up(pos, MouseButton::Left, Modifiers::default());
+    cx.run_until_parked();
+    assert!(
+        matches!(rx.try_recv(), Ok(Command::Build(path, excluded)) if path == temp.path() && excluded == Exclusions::new_location())
+    );
+}
+
+#[test]
+fn patterns_match_names_relative_paths_and_directories() {
+    let rules = Exclusions {
+        patterns: [
+            "node_modules/",
+            "*.log",
+            "**/build/*.tmp",
+            "projects/cache/**",
+            "target",
+        ]
+        .map(str::to_string)
+        .into(),
+        ..Default::default()
+    };
+    let matcher = rules.compile().unwrap();
+    for (path, dir, expected) in [
+        ("node_modules", false, false),
+        ("app/NODE_MODULES", true, true),
+        ("app/test.log", false, true),
+        ("app/test.log.bak", false, false),
+        ("build/data.tmp", false, true),
+        ("x/y/build/data.tmp", false, true),
+        ("build/x/data.tmp", false, false),
+        ("projects/cache/x/y", false, true),
+        ("nested/projects/cache/x", false, false),
+        ("x/target", false, true),
+        ("target", true, true),
+        ("targets", true, false),
+    ] {
+        assert_eq!(matcher.matches(Path::new(path), dir), expected, "{path}");
+    }
+    for invalid in ["", "[bad", "/root", "../outside", "a//b"] {
+        assert!(
+            Exclusions {
+                patterns: vec![invalid.into()],
+                ..Default::default()
+            }
+            .compile()
+            .is_err()
+        );
+    }
+}
+
+#[test]
+fn filters_prune_initial_scan_and_moved_subtrees() {
+    let temp = tempfile::tempdir().unwrap();
+    let cache = temp.path().join("cache");
+    let root = temp.path().join("root");
+    fs::create_dir(&cache).unwrap();
+    for d in [
+        "app/node_modules/pkg",
+        "app/build",
+        "app/.cache",
+        "node_modules",
+        "app/deep",
+    ] {
+        fs::create_dir_all(root.join(d)).unwrap();
+        fs::write(root.join(d).join("test.txt"), []).unwrap();
+    }
+    fs::write(root.join("app/build/data.tmp"), []).unwrap();
+    fs::write(root.join("app/text.log"), []).unwrap();
+    let rules = Exclusions {
+        patterns: vec![
+            "node_modules/".into(),
+            "*.log".into(),
+            "**/build/*.tmp".into(),
+        ],
+        ..Exclusions::new_location()
+    };
+    let record = prepare(&cache, &Registry::default(), root.clone(), rules).unwrap();
+    let m = build::build(&record, &cache, Arc::default()).unwrap();
+    let mut c = db::open(&record.path(&cache), true).unwrap();
+    assert_eq!(db::Counter::load(&c).unwrap().count, 5);
+    for d in ["node_modules", "app/node_modules", "app/.cache"] {
+        assert!(db::directory(&c, Path::new(d)).unwrap().is_none());
+    }
+    let old = root.join("app/deep");
+    let excluded = root.join("app/build/node_modules");
+    fs::rename(&old, &excluded).unwrap();
+    m.sink.send(old.clone());
+    m.sink.send(excluded.clone());
+    m.sink.send(excluded.join("test.txt"));
+    build::update(&mut c, &record, &cache, &m).unwrap();
+    assert_eq!(db::Counter::load(&c).unwrap().count, 3);
+    fs::write(excluded.join("new.log"), []).unwrap();
+    fs::rename(&excluded, &old).unwrap();
+    m.sink.send(excluded);
+    m.sink.send(old);
+    build::update(&mut c, &record, &cache, &m).unwrap();
+    assert_eq!(db::Counter::load(&c).unwrap().count, 5);
+    assert!(db::directory(&c, Path::new("app/deep")).unwrap().is_some());
+}
+
+#[cfg(windows)]
+fn set_hidden(path: &Path, hidden: bool) {
+    use std::os::windows::{ffi::OsStrExt, fs::MetadataExt};
+    use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_HIDDEN, SetFileAttributesW};
+    let flags = fs::metadata(path).unwrap().file_attributes();
+    let flags = if hidden {
+        flags | FILE_ATTRIBUTE_HIDDEN
+    } else {
+        flags & !FILE_ATTRIBUTE_HIDDEN
+    };
+    let name = path
+        .as_os_str()
+        .encode_wide()
+        .chain([0])
+        .collect::<Vec<_>>();
+    // SAFETY: the terminated filename remains alive for this synchronous call.
+    assert_ne!(unsafe { SetFileAttributesW(name.as_ptr(), flags) }, 0);
+}
+#[cfg(target_os = "macos")]
+fn set_hidden(path: &Path, hidden: bool) {
+    assert!(
+        std::process::Command::new("chflags")
+            .arg(if hidden { "hidden" } else { "nohidden" })
+            .arg(path)
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
+#[test]
+fn dotfiles_and_hidden_attributes_are_independent() {
+    let temp = tempfile::tempdir().unwrap();
+    let cache = temp.path().join("cache");
+    let root = temp.path().join("root");
+    fs::create_dir(&cache).unwrap();
+    for folder in ["hidden", ".dot"] {
+        fs::create_dir_all(root.join(folder)).unwrap();
+        fs::write(root.join(folder).join("file"), []).unwrap();
+    }
+    fs::write(root.join(".file"), []).unwrap();
+    for hidden in [false, true] {
+        for dotfiles in [false, true] {
+            #[cfg(any(windows, target_os = "macos"))]
+            set_hidden(&root.join("hidden"), true);
+            let rules = Exclusions {
+                hidden,
+                dotfiles,
+                ..Default::default()
+            };
+            let r = prepare(&cache, &Registry::default(), root.clone(), rules).unwrap();
+            let m = build::build(&r, &cache, Arc::default()).unwrap();
+            let mut c = db::open(&r.path(&cache), true).unwrap();
+            let visible = if dotfiles { 0 } else { 3 };
+            let has_hidden = cfg!(any(windows, target_os = "macos")) && hidden;
+            assert_eq!(
+                db::Counter::load(&c).unwrap().count,
+                visible + if has_hidden { 0 } else { 2 }
+            );
+            #[cfg(any(windows, target_os = "macos"))]
+            for flag in [false, true] {
+                set_hidden(&root.join("hidden"), flag);
+                m.sink.send(root.join("hidden"));
+                build::update(&mut c, &r, &cache, &m).unwrap();
+                assert_eq!(
+                    db::Counter::load(&c).unwrap().count,
+                    visible + if flag && hidden { 0 } else { 2 }
+                );
+            }
+            m.sink.send(root.join(".file"));
+            build::update(&mut c, &r, &cache, &m).unwrap();
+            assert_eq!(
+                db::Counter::load(&c).unwrap().count,
+                visible + if has_hidden { 0 } else { 2 }
+            );
+        }
+    }
+}
+
+#[test]
+fn legacy_registry_preserves_coverage_and_drops_quota() {
+    let (_temp, s, _m) = fixture();
+    let mut legacy = serde_json::json!({"limit":1, "records":[s.record]});
+    for key in ["dotfiles", "hidden", "patterns"] {
+        legacy["records"][0].as_object_mut().unwrap().remove(key);
+    }
+    let mut registry: Registry = serde_json::from_value(legacy).unwrap();
+    assert!(registry.records[0].rules == s.record.rules);
+    assert!(
+        prepare(
+            s.database.parent().unwrap(),
+            &registry,
+            s.root.parent().unwrap().to_owned(),
+            Exclusions::default()
+        )
+        .is_err()
+    );
+    registry.records[0].rules.hidden = true;
+    registry.records[0]
+        .rules
+        .patterns
+        .push("node_modules".into());
+    let serialized = serde_json::to_value(&registry).unwrap();
+    assert!(serialized.get("limit").is_none());
+    let restored: Registry = serde_json::from_value(serialized).unwrap();
+    assert!(restored.records[0].rules == registry.records[0].rules);
+}
+
+#[gpui::test]
+fn stale_warning_is_specific_to_current_search(cx: &mut gpui::TestAppContext) {
+    let (_tmp, s, m) = fixture();
+    let mut other = s.record.clone();
+    other.root.0 = s.root.with_file_name("other");
+    let loc = |record, status| Location {
+        record,
+        status,
+        sink: Some(m.sink.clone()),
+        count: 0,
+        bytes: 0,
+    };
+    cx.set_global(SearchIndexService {
+        state: Snapshot {
+            locations: vec![
+                loc(s.record.clone(), Status::Stale),
+                loc(other.clone(), Status::Ready),
+            ],
+            ..Default::default()
+        },
+        window: None,
+        sender: None,
+    });
+    cx.update(|cx| {
+        let service = cx.global::<SearchIndexService>();
+        let warning = "Index may be outdated";
+        assert_ne!(service.status(false), warning);
+        let stale = source(cx, &s.root, false.into()).unwrap();
+        assert_eq!(service.status(stale.stale), warning);
+        let fresh = source(cx, &other.root.0, false.into()).unwrap();
+        assert_ne!(service.status(fresh.stale), warning);
+        assert!(source(cx, &s.root.join("skip"), false.into()).is_none());
+    });
+}
+
+#[test]
+fn sequential_builds_cancel_and_recover_without_replacing_good_indexes() {
+    let temp = tempfile::tempdir().unwrap();
+    let cache = temp.path().join("cache");
+    let [cancelled, a, b, c] =
+        ["cancelled", "one", "two", "three"].map(|name| temp.path().join(name));
+    for root in [&cancelled, &a, &b, &c] {
+        fs::create_dir(root).unwrap();
+        fs::write(root.join("a.log"), []).unwrap();
+    }
+    let (tx, rx) = mpsc::channel();
+    let (mut updates, mut states) = futures::channel::mpsc::channel(64);
+    let stop = Arc::new(AtomicBool::new(false));
+    let submit = |root: &Path, pattern: &str| {
+        let rules = Exclusions {
+            patterns: vec![pattern.to_string()],
+            ..Exclusions::new_location()
+        };
+        tx.send(Command::Build(root.to_owned(), rules)).unwrap();
+    };
+    // Preload the channel so even a tiny first scan cannot finish before cancellation.
+    submit(&cancelled, "*.tmp");
+    submit(&b, "*.tmp");
+    tx.send(Command::CancelAll).unwrap();
+    submit(&b, "*.log");
+    submit(&a, "[");
+    submit(&c, "*.tmp");
+    let thread = std::thread::spawn({
+        let tx = tx.clone();
+        let stop = stop.clone();
+        let cache = cache.clone();
+        move || run(cache, tx, rx, &mut updates, stop).unwrap()
+    });
+    let mut wait = |predicate: &dyn Fn(&Snapshot) -> bool| {
+        for _ in 0..500 {
+            while let Ok(s) = states.try_recv() {
+                if predicate(&s) {
+                    return s;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("Timed out waiting for queue");
+    };
+    let queued = wait(&|s| s.queue.len() == 3);
+    assert_eq!(queued.build.as_ref().unwrap().root, cancelled);
+    assert_eq!(
+        queued.queue.iter().map(|r| &r.root.0).collect::<Vec<_>>(),
+        [&b, &a, &c]
+    );
+    let ready = wait(&|s| s.build.is_none() && s.locations.len() == 2);
+    assert!(
+        ready
+            .error
+            .as_ref()
+            .unwrap()
+            .contains(&a.display().to_string())
+    );
+    assert_eq!(ready.locations[0].record.root.0, b);
+    assert_eq!(ready.locations[0].count, 0);
+    assert_eq!(ready.locations[1].record.root.0, c);
+    assert_eq!(ready.locations[1].count, 1);
+    assert_eq!(ready.bytes, storage(&cache));
+    for l in &ready.locations {
+        assert_eq!(l.bytes, database_size(&l.record.path(&cache)));
+        assert!(l.bytes > 0);
+    }
+    let old = ready.locations[0].record.clone();
+    submit(&b, "[");
+    let rebuilding = wait(&|s| s.build.as_ref().is_some_and(|p| p.root == b));
+    assert_eq!(rebuilding.locations[0].record.id, old.id);
+    let failed = wait(&|s| s.build.is_none() && s.error.is_some());
+    assert_eq!(failed.locations[0].record.id, old.id);
+    assert!(old.path(&cache).exists());
+    stop.store(true, Ordering::Relaxed);
+    thread.join().unwrap();
+}

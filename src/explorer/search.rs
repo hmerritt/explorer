@@ -50,9 +50,13 @@ use crate::explorer::{
     view::ExplorerView,
 };
 
+mod indexed;
+pub(super) use indexed::Demand;
 const MIN_RECURSIVE_SEARCH_QUERY_CHARS: usize = 2;
 
 pub(super) struct SearchState {
+    indexed: Option<indexed::IndexedResults>,
+    force_live: bool,
     text: EditableTextState,
     pub(super) focus_handle: Option<FocusHandle>,
     pub(super) focus_out: Option<Subscription>,
@@ -76,6 +80,8 @@ pub(super) enum RecursiveSearchStatus {
 impl Default for SearchState {
     fn default() -> Self {
         Self {
+            indexed: None,
+            force_live: false,
             text: EditableTextState::with_selection(String::new(), 0..0),
             focus_handle: None,
             focus_out: None,
@@ -271,6 +277,7 @@ impl ExplorerView {
     }
 
     pub(super) fn reset_search_for_navigation(&mut self) {
+        self.search.force_live = false;
         self.listing_task = None;
         self.search.content.clear();
         self.search.selected_range = 0..0;
@@ -833,6 +840,7 @@ impl ExplorerView {
     }
 
     fn refresh_search_filter(&mut self, cx: &mut Context<Self>) {
+        self.search.force_live = false;
         self.refresh_search_rows(cx);
         self.scroll_to_top();
     }
@@ -877,6 +885,13 @@ impl ExplorerView {
         let root = self.path.clone();
         let query = self.search.content.clone();
         let visibility = self.entry_visibility();
+        if !self.search.force_live
+            && let Some(source) = super::search_index::source(cx, &root, visibility)
+        {
+            self.recursive_file_sort_override = None;
+            self.start_index_query(source, cx);
+            return;
+        }
         let cache_clone_started = Instant::now();
         let cached_search = self
             .search
@@ -992,6 +1007,7 @@ impl ExplorerView {
     }
 
     fn cancel_recursive_search(&mut self) {
+        self.search.indexed = None;
         if let Some(cancel) = self.search.recursive_cancel.take() {
             cancel.store(true, Ordering::Relaxed);
             crate::debug_options::log_recursive_search_marker(

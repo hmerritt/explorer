@@ -202,5 +202,38 @@ fn recursive_search_benchmarks(criterion: &mut Criterion) {
     );
 }
 
-criterion_group!(benches, recursive_search_benchmarks);
+fn indexed_search_benchmarks(criterion: &mut Criterion) {
+    // Avoid a multi-GB build when running the regular search suite.
+    let Ok(requested) = env::var("EXPLORER_INDEX_BENCH_COUNT") else {
+        return;
+    };
+    let count = requested.parse().expect("numeric index size");
+    assert!(matches!(count, 100_000 | 1_000_000 | 10_000_000));
+    let started = std::time::Instant::now();
+    let fixture = explorer::benchmark_support::IndexFixture::new(count);
+    eprintln!(
+        "Built {count} rows in {:?} ({} bytes)",
+        started.elapsed(),
+        fixture.bytes()
+    );
+    let mut group = criterion.benchmark_group(format!("recursive_search/indexed/{count}"));
+    group.sample_size(10);
+    for q in [NO_MATCH_QUERY, SPARSE_QUERY, DENSE_QUERY, "jv"] {
+        let (first, n) = fixture.search(q);
+        eprintln!("{q}: cold first page {first:?}, {n} matches");
+        group.bench_function(BenchmarkId::new("total", q), |b| {
+            b.iter(|| black_box(fixture.search(q)))
+        });
+        group.bench_function(BenchmarkId::new("first_page", q), |b| {
+            b.iter_custom(|iters| (0..iters).map(|_| fixture.search(q).0).sum())
+        });
+    }
+    group.finish();
+}
+
+criterion_group!(
+    benches,
+    recursive_search_benchmarks,
+    indexed_search_benchmarks
+);
 criterion_main!(benches);

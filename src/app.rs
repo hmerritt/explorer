@@ -1660,6 +1660,7 @@ fn initialize_application(cx: &mut App, args: Vec<OsString>, write_folder_views:
         "cache_directory",
         crate::explorer::initialize_cache_directory()
     );
+    crate::explorer::initialize_search_index(cx, write_folder_views);
     crate::explorer::initialize_clipboard_summary(cx);
     stage!(
         "native_icon_cache",

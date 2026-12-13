@@ -170,6 +170,7 @@ pub(super) enum ContextMenuIcon {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum ContextMenuCommand {
+    IndexLocation(PathBuf),
     EditText {
         input: ActiveTextInput,
         command: TextEditCommand,
@@ -240,11 +241,39 @@ pub(super) enum ContextMenuCommand {
     },
 }
 
+fn with_index_command(mut items: Vec<ContextMenuItem>) -> Vec<ContextMenuItem> {
+    if let Some(ContextMenuItem::Action {
+        command: ContextMenuCommand::OpenDirectory { path },
+        ..
+    }) = items.first()
+        && super::folder_views::eligible(path)
+        && !super::trash::is_root(path)
+        && !super::trash::is_item(path)
+    {
+        let command = ContextMenuCommand::IndexLocation(path.clone());
+        let pos = items
+            .iter()
+            .position(|item| matches!(item, ContextMenuItem::Separator))
+            .unwrap_or(items.len());
+        items.insert(
+            pos,
+            ContextMenuItem::Action {
+                id: "context-menu-index".into(),
+                icon: None,
+                label: "Indexing Options…".into(),
+                command,
+                enabled: true,
+            },
+        );
+    }
+    items
+}
+
 impl ContextMenuState {
     pub(super) fn new(origin: Point<Pixels>, items: Vec<ContextMenuItem>) -> Self {
         Self {
             origin,
-            items,
+            items: with_index_command(items),
             hovered_path: Vec::new(),
             source: None,
             native_icon_entry: None,
@@ -258,7 +287,7 @@ impl ContextMenuState {
     ) -> Self {
         Self {
             origin,
-            items,
+            items: with_index_command(items),
             hovered_path: Vec::new(),
             source: None,
             native_icon_entry,
@@ -272,7 +301,7 @@ impl ContextMenuState {
     ) -> Self {
         Self {
             origin,
-            items,
+            items: with_index_command(items),
             hovered_path: Vec::new(),
             source: Some(source),
             native_icon_entry: None,
@@ -759,6 +788,9 @@ impl ExplorerView {
             ContextMenuCommand::RestoreBinSelected => self.restore_bin_selected(cx),
             ContextMenuCommand::RestoreBinToFolder => self.restore_bin_to_folder(cx),
             ContextMenuCommand::EmptyBin => self.empty_bin(cx),
+            ContextMenuCommand::IndexLocation(path) => {
+                super::search_index::open(Some(path), window, cx)
+            }
             ContextMenuCommand::OpenDirectory { path } => {
                 self.navigate_to_directory_with_watcher(path, HistoryMode::Record, cx);
             }
