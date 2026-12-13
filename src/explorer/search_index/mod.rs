@@ -163,30 +163,6 @@ impl SearchIndexService {
     pub(super) fn revision(&self) -> u64 {
         self.state.revision
     }
-    pub(super) fn status(&self, stale_search: bool) -> String {
-        use thousands::Separable;
-        let s = &self.state;
-        if let Some(p) = &s.build {
-            return format!("{} · {} items", p.phase, p.count.separate_with_commas());
-        }
-        if stale_search {
-            return "Index may be outdated".into();
-        }
-        if s.error.is_some() || s.locations.iter().any(|l| l.status == Status::Failed) {
-            return "Indexing needs attention".into();
-        }
-        if s.locations.iter().any(|l| l.status == Status::Restoring) {
-            return "Restoring index monitoring…".into();
-        }
-        if s.locations.iter().any(|l| l.status == Status::Offline) {
-            return "Index offline".into();
-        }
-        if s.locations.is_empty() || s.locations.iter().any(|l| l.status == Status::Stale) {
-            "Indexing options".into()
-        } else {
-            "Indexed".into()
-        }
-    }
 }
 
 pub(super) fn source(

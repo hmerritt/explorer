@@ -607,7 +607,13 @@ fn render_file_source_preview(
             .unwrap_or_default();
         return clipboard_detail_row(
             "Source",
-            middle_ellipsized_text(&path, value_width, popup_font, window),
+            middle_ellipsized_text(
+                &path,
+                value_width,
+                popup_font,
+                CLIPBOARD_DETAIL_TEXT_SIZE,
+                window,
+            ),
             "clipboard-popup-source",
         );
     }
@@ -630,7 +636,13 @@ fn render_file_source_preview(
 
     for (index, path) in preview.paths.iter().enumerate() {
         let path = normalized_clipboard_path(path);
-        let path = middle_ellipsized_text(&path, path_width, popup_font, window);
+        let path = middle_ellipsized_text(
+            &path,
+            path_width,
+            popup_font,
+            CLIPBOARD_DETAIL_TEXT_SIZE,
+            window,
+        );
         sources = sources.child(clipboard_source_tree_row(
             path,
             SharedString::from(format!("clipboard-popup-source-path-{index}")),
@@ -703,13 +715,15 @@ fn omitted_source_label(
     }
 }
 
-fn middle_ellipsized_text(
+pub(super) fn middle_ellipsized_text(
     text: &str,
     available_width: f32,
     popup_font: &gpui::Font,
+    text_size: f32,
     window: &Window,
 ) -> SharedString {
-    if text.is_empty() || popup_text_width(text, popup_font, window) <= available_width {
+    let width = |s: &str| popup_text_width_at_size(s, popup_font, text_size, window);
+    if text.is_empty() || width(text) <= available_width {
         return SharedString::from(text.to_owned());
     }
 
@@ -720,7 +734,7 @@ fn middle_ellipsized_text(
     while low <= high {
         let visible = low + (high - low) / 2;
         let candidate = middle_ellipsis_candidate(&chars, visible);
-        if popup_text_width(&candidate, popup_font, window) <= available_width {
+        if width(&candidate) <= available_width {
             best = candidate;
             low = visible.saturating_add(1);
         } else if visible == 0 {

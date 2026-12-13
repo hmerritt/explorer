@@ -115,18 +115,25 @@ https://github.com/user-attachments/assets/cf7ca1d4-1609-4270-88e4-0798fad9b38a
 Open **View → Indexing Options**, or right-click a drive or folder and choose
 **Indexing Options**. Use **Add location** to select multiple local drives or
 folders. Locations cannot overlap. Check the locations to edit together, then
-click **Start indexing**. Scans can be disk intensive and run one at a time.
+click **Start indexing**. The table shows each location's status, item count
+and index size. Hover over a shortened path to see the full location.
+Scans can be disk intensive and run one at a time.
 You can add more locations while a scan runs, pause or cancel the current
-scan, remove queued locations or cancel all scans. Closing the options window
-leaves submitted scans running. Quitting Explorer stops them.
+scan, remove queued locations or cancel all scans. Use **Queue selected**
+to submit more locations during a scan. Closing the options window leaves
+submitted scans running. Quitting Explorer stops them.
 
 New locations exclude hidden items and dotfiles by default. Each location
-keeps its own exclusions. Use **Exclude folder** for an individual subfolder
-or add case-insensitive patterns. A name such as `node_modules` matches at any
+keeps its own exclusions. Select one location and use **Add folder** under
+**Excluded folders** to skip individual subfolders. You can also apply
+case-insensitive patterns to several locations. A name such as `node_modules` matches at any
 depth. A trailing slash limits matches to directories (`node_modules/`).
 Use `*.log` for matching filenames or `**/build/*.tmp` for files in any build
 directory. Patterns containing a path are relative to each selected location.
-Choose **Rebuild** to apply edits to an existing index.
+Press Enter in the pattern field to add or save a rule. Switching selections
+preserves drafts. Choose **Refresh** to rescan with saved exclusions or
+**Rebuild** to apply changes. Closing the window prompts before discarding
+unsubmitted changes.
 
 Use **Search subfolders** as usual. Explorer searches indexed filenames and
 watches for changes while it runs. Searches outside the index use the live

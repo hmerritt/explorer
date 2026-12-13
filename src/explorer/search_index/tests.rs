@@ -333,6 +333,56 @@ fn never_follows_directory_symlinks() {
 }
 
 #[gpui::test]
+fn indexing_options_open_from_view_but_not_the_status_bar(cx: &mut gpui::TestAppContext) {
+    use crate::explorer::test_support::test_view_entity_at_path;
+    use gpui::{AppContext, Modifiers, point, px};
+    let (_temp, source, _monitor) = fixture();
+    let (tx, rx) = mpsc::channel();
+    cx.set_global(SearchIndexService {
+        state: Snapshot {
+            locations: vec![Location {
+                record: source.record.clone(),
+                status: Status::Ready,
+                sink: None,
+                count: 1,
+                bytes: 100,
+            }],
+            ..Default::default()
+        },
+        sender: Some(tx),
+        window: None,
+    });
+    let (view, cx) = test_view_entity_at_path(cx, source.root);
+    for status in [
+        Status::Ready,
+        Status::Offline,
+        Status::Stale,
+        Status::Failed,
+        Status::Restoring,
+    ] {
+        cx.update_entity(&view, |_, cx| {
+            cx.global_mut::<SearchIndexService>().state.locations[0].status = status;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let bar = cx.debug_bounds("explorer-status-bar").unwrap();
+        cx.simulate_click(
+            point(bar.right() - px(25.), bar.center().y),
+            Modifiers::default(),
+        );
+        cx.run_until_parked();
+        cx.update(|_, cx| assert!(cx.global::<SearchIndexService>().window.is_none()));
+    }
+    for id in ["utility-view", "utility-index-options"] {
+        let pos = cx.debug_bounds(id).unwrap().center();
+        cx.simulate_click(pos, Modifiers::default());
+        cx.run_until_parked();
+    }
+    cx.update(|_, cx| assert!(cx.global::<SearchIndexService>().window.is_some()));
+    assert!(rx.try_recv().is_err());
+}
+
+#[gpui::test]
 fn options_requires_explicit_start(cx: &mut gpui::TestAppContext) {
     use crate::settings::{ExplorerSettings, SettingsState};
     use gpui::{AppContext, Modifiers, MouseButton};
@@ -585,13 +635,10 @@ fn stale_warning_is_specific_to_current_search(cx: &mut gpui::TestAppContext) {
         sender: None,
     });
     cx.update(|cx| {
-        let service = cx.global::<SearchIndexService>();
-        let warning = "Index may be outdated";
-        assert_ne!(service.status(false), warning);
         let stale = source(cx, &s.root, false.into()).unwrap();
-        assert_eq!(service.status(stale.stale), warning);
+        assert!(stale.stale);
         let fresh = source(cx, &other.root.0, false.into()).unwrap();
-        assert_ne!(service.status(fresh.stale), warning);
+        assert!(!fresh.stale);
         assert!(source(cx, &s.root.join("skip"), false.into()).is_none());
     });
 }

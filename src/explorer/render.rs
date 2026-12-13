@@ -4092,22 +4092,6 @@ impl ExplorerView {
                 )
             })
             .child(div().flex_1().min_w(px(12.0)))
-            .when_some(
-                cx.try_global::<super::search_index::SearchIndexService>(),
-                |this, service| {
-                    this.child(
-                        div()
-                            .id("index-status")
-                            .truncate()
-                            .px_2()
-                            .hover(|s| s.bg(rgb(0xe5f3ff)))
-                            .child(service.status(self.stale_index_search()))
-                            .on_click(cx.listener(|_, _: &ClickEvent, window, cx| {
-                                super::search_index::open(None, window, cx)
-                            })),
-                    )
-                },
-            )
             .when_some(codebase_summary, |this, codebase_summary| {
                 this.child(render_codebase_makeup_status(codebase_summary))
             })
