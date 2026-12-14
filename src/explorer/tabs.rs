@@ -6462,6 +6462,35 @@ mod tests {
         });
     }
 
+    #[cfg(not(target_os = "macos"))]
+    #[gpui::test]
+    fn search_shortcuts_switch_modes_and_keep_query_and_focus(cx: &mut TestAppContext) {
+        cx.update(|app| app.bind_keys(crate::app::platform_key_bindings()));
+        let (_temp, tabs, cx) = test_tabs_with_two_files(cx);
+        let view = active_test_view(&tabs, cx);
+
+        for first in [false, true] {
+            for (step, recursive) in [first, !first, first, first].into_iter().enumerate() {
+                cx.simulate_keystrokes(if recursive { "ctrl-shift-f" } else { "ctrl-f" });
+                if step == 0 {
+                    cx.simulate_input("a");
+                }
+                cx.update(|window, app| {
+                    let view = view.read(app);
+                    assert_eq!(view.recursive_search_is_enabled(), recursive);
+                    let focus = view.active_search_focus_handle().unwrap();
+                    assert!(focus.is_focused(window));
+                    assert_eq!(view.search_query(), "a");
+                    if !recursive {
+                        assert_eq!(view.entries.len(), 1);
+                        assert_eq!(view.entries[0].name, "a.txt");
+                    }
+                });
+            }
+            cx.simulate_keystrokes("escape");
+        }
+    }
+
     #[gpui::test]
     fn ctrl_f_action_forces_regular_search(cx: &mut TestAppContext) {
         let (_temp, tabs, cx) = test_tabs_with_two_files(cx);

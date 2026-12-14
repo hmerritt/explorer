@@ -1614,6 +1614,8 @@ fn push_mac_search_input_key_bindings(bindings: &mut Vec<KeyBinding>) {
 fn push_windows_like_search_input_key_bindings(bindings: &mut Vec<KeyBinding>) {
     let context = Some("ExplorerSearchInput");
     bindings.extend([
+        KeyBinding::new("ctrl-f", SearchEdit, context),
+        KeyBinding::new("ctrl-shift-f", RecursiveSearchEdit, context),
         KeyBinding::new("enter", SearchCommit, context),
         KeyBinding::new("escape", SearchCancel, context),
         KeyBinding::new("backspace", SearchBackspace, context),
