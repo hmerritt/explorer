@@ -1012,7 +1012,7 @@ impl Options {
             .overflow_y_scroll()
             .min_h(px(0.))
             .rounded(px(7.))
-            .when(stacked, |d| d.flex_none().max_h(px(184.)));
+            .when(stacked, |d| d.flex_none().max_h(px(148.)));
         for (i, d) in self.drafts.iter().enumerate() {
             let location = d.location(state);
             let queued = state.queue.iter().position(|r| r.root.0 == d.root);
@@ -1059,35 +1059,79 @@ impl Options {
             } else {
                 folder_icon_sized(20.).into_any_element()
             };
+            let mut summary = secondary()
+                .id(("location-summary", i))
+                .flex_none()
+                .max_w_full()
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .whitespace_nowrap()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .id(("location-status", i))
+                        .debug_selector(move || format!("location-status-{i}"))
+                        .min_w(px(0.))
+                        .truncate()
+                        .text_color(rgb(color))
+                        .child(status.clone()),
+                );
+            if let Some((count, bytes)) = size {
+                let items = format!(
+                    "{} {}",
+                    count.separate_with_commas(),
+                    if count == 1 { "item" } else { "items" }
+                );
+                let usage = format_size(Some(bytes));
+                summary = summary
+                    .tooltip(explorer_tooltip(format!("{status} · {items} · {usage}")))
+                    .child("·")
+                    .child(
+                        div()
+                            .id(("location-count", i))
+                            .debug_selector(move || format!("location-count-{i}"))
+                            .flex_none()
+                            .child(items),
+                    )
+                    .child("·")
+                    .child(
+                        div()
+                            .id(("location-size", i))
+                            .debug_selector(move || format!("location-size-{i}"))
+                            .flex_none()
+                            .child(usage),
+                    );
+            }
+            let name = line()
+                .child(
+                    div()
+                        .id(("location-icon", i))
+                        .debug_selector(move || format!("location-icon-{i}"))
+                        .flex_none()
+                        .w(px(20.))
+                        .child(icon),
+                )
+                .child(
+                    heading(location_name(&d.root))
+                        .id(("location-title", i))
+                        .debug_selector(move || format!("location-title-{i}"))
+                        .min_w(px(0.))
+                        .whitespace_nowrap()
+                        .overflow_hidden(),
+                );
+            // Both detail lines can use the space under the icon. Reserve just
+            // the list and row borders, row padding, checkbox and gap.
+            let path_width = width - 4. - 24. - 18. - 8.;
             let contents = column()
                 .flex_1()
                 .gap(px(2.))
+                .child(name)
                 .child(
-                    heading(location_name(&d.root))
-                        .whitespace_nowrap()
-                        .overflow_hidden(),
+                    path_label(("location-path", i), &d.root, path_width, window, cx)
+                        .debug_selector(move || format!("location-path-{i}")),
                 )
-                .child(path_label(
-                    ("location-path", i),
-                    &d.root,
-                    width - 82.,
-                    window,
-                    cx,
-                ))
-                .child(secondary().text_color(rgb(color)).child(status))
-                .when_some(size, |d, (count, bytes)| {
-                    d.child(
-                        secondary()
-                            .whitespace_nowrap()
-                            .overflow_hidden()
-                            .child(format!(
-                                "{} {}  ·  {}",
-                                count.separate_with_commas(),
-                                if count == 1 { "item" } else { "items" },
-                                format_size(Some(bytes))
-                            )),
-                    )
-                });
+                .child(summary);
             let selected = d.selected;
             list = list.child(
                 self.focusable(("indexed-location", i), Region::OverviewOrLocations, cx)
@@ -1124,7 +1168,6 @@ impl Options {
                                 this.select_row(i, true, cx);
                             })),
                     )
-                    .child(icon)
                     .child(contents)
                     .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
                         let toggle = e.modifiers().control
@@ -1697,9 +1740,8 @@ impl Render for Options {
         };
         let hint = match primary {
             Some("Rebuild") => "Rebuild to apply your exclusion changes.",
-            Some("Refresh") => "Rescan with the saved exclusions.",
+            Some("Refresh") | None => "",
             Some(_) => "Scans use disk resources. Only file names are indexed.",
-            None => "",
         };
         let footer = line()
             .flex_none()
@@ -1887,6 +1929,25 @@ fn completed_index_summary_fits_one_row(cx: &mut gpui::TestAppContext) {
             right = bounds.right();
         }
         assert!(right <= px(width - INSET));
+
+        let row = cx.debug_bounds("indexed-location-0").unwrap();
+        let checkbox = cx.debug_bounds("select-location-0").unwrap();
+        let icon = cx.debug_bounds("location-icon-0").unwrap();
+        let title = cx.debug_bounds("location-title-0").unwrap();
+        let path = cx.debug_bounds("location-path-0").unwrap();
+        let status = cx.debug_bounds("location-status-0").unwrap();
+        let count = cx.debug_bounds("location-count-0").unwrap();
+        let usage = cx.debug_bounds("location-size-0").unwrap();
+        assert!(checkbox.right() < icon.left() && icon.right() < title.left());
+        assert_eq!(icon.center().y, title.center().y);
+        assert!(title.bottom() <= path.top() && path.bottom() <= status.top());
+        assert_eq!(path.left(), icon.left());
+        assert_eq!(status.left(), icon.left());
+        assert_eq!(status.center().y, count.center().y);
+        assert_eq!(status.center().y, usage.center().y);
+        assert!(status.right() < count.left() && count.right() < usage.left());
+        assert!(usage.right() <= row.right());
+        assert!(row.size.height <= px(74.));
     }
 }
 
@@ -1938,7 +1999,7 @@ fn actions_and_confirmations_follow_the_selected_drafts(cx: &mut gpui::TestAppCo
         state.check = Some(Progress {
             id: 99,
             root: root.clone(),
-            phase: "Checking for changes",
+            phase: "Checking",
             count: 200,
             changes: 3,
             ..Default::default()
@@ -2143,6 +2204,9 @@ fn responsive_locations_and_empty_state(cx: &mut gpui::TestAppContext) {
         assert!(editor.right() <= px(width));
         assert!(cx.debug_bounds("Add folder…").is_none());
         assert!(cx.debug_bounds("pattern-scope-0").is_some());
+        assert!(cx.debug_bounds("location-status-0").is_some());
+        assert!(cx.debug_bounds("location-count-0").is_none());
+        assert!(cx.debug_bounds("location-size-0").is_none());
         assert!(cx.debug_bounds("Start indexing").unwrap().bottom() <= px(390.));
     }
     cx.simulate_resize(size(px(860.), px(660.)));

@@ -162,11 +162,7 @@ impl<'a> Worker<'a> {
                 }
             }
             let paused = self.control.pause.load(Ordering::Relaxed);
-            self.progress.phase = if paused {
-                "Paused"
-            } else {
-                "Checking for changes"
-            };
+            self.progress.phase = if paused { "Paused" } else { "Checking" };
             self.publish();
             self.tick = Instant::now();
             if !paused {
@@ -496,7 +492,7 @@ impl Job {
         let control = Arc::new(Control::default());
         *control.progress.lock().unwrap() = Progress {
             id: token,
-            phase: "Checking for changes",
+            phase: "Checking",
             root: record.root.0.clone(),
             indexed: location.count,
             ..Default::default()
