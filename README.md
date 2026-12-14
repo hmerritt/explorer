@@ -135,6 +135,20 @@ preserves drafts. Choose **Refresh** to rescan with saved exclusions or
 **Rebuild** to apply changes. Closing the window prompts before discarding
 unsubmitted changes.
 
+When Explorer starts or an indexed drive reconnects, it restores monitoring
+and checks each available saved location for changes. This walks the included
+folders and updates only changed entries. Searches stay available during the
+check and may show an outdated-index warning. Explorer never adds locations
+automatically or schedules periodic scans.
+
+**Indexing Options** shows **Check queued** or **Checking for changes**, the
+current folder, entries checked, changes applied, elapsed time and skipped
+items. You can pause, resume or cancel a check. Live updates continue while
+paused. Manual scans take priority and replace checks for the same location.
+Cancelling keeps changes already applied. Explorer checks that location again
+on the next startup or reconnection. If a check stops early, skips entries or
+misses filesystem events, use **Refresh** to catch up sooner.
+
 Use **Search subfolders** as usual. Explorer searches indexed filenames and
 watches for changes while it runs. Searches outside the index use the live
 filesystem. A search using a potentially outdated index shows a warning and

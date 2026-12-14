@@ -12,7 +12,7 @@ use std::{
 // Ordered rowids let SQLite and FTS return shallow matches first without sorting
 // or buffering the entire result set. The low bits are DFS traversal order.
 const SHIFT: u32 = 48;
-const MASK: i64 = (1 << SHIFT) - 1;
+pub(super) const MASK: i64 = (1 << SHIFT) - 1;
 pub(super) const DIR: i64 = 1;
 pub(super) const DOT: i64 = 2;
 pub(super) const HIDDEN: i64 = 4;
@@ -35,7 +35,7 @@ pub(super) fn encode(s: &OsStr) -> Vec<u8> {
         .collect()
 }
 
-fn decode(bytes: Vec<u8>) -> Result<OsString> {
+pub(super) fn decode(bytes: Vec<u8>) -> Result<OsString> {
     #[cfg(windows)]
     let name = if let Some(bytes) = bytes.strip_prefix(&[0]) {
         use std::os::windows::ffi::OsStringExt;

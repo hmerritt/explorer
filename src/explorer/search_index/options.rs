@@ -126,7 +126,13 @@ pub(in crate::explorer) fn open(path: Option<PathBuf>, parent: &Window, cx: &mut
             let mut view = Options::default();
             let state = &cx.global::<SearchIndexService>().state;
             if let Some(path) = path
-                .or_else(|| state.build.as_ref().map(|p| p.root.clone()))
+                .or_else(|| {
+                    state
+                        .build
+                        .as_ref()
+                        .or(state.check.as_ref())
+                        .map(|p| p.root.clone())
+                })
                 .or_else(|| state.locations.first().map(|l| l.record.root.0.clone()))
             {
                 view.select(path, cx)
@@ -624,12 +630,14 @@ impl Options {
         &self,
         p: &Progress,
         queued: usize,
+        checking: bool,
         window: &Window,
         cx: &Context<Self>,
     ) -> AnyElement {
         let elapsed = p.elapsed.as_secs();
         let paused = p.phase == "Paused";
         let id = p.id;
+        let units = if checking { "entries checked" } else { "items" };
         div()
             .flex_none()
             .flex()
@@ -643,7 +651,7 @@ impl Options {
                     .text_color(rgb(0x003399))
                     .text_size(px(16.))
                     .child(format!(
-                        "{} · {} items · {}",
+                        "{} · {} {units} · {}",
                         p.phase,
                         p.count.separate_with_commas(),
                         p.root.display()
@@ -667,6 +675,17 @@ impl Options {
             })
             .when(p.phase == "Low disk space", |d| {
                 d.child("Free up disk space to continue indexing.")
+            })
+            .when(checking, |row| {
+                row.child(
+                    div()
+                        .id("check-changes")
+                        .debug_selector(|| "check-changes".into())
+                        .child(format!(
+                            "{} changes applied",
+                            p.changes.separate_with_commas()
+                        )),
+                )
             })
             .child(format!(
                 "{} items/s    ·    {}m {:02}s elapsed    ·    {} skipped    ·    {} queued",
@@ -718,10 +737,10 @@ impl Options {
             "A location is offline. Reconnect its drive to search it."
         } else if has(Status::Restoring) {
             "Restoring folder monitoring…"
+        } else if state.check.is_some() || state.build.is_some() {
+            ""
         } else if has(Status::Stale) {
             "Some results may be outdated. Select a location to refresh its index."
-        } else if state.build.is_some() {
-            ""
         } else if self.drafts.is_empty() {
             "Add a local drive or folder to speed up searches in its subfolders."
         } else if self.drafts.iter().any(|d| d.changed(state)) {
@@ -758,8 +777,14 @@ impl Options {
             .when(!health.is_empty(), |d| {
                 d.child(div().text_color(rgb(MUTED)).child(health))
             })
-            .when_some(state.build.as_ref(), |d, p| {
-                d.child(self.progress(p, state.queue.len(), window, cx))
+            .when_some(state.build.as_ref().or(state.check.as_ref()), |d, p| {
+                d.child(self.progress(
+                    p,
+                    state.queue.len() + state.checks.len(),
+                    state.check.is_some(),
+                    window,
+                    cx,
+                ))
             })
             .when_some(state.error.clone(), |d, e| {
                 d.child(div().text_color(rgb(0xa4262c)).child(e))
@@ -776,7 +801,7 @@ impl Options {
             .flex()
             .flex_none()
             .gap_2()
-            .child(div().w(px(130.)).truncate().child(status.into()))
+            .child(div().w(px(151.)).truncate().child(status.into()))
             .child(div().w(px(94.)).truncate().text_right().child(items.into()))
             .child(div().w(px(84.)).truncate().text_right().child(size.into()))
     }
@@ -823,6 +848,10 @@ impl Options {
             } else {
                 let status = if let Some(n) = queued {
                     format!("Queued ({})", n + 1)
+                } else if let Some(p) = state.check.as_ref().filter(|p| p.root == d.root) {
+                    p.phase.to_owned()
+                } else if location.is_some_and(|l| state.checks.contains(&l.record.id)) {
+                    "Check queued".into()
                 } else if d.submitted {
                     "Submitting…".into()
                 } else if let Some(l) = location {
@@ -867,7 +896,7 @@ impl Options {
                     .child(path_label(
                         ("location-path", i),
                         &d.root,
-                        412.,
+                        433.,
                         13.,
                         window,
                         cx,
@@ -1138,17 +1167,24 @@ impl Options {
             .filter(|d| d.selected)
             .collect::<Vec<_>>();
         if let [d] = selected.as_slice() {
-            if let Some(r) = state.queue.iter().find(|r| r.root.0 == d.root) {
-                let id = r.id;
+            let saved = d.location(state).map(|l| l.record.id);
+            let queued = state
+                .queue
+                .iter()
+                .find(|r| r.root.0 == d.root)
+                .map(|r| r.id)
+                .or_else(|| saved.filter(|id| state.checks.contains(id)));
+            if let Some(id) = queued {
                 actions = actions.child(self.button(
                     cx,
                     "Remove from queue",
                     false,
                     move |_, _, cx| cx.global::<SearchIndexService>().send(Command::Dequeue(id)),
                 ));
-            } else if !d.busy(state) {
+            }
+            if !d.busy(state) {
                 let root = d.root.clone();
-                let id = d.location(state).map(|l| l.record.id);
+                let id = saved;
                 actions = actions.child(self.button(
                     cx,
                     if id.is_some() {
@@ -1499,6 +1535,34 @@ fn actions_and_confirmations_follow_the_selected_drafts(cx: &mut gpui::TestAppCo
         cx.run_until_parked();
     };
     assert!(cx.debug_bounds("Refresh").is_some());
+    cx.update_entity(&view, |_, cx| {
+        let state = &mut cx.global_mut::<SearchIndexService>().state;
+        state.check = Some(Progress {
+            id: 99,
+            root: root.clone(),
+            phase: "Checking for changes",
+            count: 200,
+            changes: 3,
+            ..Default::default()
+        });
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("check-changes").is_some());
+    assert!(cx.debug_bounds("Refresh").is_some());
+    click(cx, "Pause");
+    assert!(matches!(rx.try_recv(), Ok(Command::Pause(99, true))));
+    click(cx, "Cancel current");
+    assert!(matches!(rx.try_recv(), Ok(Command::Cancel(99))));
+    cx.update_entity(&view, |_, cx| {
+        let state = &mut cx.global_mut::<SearchIndexService>().state;
+        state.check = None;
+        state.queue_check(id);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    click(cx, "Remove from queue");
+    assert!(matches!(rx.try_recv(), Ok(Command::Dequeue(job)) if job == id));
     click(cx, "Exclude hidden files and folders");
     assert!(cx.debug_bounds("Rebuild").is_some());
     cx.update_entity(&view, |v, cx| {
@@ -1550,6 +1614,7 @@ fn actions_and_confirmations_follow_the_selected_drafts(cx: &mut gpui::TestAppCo
     assert!(!rules.hidden);
     cx.update_entity(&view, |v, cx| {
         let state = &mut cx.global_mut::<SearchIndexService>().state;
+        state.checks.clear();
         state.build = Some(Progress {
             id,
             root: root.clone(),

@@ -499,6 +499,31 @@ results are synthetic IDs. The timings measure the query engine up to the
 first verified page and through full ID collection. They exclude directory
 enumeration, the UI debounce, drawing, and operations on all matched files.
 
+#### Background index checks
+
+Run `cargo test --locked --lib search_index::benchmark::measure_reconciliation -- --ignored --nocapture`
+with `EXPLORER_INDEX_BENCH_COUNT` unset for a physical tree of 65,537 files
+in one subfolder plus a searchable file at the root. This exceeds the live
+event batch limit. Each trial repeatedly searches the published index for
+the root file, with a 5 ms delay between queries. Setup and file renames
+are outside the timed region.
+
+One Windows debug run on 2026-12-14 gave the following results.
+
+| Operation | Elapsed | Entry writes | Peak working set | Search p95 |
+|---|---:|---:|---:|---:|
+| Discover new subtree | 1.675 s | 65,538 | 47.9 MiB | 2.80 ms |
+| Check unchanged tree | 0.293 s | 0 | 48.0 MiB | 4.95 ms |
+| Check after 655 renames | 0.581 s | 1,310 | 48.6 MiB | 3.44 ms |
+| Full rebuild | 2.152 s | 65,539 | 61.4 MiB | 10.68 ms |
+| Remove missing subtree | 1.426 s | 65,538 | 49.1 MiB | 2.66 ms |
+
+Entry writes count logical inserts, updates and deletes. A rename counts
+twice. The test prints timings and write counts. Working set was sampled
+separately from the test process using PowerShell `Get-Process` and
+`WorkingSet64` during each trial. Trials shared a warm filesystem cache.
+Results depend on the storage device, directory layout and other activity.
+
 The navigation benchmark creates its fixture under
 `target/navigation-pipeline-benchmark-v1`.
 

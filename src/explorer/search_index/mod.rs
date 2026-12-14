@@ -5,6 +5,7 @@ mod db;
 mod filters;
 mod monitor;
 mod options;
+mod reconcile;
 #[cfg(test)]
 mod tests;
 
@@ -131,11 +132,35 @@ struct Location {
 struct Snapshot {
     locations: Vec<Location>,
     build: Option<Progress>,
+    check: Option<Progress>,
+    checks: VecDeque<u64>,
     queue: VecDeque<Record>,
     error: Option<String>,
     bytes: u64,
     cache: PathBuf,
     revision: u64,
+}
+impl Snapshot {
+    fn queue_build(&mut self, record: Record, checking: Option<&reconcile::Job>) {
+        // A manual build replaces a check of that root. Interrupted
+        // checks for other locations resume after the manual queue.
+        if let Some(job) = checking {
+            let interrupted = job.cancel();
+            if interrupted && job.record.root != record.root {
+                self.queue_check(job.record.id);
+            }
+        }
+        if let Some(old) = self.locations.iter().find(|l| l.record.root == record.root) {
+            self.checks.retain(|&id| id != old.record.id);
+        }
+        self.queue.push_back(record);
+    }
+
+    fn queue_check(&mut self, id: u64) {
+        if !self.checks.contains(&id) {
+            self.checks.push_back(id);
+        }
+    }
 }
 enum Command {
     Build(PathBuf, Exclusions),
@@ -144,7 +169,8 @@ enum Command {
     Dequeue(u64),
     CancelAll,
     Remove(u64),
-    Finished(std::result::Result<Arc<Monitor>, String>),
+    Finished(u64, std::result::Result<Arc<Monitor>, String>),
+    Checked(u64, std::result::Result<(), String>),
     Failed(u64),
 }
 
@@ -236,9 +262,18 @@ pub(crate) fn initialize(cx: &mut App, writable: bool) {
     let cache = cache.unwrap();
     let stop = Arc::new(AtomicBool::new(false));
     let quit = stop.clone();
+    let wake = tx.clone();
+    let (finished, receipt) = futures::channel::oneshot::channel();
+    let mut receipt = Some(receipt);
     cx.on_app_quit(move |_| {
         quit.store(true, Ordering::Relaxed);
-        async {}
+        let _ = wake.send(Command::CancelAll);
+        let receipt = receipt.take();
+        async move {
+            if let Some(done) = receipt {
+                let _ = done.await;
+            }
+        }
     })
     .detach();
     std::thread::spawn(move || {
@@ -248,6 +283,7 @@ pub(crate) fn initialize(cx: &mut App, writable: bool) {
                 ..Default::default()
             });
         }
+        let _ = finished.send(());
     });
     cx.spawn(async move |cx| {
         while let Some(snapshot) = incoming.next().await {
@@ -389,7 +425,11 @@ fn run(
     };
     let mut monitors = std::collections::HashMap::new();
     let mut active: Option<Active> = None;
+    let mut checking: Option<reconcile::Job> = None;
     for record in &registry.records {
+        if stop.load(Ordering::Relaxed) {
+            return Ok(());
+        }
         let path = record.path(&cache);
         let mut loc = Location {
             record: record.clone(),
@@ -422,9 +462,13 @@ fn run(
                 loc.sink = Some(monitor.sink.clone());
                 monitors.insert(record.id, monitor);
                 loc.status = Status::Stale;
+                snapshot.queue_check(record.id);
             } else {
                 loc.status = Status::Failed
             }
+        } else if let Ok(counter) = db::open(&path, false).and_then(|c| db::Counter::load(&c)) {
+            // The index is local even while its source volume is absent.
+            loc.count = counter.count;
         }
         snapshot.locations.push(loc);
     }
@@ -469,23 +513,33 @@ fn run(
                             use std::os::unix::fs::PermissionsExt;
                             fs::set_permissions(&cache, fs::Permissions::from_mode(0o700))?;
                         }
-                        snapshot.queue.push_back(record);
+                        snapshot.queue_build(record, checking.as_ref());
                     }
                     Command::Pause(id, value) => {
                         if let Some(a) = active.as_ref().filter(|a| a.record.id == id) {
                             a.control.pause.store(value, Ordering::Relaxed);
+                        } else if let Some(job) = checking.as_ref().filter(|j| j.token == id) {
+                            job.control.pause.store(value, Ordering::Relaxed);
                         }
                     }
                     Command::Cancel(id) => {
                         if let Some(a) = active.as_ref().filter(|a| a.record.id == id) {
                             a.control.cancel.store(true, Ordering::Relaxed)
+                        } else if let Some(job) = checking.as_ref().filter(|j| j.token == id) {
+                            job.cancel();
+                            snapshot.checks.retain(|&id| id != job.record.id);
                         }
                     }
                     Command::Dequeue(id) => {
                         snapshot.queue.retain(|r| r.id != id);
+                        snapshot.checks.retain(|&r| r != id);
                     }
                     Command::CancelAll => {
                         snapshot.queue.clear();
+                        snapshot.checks.clear();
+                        if let Some(job) = &checking {
+                            job.cancel();
+                        }
                         if let Some(a) = &active {
                             a.control.cancel.store(true, Ordering::Relaxed)
                         }
@@ -505,14 +559,34 @@ fn run(
                         new.save(&cache)?;
                         if let Some(old) = registry.records.iter().find(|r| r.id == id) {
                             monitors.remove(&id);
-                            remove_files(&old.path(&cache));
+                            snapshot.checks.retain(|&r| r != id);
+                            if let Some(job) = checking.as_ref().filter(|j| j.record.id == id) {
+                                // Close SQLite before unlinking the database on Windows.
+                                job.cancel();
+                            } else {
+                                remove_files(&old.path(&cache));
+                            }
                         }
                         registry = new;
                         snapshot.locations.retain(|l| l.record.id != id);
                         snapshot.revision += 1;
                         snapshot.error = None;
                     }
+                    Command::Checked(token, result) => {
+                        if checking.as_ref().is_some_and(|j| j.token == token) {
+                            checking.take().unwrap().finish(
+                                result,
+                                &mut snapshot,
+                                &mut registry,
+                                &mut monitors,
+                            )?;
+                        }
+                    }
                     Command::Failed(id) => {
+                        snapshot.checks.retain(|&r| r != id);
+                        if let Some(job) = checking.as_ref().filter(|j| j.record.id == id) {
+                            job.cancel();
+                        }
                         if let Some(l) = snapshot.locations.iter_mut().find(|l| l.record.id == id) {
                             l.status = if l.record.verify().is_err() {
                                 Status::Offline
@@ -522,7 +596,10 @@ fn run(
                             monitors.remove(&id);
                         }
                     }
-                    Command::Finished(outcome) => {
+                    Command::Finished(token, outcome) => {
+                        if active.as_ref().is_none_or(|a| a.record.id != token) {
+                            return Ok(());
+                        }
                         let Some(mut a) = active.take() else {
                             return Ok(());
                         };
@@ -586,7 +663,11 @@ fn run(
             }
             snapshot.bytes = storage(&cache);
         }
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
         if active.is_none()
+            && checking.is_none()
             && let Some(record) = snapshot.queue.pop_front()
         {
             let control = Arc::new(Control::default());
@@ -605,7 +686,7 @@ fn run(
             let done = tx.clone();
             std::thread::spawn(move || {
                 let result = build::build(&record, &cache, control).map_err(|e| e.to_string());
-                let _ = done.send(Command::Finished(result));
+                let _ = done.send(Command::Finished(record.id, result));
             });
         }
         if let Some(a) = &active {
@@ -622,6 +703,11 @@ fn run(
             if check && l.status != Status::Failed {
                 if r.verify().is_err() {
                     monitors.remove(&r.id);
+                    l.sink = None;
+                    snapshot.checks.retain(|&id| id != r.id);
+                    if let Some(job) = checking.as_ref().filter(|j| j.record.id == r.id) {
+                        job.cancel();
+                    }
                     if l.status != Status::Offline {
                         l.status = Status::Offline;
                         dirty = true;
@@ -630,6 +716,15 @@ fn run(
                     continue;
                 }
                 if l.status == Status::Offline {
+                    let Ok(counter) =
+                        db::open(&r.path(&cache), true).and_then(|c| db::Counter::load(&c))
+                    else {
+                        l.status = Status::Failed;
+                        dirty = true;
+                        continue;
+                    };
+                    l.count = counter.count;
+                    l.bytes = database_size(&r.path(&cache));
                     let Ok(m) = Monitor::start(r, &cache) else {
                         l.status = Status::Failed;
                         dirty = true;
@@ -647,6 +742,12 @@ fn run(
                     }
                     l.sink = Some(m.sink.clone());
                     monitors.insert(r.id, m);
+                    if !snapshot.checks.contains(&r.id)
+                        && !active.as_ref().is_some_and(|a| a.record.root == r.root)
+                        && !snapshot.queue.iter().any(|q| q.root == r.root)
+                    {
+                        snapshot.checks.push_back(r.id);
+                    }
                     l.status = Status::Stale;
                     dirty = true;
                     snapshot.revision += 1;
@@ -655,9 +756,12 @@ fn run(
             let Some(m) = monitors.get(&r.id) else {
                 continue;
             };
+            if checking.as_ref().is_some_and(|job| job.record.id == r.id) {
+                continue;
+            }
             if m.pending() {
                 let path = r.path(&cache);
-                let result = (|| -> Result<Option<i64>> {
+                let result = (|| -> Result<Option<(i64, u64)>> {
                     if !build::room(&cache) {
                         m.drain();
                         return Err("Low disk space. Free up space and refresh the index.".into());
@@ -665,12 +769,23 @@ fn run(
                     build::update(&mut db::open(&path, true)?, r, &cache, m)
                 })();
                 match result {
-                    Ok(Some(count)) => {
+                    Ok(Some((count, _))) => {
                         l.count = count;
                         l.bytes = database_size(&path);
                         snapshot.revision += 1;
                     }
                     Ok(None) => {}
+                    // On Linux a watch can report the disappearing root
+                    // before the next volume poll. Retire that watch now.
+                    Err(_) if r.verify().is_err() => {
+                        monitors.remove(&r.id);
+                        snapshot.checks.retain(|&id| id != r.id);
+                        l.sink = None;
+                        l.status = Status::Offline;
+                        snapshot.revision += 1;
+                        dirty = true;
+                        continue;
+                    }
                     Err(e) => {
                         snapshot.error = Some(e.to_string());
                         m.lost.store(true, Ordering::Relaxed);
@@ -684,6 +799,40 @@ fn run(
                 dirty = true;
                 snapshot.revision += 1
             }
+        }
+        if active.is_none() && checking.is_none() && snapshot.queue.is_empty() {
+            while let Some(id) = snapshot.checks.pop_front() {
+                let Some(location) = snapshot
+                    .locations
+                    .iter()
+                    .find(|l| l.record.id == id && l.status == Status::Stale)
+                else {
+                    continue;
+                };
+                let Some(monitor) = monitors.get(&id) else {
+                    continue;
+                };
+                checking = Some(reconcile::Job::start(
+                    location,
+                    monitor.clone(),
+                    cache.clone(),
+                    tx.clone(),
+                ));
+                break;
+            }
+        }
+        if let Some(job) = &checking {
+            job.progress(&mut snapshot);
+            snapshot.bytes = storage(&cache);
+            dirty = true;
+        }
+    }
+    if let Some(job) = checking {
+        let removed = !registry.records.iter().any(|r| r.id == job.record.id);
+        let path = job.record.path(&cache);
+        job.shutdown();
+        if removed {
+            remove_files(&path);
         }
     }
     if let Some(a) = active {

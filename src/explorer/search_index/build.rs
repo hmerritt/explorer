@@ -21,6 +21,8 @@ pub(super) struct Progress {
     pub current: PathBuf,
     pub count: i64,
     pub skipped: usize,
+    pub changes: u64,
+    pub indexed: i64,
     pub bytes: u64,
     pub elapsed: Duration,
     pub phase: &'static str,
@@ -56,7 +58,7 @@ impl Control {
     }
 }
 
-struct Rules {
+pub(super) struct Rules {
     record: Record,
     cache: PathBuf,
     matcher: Arc<filters::Matcher>,
@@ -64,7 +66,7 @@ struct Rules {
     mounts: std::collections::HashSet<PathBuf>,
 }
 impl Rules {
-    fn new(record: &Record, cache: &Path, monitor: &Monitor) -> Result<Self> {
+    pub(super) fn new(record: &Record, cache: &Path, monitor: &Monitor) -> Result<Self> {
         Ok(Self {
             record: record.clone(),
             matcher: monitor.sink.matcher.clone(),
@@ -73,7 +75,20 @@ impl Rules {
             mounts: filesystem::index_mount_points()?,
         })
     }
-    fn flags(&self, path: &Path, dir: bool) -> Result<Option<i64>> {
+    pub(super) fn flags(&self, path: &Path, dir: bool) -> Result<Option<i64>> {
+        self.classify(path, dir, None)
+    }
+
+    pub(super) fn entry_flags(&self, entry: &fs::DirEntry) -> Result<Option<i64>> {
+        self.classify(&entry.path(), entry.file_type()?.is_dir(), Some(entry))
+    }
+
+    fn classify(
+        &self,
+        path: &Path,
+        dir: bool,
+        _entry: Option<&fs::DirEntry>,
+    ) -> Result<Option<i64>> {
         let name = path.file_name().ok_or("Missing filename")?;
         if (dir && filesystem::path_is_same_or_descendant(path, &self.cache))
             || self.record.excluded(path)
@@ -101,7 +116,11 @@ impl Rules {
         }
         #[cfg(any(windows, target_os = "macos"))]
         {
-            let meta = fs::symlink_metadata(path)?;
+            // Windows directory enumeration already returned the attributes.
+            let meta = match _entry {
+                Some(entry) => entry.metadata()?,
+                None => fs::symlink_metadata(path)?,
+            };
             if filesystem::should_hide_entry_with_metadata(
                 name,
                 path,
@@ -282,8 +301,17 @@ pub(super) fn update(
     record: &Record,
     cache: &Path,
     monitor: &Monitor,
-) -> Result<Option<i64>> {
-    let paths = monitor.drain();
+) -> Result<Option<(i64, u64)>> {
+    update_paths(c, record, cache, monitor, monitor.drain())
+}
+
+pub(super) fn update_paths(
+    c: &mut Connection,
+    record: &Record,
+    cache: &Path,
+    monitor: &Monitor,
+    paths: Vec<PathBuf>,
+) -> Result<Option<(i64, u64)>> {
     if paths.is_empty() {
         return Ok(None);
     }
@@ -292,7 +320,7 @@ pub(super) fn update(
     let mut queue: std::collections::VecDeque<_> = paths.into();
     let tx = c.transaction()?;
     let mut counter = db::Counter::load(&tx)?;
-    let mut changed = false;
+    let mut changes = 0;
     let mut seen = 0;
     while let Some(path) = queue.pop_front() {
         seen += 1;
@@ -325,16 +353,17 @@ pub(super) fn update(
                 && (prev ^ flags) & db::DIR == 0
             {
                 if prev != flags {
-                    changed = true;
+                    changes += 1;
                     tx.execute("UPDATE entries SET flags=? WHERE id=?", [flags, id])?;
                 }
                 continue;
             }
-            changed = true;
-            counter.count -= db::delete_tree(&tx, id)?;
+            let removed = db::delete_tree(&tx, id)?;
+            changes += removed as u64;
+            counter.count -= removed;
         }
         if let Some(flags) = flags {
-            changed = true;
+            changes += 1;
             counter.insert(&tx, pid, name, flags)?;
             if flags & db::DIR != 0 {
                 monitor.directory(&path);
@@ -348,10 +377,11 @@ pub(super) fn update(
             }
         }
     }
-    if !changed {
+    if changes == 0 {
         return Ok(None);
     }
     counter.save(&tx)?;
+    record.verify()?;
     tx.commit()?;
-    Ok(Some(counter.count))
+    Ok(Some((counter.count, changes)))
 }

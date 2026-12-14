@@ -2,7 +2,7 @@ use super::filesystem::EntryVisibility;
 use super::*;
 use crate::explorer::recursive_search::{RecursiveSearchProgress, recursive_search_entries};
 
-fn fixture() -> (tempfile::TempDir, Source, Arc<Monitor>) {
+pub(super) fn fixture() -> (tempfile::TempDir, Source, Arc<Monitor>) {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("root");
     let cache = temp.path().join("cache");
@@ -303,11 +303,14 @@ fn opt_in_publish_restart_and_remove() {
             assert!(index.exists());
             tx.send(Command::Remove(first_id.unwrap())).unwrap();
             wait(|s| s.locations.is_empty());
-            assert!(!index.exists());
             assert!(root.join("report.txt").exists());
         }
         stop.store(true, Ordering::Relaxed);
         thread.join().unwrap();
+        if restart {
+            // An active check closes its writer before the file can be unlinked.
+            assert!(!cache.join(format!("{}.sqlite", first_id.unwrap())).exists());
+        }
     }
 }
 
@@ -352,16 +355,25 @@ fn indexing_options_open_from_view_but_not_the_status_bar(cx: &mut gpui::TestApp
         sender: Some(tx),
         window: None,
     });
-    let (view, cx) = test_view_entity_at_path(cx, source.root);
+    let (view, cx) = test_view_entity_at_path(cx, source.root.clone());
     for status in [
+        Status::Restoring,
+        Status::Stale,
         Status::Ready,
         Status::Offline,
-        Status::Stale,
         Status::Failed,
-        Status::Restoring,
     ] {
         cx.update_entity(&view, |_, cx| {
             cx.global_mut::<SearchIndexService>().state.locations[0].status = status;
+            let search = super::source(cx, &source.root, true.into());
+            assert_eq!(
+                search.map(|s| s.stale),
+                match status {
+                    Status::Restoring | Status::Stale => Some(true),
+                    Status::Ready => Some(false),
+                    Status::Offline | Status::Failed => None,
+                }
+            );
             cx.notify();
         });
         cx.run_until_parked();
@@ -719,4 +731,221 @@ fn sequential_builds_cancel_and_recover_without_replacing_good_indexes() {
     assert!(old.path(&cache).exists());
     stop.store(true, Ordering::Relaxed);
     thread.join().unwrap();
+}
+// Changes made after dropping the old monitor must be discovered by the walk,
+// even when no filesystem events are delivered to the new monitor.
+#[test]
+fn reconcile_offline_changes_preserves_ids_and_scoped_search() {
+    let (_tmp, mut s, watch) = fixture();
+    drop(watch);
+    let cache = s.database.parent().unwrap();
+    let conn = db::open(&s.database, false).unwrap();
+    let stable = db::directory(&conn, Path::new("a")).unwrap().unwrap();
+    let version = || {
+        conn.query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0))
+            .unwrap()
+    };
+    let before = version();
+    let check = || {
+        let monitor = Monitor::start(&s.record, cache).unwrap();
+        let control = Control::default();
+        reconcile::run(&s.record, cache, &monitor, &control).unwrap();
+        let p = control.progress.lock().unwrap().clone();
+        assert_eq!(p.skipped, 0);
+        assert_eq!(
+            p.indexed,
+            conn.query_row("SELECT count(*) FROM entries", [], |r| r.get::<_, i64>(0))
+                .unwrap()
+        );
+        p.changes
+    };
+    assert_eq!(check(), 0);
+    assert_eq!(version(), before);
+    fs::rename(s.root.join("a/deep"), s.root.join("b/moved")).unwrap();
+    fs::rename(s.root.join("needle"), s.root.join("now-renamed")).unwrap();
+    fs::remove_file(s.root.join("a/needle")).unwrap();
+    fs::create_dir_all(s.root.join("a/needle/new")).unwrap();
+    fs::write(s.root.join("a/needle/new/created"), []).unwrap();
+    fs::remove_dir_all(s.root.join("b/deep")).unwrap();
+    fs::write(s.root.join("b/deep"), []).unwrap();
+    fs::write(s.root.join("skip/not-in-index"), []).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        fs::write(
+            s.root
+                .join(std::ffi::OsString::from_vec(b"new-\xff".to_vec())),
+            [],
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(s.root.join("b"), s.root.join("alias")).unwrap();
+    }
+    assert!(check() > 0);
+    assert_eq!(check(), 0);
+    assert_eq!(db::directory(&conn, Path::new("a")).unwrap(), Some(stable));
+    assert!(db::directory(&conn, Path::new("a/deep")).unwrap().is_none());
+    assert!(db::directory(&conn, Path::new("b/deep")).unwrap().is_none());
+    assert!(db::directory(&conn, Path::new("skip")).unwrap().is_none());
+    assert_eq!(paths(&s, "renamed"), [s.root.join("now-renamed")]);
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        assert!(
+            db::find(&conn, 0, std::ffi::OsStr::from_bytes(b"new-\xff"))
+                .unwrap()
+                .is_some()
+        );
+        assert!(db::directory(&conn, Path::new("alias")).unwrap().is_none());
+    }
+    s.root.push("a");
+    assert_eq!(paths(&s, "created"), [s.root.join("needle/new/created")]);
+    s.root.pop();
+    s.root.push("b");
+    assert_eq!(paths(&s, "needle"), [s.root.join("moved/Needle.txt")]);
+}
+
+#[test]
+fn reconcile_uses_saved_filters_and_rejects_a_replacement_volume() {
+    let (_tmp, mut s, old) = fixture();
+    drop(old);
+    let cache = s.database.parent().unwrap();
+    s.record.rules.dotfiles = true;
+    s.record.rules.hidden = true;
+    s.record.rules.patterns = vec!["*.log".into(), "obj/".into()];
+    fs::create_dir_all(s.root.join("a/obj")).unwrap();
+    fs::write(s.root.join("a/obj/file"), []).unwrap();
+    fs::write(s.root.join("a/event.LOG"), []).unwrap();
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        fs::write(s.root.join("secret"), []).unwrap();
+        set_hidden(&s.root.join("secret"), true);
+    }
+    let m = Monitor::start(&s.record, cache).unwrap();
+    let c = db::open(&s.database, false).unwrap();
+    let control = Control::default();
+    reconcile::run(&s.record, cache, &m, &control).unwrap();
+    assert!(db::directory(&c, Path::new("a/obj")).unwrap().is_none());
+    assert!(db::directory(&c, Path::new(".secret")).unwrap().is_none());
+    assert!(db::find(&c, 0, "secret".as_ref()).unwrap().is_none());
+    let a = db::directory(&c, Path::new("a")).unwrap().unwrap();
+    assert!(db::find(&c, a, "event.LOG".as_ref()).unwrap().is_none());
+    let mut volume = serde_json::to_value(&s.record.volume).unwrap();
+    volume["source"] = serde_json::to_value(NativePath(PathBuf::from("replacement"))).unwrap();
+    s.record.volume = serde_json::from_value(volume).unwrap();
+    fs::remove_file(s.root.join("needle")).unwrap();
+    assert!(reconcile::run(&s.record, cache, &m, &control).is_err());
+    assert!(db::find(&c, 0, "needle".as_ref()).unwrap().is_some());
+}
+
+#[test]
+fn paused_check_keeps_live_updates_and_search_working_until_cancel() {
+    let (_tmp, s, monitor) = fixture();
+    let cache = s.database.parent().unwrap();
+    let control = Control::default();
+    control.pause.store(true, Ordering::Relaxed);
+    std::thread::scope(|scope| {
+        let check = scope.spawn(|| reconcile::run(&s.record, cache, &monitor, &control));
+        let path = s.root.join("concurrent");
+        fs::write(&path, []).unwrap();
+        monitor.sink.send(path.clone());
+        let mut observed = false;
+        for _ in 0..150 {
+            if control.progress.lock().unwrap().phase == "Paused"
+                && paths(&s, "concurrent") == [path.clone()]
+            {
+                observed = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        control.cancel.store(true, Ordering::Relaxed);
+        assert!(check.join().unwrap().is_err());
+        assert!(observed);
+        assert_eq!(paths(&s, "concurrent"), [path]);
+    });
+}
+
+#[test]
+fn resumed_check_completes_the_walk() {
+    let (_tmp, s, old) = fixture();
+    drop(old);
+    let cache = s.database.parent().unwrap();
+    fs::write(s.root.join("offline"), []).unwrap();
+    let monitor = Monitor::start(&s.record, cache).unwrap();
+    let control = Control::default();
+    control.pause.store(true, Ordering::Relaxed);
+    std::thread::scope(|scope| {
+        let task = scope.spawn(|| reconcile::run(&s.record, cache, &monitor, &control));
+        for _ in 0..150 {
+            if control.progress.lock().unwrap().phase == "Paused" {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let paused = control.progress.lock().unwrap().clone();
+        control.pause.store(false, Ordering::Relaxed);
+        task.join().unwrap().unwrap();
+        assert_eq!(paused.phase, "Paused");
+        assert_eq!(paused.count, 0);
+        assert_eq!(control.progress.lock().unwrap().changes, 1);
+        assert_eq!(paths(&s, "offline"), [s.root.join("offline")]);
+    });
+}
+
+#[test]
+fn startup_and_reconnection_reconcile_once_and_clear_skipped_entries() {
+    let (temp, mut s, monitor) = fixture();
+    drop(monitor);
+    let cache = s.database.parent().unwrap().to_owned();
+    s.record.skipped = 7;
+    Registry {
+        records: vec![s.record.clone()],
+    }
+    .save(&cache)
+    .unwrap();
+    fs::write(s.root.join("before-start"), []).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let (mut updates, mut states) = futures::channel::mpsc::channel(64);
+    let stop = Arc::new(AtomicBool::new(false));
+    let handle = std::thread::spawn({
+        let cache = cache.clone();
+        let stop = stop.clone();
+        let tx = tx.clone();
+        move || run(cache, tx, rx, &mut updates, stop).unwrap()
+    });
+    let mut wait = |status: Status| {
+        let start = Instant::now();
+        loop {
+            while let Ok(snapshot) = states.try_recv() {
+                assert!(snapshot.error.is_none(), "{:?}", snapshot.error);
+                if let Some(l) = snapshot.locations.first()
+                    && l.status == status
+                    && snapshot.check.is_none()
+                {
+                    assert_eq!(l.record.id, s.record.id);
+                    assert!(snapshot.build.is_none() && snapshot.checks.is_empty());
+                    return l.count;
+                }
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(15),
+                "location did not reach expected state"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let before = wait(Status::Ready);
+    assert_eq!(paths(&s, "before-start").len(), 1);
+    let saved: Registry =
+        serde_json::from_slice(&fs::read(cache.join("locations.json")).unwrap()).unwrap();
+    assert_eq!(saved.records[0].skipped, 0);
+    let unplugged = temp.path().join("unplugged");
+    fs::rename(&s.root, &unplugged).unwrap();
+    assert_eq!(wait(Status::Offline), before);
+    fs::write(unplugged.join("while-offline"), []).unwrap();
+    fs::rename(unplugged, &s.root).unwrap();
+    assert_eq!(wait(Status::Ready), before + 1);
+    assert_eq!(paths(&s, "while-offline").len(), 1);
+    stop.store(true, Ordering::Relaxed);
+    handle.join().unwrap();
 }

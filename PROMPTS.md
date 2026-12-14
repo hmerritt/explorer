@@ -1,9 +1,5 @@
 ## 1
 
-- Search index tweaks and improvements:
-    - Remove the "Indexed" button on the bottom status bar
-    - Indexing options UI/UX needs improving
-
 - Settings UI
     - The app already has a lot of power in JSON settings: view mode, hidden files, extensions, sidebar pins, WSL visibility, columns, native icons, context menu commands. A real settings window would make existing functionality discoverable immediately. This is probably the best 80/20 feature.
     - context-menu
