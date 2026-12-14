@@ -1,7 +1,7 @@
 use super::*;
 use crate::explorer::{
     RenameCancel, RenameCommit,
-    properties::check_box,
+    icons::{drive_icon, folder_icon_sized, nav_icon_font},
     remote_dialog::DialogTextInput,
     tooltip::{explorer_tooltip, middle_ellipsized_text},
 };
@@ -88,28 +88,25 @@ pub(super) struct Options {
     message: Option<String>,
     focus: Option<FocusHandle>,
     targets: std::cell::RefCell<std::collections::HashMap<gpui::ElementId, TabTarget>>,
+    expanded_scan: Option<(u64, bool)>,
     rows: ScrollHandle,
+    // Scrolls the editor in split view, or the full page when stacked.
     body: ScrollHandle,
 }
 
-pub(in crate::explorer) fn open(path: Option<PathBuf>, parent: &Window, cx: &mut App) {
+pub(in crate::explorer) fn open(parent: &Window, cx: &mut App) {
     let Some(service) = cx.try_global::<SearchIndexService>() else {
         return;
     };
     if let Some(handle) = service.window
         && handle
-            .update(cx, |options, window, cx| {
-                if let Some(path) = path.clone() {
-                    options.select(path, cx)
-                }
-                window.activate_window();
-            })
+            .update(cx, |_, window, _| window.activate_window())
             .is_ok()
     {
         return;
     }
     let mut options = WindowOptions {
-        window_bounds: Some(WindowBounds::centered(size(px(750.), px(690.)), cx)),
+        window_bounds: Some(WindowBounds::centered(size(px(860.), px(660.)), cx)),
         window_min_size: Some(size(px(560.), px(390.))),
         titlebar: Some(TitlebarOptions {
             title: Some("Indexing Options".into()),
@@ -125,14 +122,11 @@ pub(in crate::explorer) fn open(path: Option<PathBuf>, parent: &Window, cx: &mut
                 .detach();
             let mut view = Options::default();
             let state = &cx.global::<SearchIndexService>().state;
-            if let Some(path) = path
-                .or_else(|| {
-                    state
-                        .build
-                        .as_ref()
-                        .or(state.check.as_ref())
-                        .map(|p| p.root.clone())
-                })
+            if let Some(path) = state
+                .build
+                .as_ref()
+                .or(state.check.as_ref())
+                .map(|p| p.root.clone())
                 .or_else(|| state.locations.first().map(|l| l.record.root.0.clone()))
             {
                 view.select(path, cx)
@@ -147,6 +141,9 @@ pub(in crate::explorer) fn open(path: Option<PathBuf>, parent: &Window, cx: &mut
 
 impl Options {
     fn sync(&mut self, state: &Snapshot) {
+        if self.expanded_scan != scan_key(state) {
+            self.expanded_scan = None;
+        }
         if let Some(id) = self.removing
             && (!state.locations.iter().any(|l| l.record.id == id) || state.error.is_some())
         {
@@ -492,55 +489,149 @@ impl Options {
     }
 }
 
-const BORDER: u32 = 0xd6d6d6;
-const MUTED: u32 = 0x555555;
-const ACCENT: u32 = 0x0067b8;
+const BACKGROUND: u32 = 0xf3f3f3;
+const SURFACE: u32 = 0xffffff;
+const BORDER: u32 = 0xe1e1e1;
+const TEXT: u32 = 0x1a1a1a;
+const MUTED: u32 = 0x616161;
+const ACCENT: u32 = 0x0067c0;
+const SELECTED: u32 = 0xe5f1fb;
+const HEALTHY: u32 = 0x0f7b0f;
+const WARNING: u32 = 0x925400;
+const ERROR: u32 = 0xb32628;
+
+const CHECK_MARK: &str = "\u{E73E}";
+const INSET: f32 = 20.;
+const SIDEBAR: f32 = 300.;
+const BREAKPOINT: f32 = 740.;
+
+fn scan_key(state: &Snapshot) -> Option<(u64, bool)> {
+    state
+        .build
+        .as_ref()
+        .map(|p| (p.id, false))
+        .or_else(|| state.check.as_ref().map(|p| (p.id, true)))
+}
+
+fn column() -> gpui::Div {
+    div().flex().flex_col().min_w(px(0.))
+}
+
+fn line() -> gpui::Div {
+    div().flex().items_center().min_w(px(0.)).gap(px(8.))
+}
+
+fn group() -> gpui::Div {
+    column()
+        .flex_none()
+        .bg(rgb(SURFACE))
+        .rounded(px(8.))
+        .border_1()
+        .border_color(rgb(BORDER))
+}
+
+fn secondary() -> gpui::Div {
+    div()
+        .text_size(px(12.))
+        .line_height(px(16.))
+        .text_color(rgb(MUTED))
+}
+
+fn title() -> gpui::Div {
+    div()
+        .text_size(px(18.))
+        .line_height(px(24.))
+        .font_weight(FontWeight::SEMIBOLD)
+}
 
 fn heading(label: impl Into<gpui::SharedString>) -> gpui::Div {
     div()
         .text_size(px(14.))
+        .line_height(px(20.))
         .font_weight(FontWeight::SEMIBOLD)
         .child(label.into())
+}
+
+fn check_box(value: Option<bool>) -> gpui::Div {
+    let checked = value != Some(false);
+    div()
+        .flex_none()
+        .size(px(18.))
+        .rounded(px(4.))
+        .border_1()
+        .border_color(rgb(if checked { ACCENT } else { 0x757575 }))
+        .bg(rgb(if checked { ACCENT } else { SURFACE }))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_color(rgb(SURFACE))
+        .text_size(px(12.))
+        .line_height(px(14.))
+        .font(nav_icon_font())
+        .when(value == Some(true), |d| d.child(CHECK_MARK))
+        .when(value.is_none(), |d| {
+            d.child(div().w(px(10.)).h(px(2.)).bg(rgb(SURFACE)).rounded_full())
+        })
+}
+
+fn location_name(path: &Path) -> String {
+    path.file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy()
+        .into_owned()
 }
 
 fn path_label(
     id: impl Into<gpui::ElementId>,
     path: &Path,
-    reserved: f32,
-    font_size: f32,
+    width: f32,
     window: &Window,
     cx: &App,
 ) -> gpui::Stateful<gpui::Div> {
     let text = path.display().to_string();
     let shortened = middle_ellipsized_text(
         &text,
-        f32::from(window.viewport_size().width) - reserved,
+        width,
         &crate::settings::current_app_font(cx),
-        font_size,
+        12.,
         window,
     );
-    div()
+    secondary()
         .id(id)
-        .flex_1()
         .min_w(px(0.))
-        .truncate()
+        .whitespace_nowrap()
+        .overflow_hidden()
         .tooltip(explorer_tooltip(text))
         .child(shortened)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Region {
+    Footer,
+    OverviewOrLocations,
+    Editor,
 }
 
 struct TabTarget {
     handle: FocusHandle,
     top: std::rc::Rc<std::cell::Cell<gpui::Pixels>>,
+    region: Region,
     rendered: bool,
 }
 
 impl Options {
-    fn focusable(&self, id: impl Into<gpui::ElementId>, cx: &App) -> gpui::Stateful<gpui::Div> {
+    fn focusable(
+        &self,
+        id: impl Into<gpui::ElementId>,
+        region: Region,
+        cx: &App,
+    ) -> gpui::Stateful<gpui::Div> {
         let id = id.into();
         let mut targets = self.targets.borrow_mut();
         let target = targets.entry(id.clone()).or_insert_with(|| TabTarget {
             handle: cx.focus_handle().tab_stop(true),
             top: Default::default(),
+            region,
             rendered: false,
         });
         target.rendered = true;
@@ -555,7 +646,8 @@ impl Options {
             .track_focus(&target.handle)
             .border_1()
             .border_color(gpui::transparent_black())
-            .focus(|s| s.border_color(rgb(ACCENT)).bg(rgb(0xe5f3ff)))
+            .rounded(px(4.))
+            .focus(|s| s.border_color(rgb(TEXT)))
     }
 
     // GPUI advances focus, but scrollable divs don't reveal the new tab stop automatically.
@@ -573,25 +665,21 @@ impl Options {
         let Some((id, target)) = targets.iter().find(|(_, t)| t.handle.is_focused(window)) else {
             return;
         };
-        if let gpui::ElementId::Name(label) = id
-            && (label == "Close"
-                || Some(label.as_ref()) == self.primary(&cx.global::<SearchIndexService>().state))
-        {
-            return;
-        }
-        let top = if let gpui::ElementId::NamedInteger(name, i) = id
+        let stacked = window.viewport_size().width < px(BREAKPOINT);
+        let (top, bottom) = if let gpui::ElementId::NamedInteger(name, i) = id
             && name == "indexed-location"
         {
             self.rows.scroll_to_item(*i as usize);
-            self.rows.bounds().top()
+            (self.rows.bounds().top(), self.rows.bounds().bottom())
         } else {
-            target.top.get()
+            (target.top.get() - px(12.), target.top.get() + px(36.))
         };
+        if target.region == Region::Footer || (!stacked && target.region != Region::Editor) {
+            return;
+        }
         let viewport = self.body.bounds();
         let mut offset = self.body.offset();
-        let delta = (viewport.top() + px(12.) - top).max(px(0.))
-            + (viewport.bottom() - px(32.) - top).min(px(0.));
-        offset.y += delta;
+        offset.y += (viewport.top() - top).max(px(0.)) + (viewport.bottom() - bottom).min(px(0.));
         self.body.set_offset(offset);
     }
 
@@ -599,23 +687,37 @@ impl Options {
         &self,
         cx: &Context<Self>,
         label: &'static str,
+        region: Region,
         primary: bool,
         action: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) -> AnyElement {
-        self.focusable(label, cx)
+        self.focusable(label, region, cx)
             .debug_selector(move || label.into())
             .flex_none()
             .flex()
             .items_center()
             .justify_center()
-            .min_w(px(78.))
-            .h(px(28.))
-            .px(px(10.))
-            .border_color(rgb(if primary { ACCENT } else { 0xc7c7c7 }))
-            .bg(rgb(0xfdfdfd))
-            .when(primary, |d| d.font_weight(FontWeight::SEMIBOLD))
-            .hover(|s| s.bg(rgb(0xe5f3ff)).border_color(rgb(ACCENT)))
-            .active(|s| s.bg(rgb(0xcce4f7)))
+            .min_w(px(if region == Region::Footer { 84. } else { 64. }))
+            .h(px(32.))
+            .px(px(12.))
+            .border_color(rgb(BORDER))
+            .bg(rgb(SURFACE))
+            .when(label.starts_with("Remove") || label == "Cancel all", |d| {
+                d.text_color(rgb(ERROR))
+            })
+            .when(!primary, |d| {
+                d.hover(|s| s.bg(rgb(0xf9f9f9)))
+                    .active(|s| s.bg(rgb(BORDER)))
+            })
+            .when(primary, |d| {
+                d.font_weight(FontWeight::SEMIBOLD)
+                    .bg(rgb(ACCENT))
+                    .border_color(rgb(ACCENT))
+                    .text_color(rgb(SURFACE))
+                    .hover(|s| s.bg(rgb(0x1976c6)))
+                    .active(|s| s.bg(rgb(0x3184cd)))
+                    .focus(|s| s.border_color(rgb(TEXT)))
+            })
             .on_click(cx.listener(move |this, _: &ClickEvent, w, cx| {
                 action(this, w, cx);
                 cx.notify()
@@ -623,9 +725,7 @@ impl Options {
             .child(label)
             .into_any_element()
     }
-}
 
-impl Options {
     fn progress(
         &self,
         p: &Progress,
@@ -634,90 +734,124 @@ impl Options {
         window: &Window,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let elapsed = p.elapsed.as_secs();
         let paused = p.phase == "Paused";
+        let full = p.phase == "Low disk space";
         let id = p.id;
         let units = if checking { "entries checked" } else { "items" };
-        div()
-            .flex_none()
-            .flex()
-            .flex_col()
-            .gap_1()
+        let expanded = self.expanded_scan.is_some();
+        let region = Region::OverviewOrLocations;
+        let narrow = window.viewport_size().width < px(BREAKPOINT);
+        let summary = column()
+            .flex_1()
             .child(
-                div()
+                title()
                     .id("build-root")
+                    .whitespace_nowrap()
+                    .overflow_hidden()
                     .tooltip(explorer_tooltip(p.root.display().to_string()))
-                    .truncate()
-                    .text_color(rgb(0x003399))
-                    .text_size(px(16.))
-                    .child(format!(
-                        "{} · {} {units} · {}",
-                        p.phase,
-                        p.count.separate_with_commas(),
-                        p.root.display()
-                    )),
+                    .when(full, |s| s.text_color(rgb(WARNING)))
+                    .child(format!("{} · {}", p.phase, location_name(&p.root))),
             )
-            .when(!paused && p.phase != "Low disk space", |d| {
-                d.child(linear_indeterminate(
-                    "index-build-progress",
-                    LinearProgressStyle::explorer_copy_green(),
-                ))
-            })
-            .when(!p.current.as_os_str().is_empty(), |d| {
-                d.child(div().flex().child(path_label(
-                    "current-path",
-                    &p.current,
-                    36.,
-                    13.,
-                    window,
-                    cx,
-                )))
-            })
-            .when(p.phase == "Low disk space", |d| {
-                d.child("Free up disk space to continue indexing.")
-            })
-            .when(checking, |row| {
-                row.child(
-                    div()
-                        .id("check-changes")
-                        .debug_selector(|| "check-changes".into())
-                        .child(format!(
-                            "{} changes applied",
-                            p.changes.separate_with_commas()
-                        )),
-                )
-            })
-            .child(format!(
+            .child(secondary().child(format!("{} {units}", p.count.separate_with_commas())));
+        let controls = line()
+            .flex_none()
+            .child(
+                self.focusable("scan-details", region, cx)
+                    .debug_selector(|| "scan-details".into())
+                    .rounded(px(4.))
+                    .px(px(4.))
+                    .text_color(rgb(ACCENT))
+                    .hover(|s| s.bg(rgb(BORDER)))
+                    .active(|s| s.bg(rgb(0xd6d6d6)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.expanded_scan = (!expanded).then_some((id, checking));
+                        cx.notify();
+                    }))
+                    .child(if expanded {
+                        "Hide details"
+                    } else {
+                        "Show details"
+                    }),
+            )
+            .child(self.button(
+                cx,
+                if paused { "Resume" } else { "Pause" },
+                region,
+                false,
+                move |_, _, cx| {
+                    cx.global::<SearchIndexService>()
+                        .send(Command::Pause(id, !paused))
+                },
+            ))
+            .child(
+                self.button(cx, "Cancel current", region, false, move |_, _, cx| {
+                    cx.global::<SearchIndexService>().send(Command::Cancel(id))
+                }),
+            )
+            .when(queued > 0, |d| {
+                d.child(self.button(cx, "Cancel all", region, false, |_, _, cx| {
+                    cx.global::<SearchIndexService>().send(Command::CancelAll)
+                }))
+            });
+        let header = if narrow { column().gap(px(8.)) } else { line() };
+        let mut view = column()
+            .gap(px(8.))
+            .child(header.child(summary).child(controls));
+        if full {
+            view = view.child(
+                secondary()
+                    .text_color(rgb(WARNING))
+                    .child("Free up disk space to continue indexing."),
+            );
+        } else if paused {
+            // Keep the pane heights stable when pausing or resuming a scan.
+            view = view.child(div().h(px(4.)).bg(rgb(BORDER)));
+        } else {
+            view = view.child(linear_indeterminate(
+                "index-build-progress",
+                LinearProgressStyle {
+                    color: ACCENT,
+                    track_color: 0xdbe8fa,
+                    height: 4.,
+                },
+            ));
+        }
+        if expanded {
+            let elapsed = p.elapsed.as_secs();
+            let metrics = format!(
                 "{} items/s    ·    {}m {:02}s elapsed    ·    {} skipped    ·    {} queued",
                 (p.count as u64 / elapsed.max(1)).separate_with_commas(),
                 elapsed / 60,
                 elapsed % 60,
                 p.skipped,
                 queued
-            ))
-            .child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .child(self.button(
-                        cx,
-                        if paused { "Resume" } else { "Pause" },
-                        false,
-                        move |_, _, cx| {
-                            cx.global::<SearchIndexService>()
-                                .send(Command::Pause(id, !paused))
-                        },
-                    ))
-                    .child(self.button(cx, "Cancel current", false, move |_, _, cx| {
-                        cx.global::<SearchIndexService>().send(Command::Cancel(id))
-                    }))
-                    .when(queued > 0, |d| {
-                        d.child(self.button(cx, "Cancel all", false, |_, _, cx| {
-                            cx.global::<SearchIndexService>().send(Command::CancelAll)
-                        }))
-                    }),
-            )
-            .into_any_element()
+            );
+            let stats =
+                line()
+                    .flex_wrap()
+                    .child(secondary().child(metrics))
+                    .when(checking, |row| {
+                        row.child(
+                            secondary()
+                                .id("check-changes")
+                                .debug_selector(|| "check-changes".into())
+                                .child(format!(
+                                    "{} changes applied",
+                                    p.changes.separate_with_commas()
+                                )),
+                        )
+                    });
+            let mut details = column()
+                .id("scan-stats")
+                .debug_selector(|| "scan-stats".into())
+                .gap(px(4.));
+            if !p.current.as_os_str().is_empty() {
+                let width = f32::from(window.viewport_size().width) - 2. * INSET;
+                details = details.child(path_label("current-path", &p.current, width, window, cx));
+            }
+            view = view.child(details.child(stats));
+        }
+        view.into_any_element()
     }
 
     fn overview(
@@ -726,116 +860,159 @@ impl Options {
         enabled: bool,
         window: &Window,
         cx: &Context<Self>,
-    ) -> AnyElement {
+    ) -> gpui::Div {
         let total: i64 = state.locations.iter().map(|l| l.count).sum();
         let has = |status| state.locations.iter().any(|l| l.status == status);
-        let health = if !enabled {
-            "Indexing is unavailable here. Open the primary Explorer window."
+        let warning = if !enabled {
+            Some((
+                "Indexing unavailable",
+                "Open the primary Explorer window to manage indexing.",
+                WARNING,
+            ))
         } else if state.error.is_some() || has(Status::Failed) {
-            "Indexing needs attention. Select the affected location to rescan it."
+            Some((
+                "Indexing needs attention",
+                "Select the affected location to rescan it.",
+                ERROR,
+            ))
         } else if has(Status::Offline) {
-            "A location is offline. Reconnect its drive to search it."
+            Some((
+                "Location offline",
+                "Reconnect the drive to search it.",
+                WARNING,
+            ))
         } else if has(Status::Restoring) {
-            "Restoring folder monitoring…"
-        } else if state.check.is_some() || state.build.is_some() {
-            ""
+            Some(("Restoring folder monitoring…", "", ACCENT))
         } else if has(Status::Stale) {
-            "Some results may be outdated. Select a location to refresh its index."
-        } else if self.drafts.is_empty() {
-            "Add a local drive or folder to speed up searches in its subfolders."
-        } else if self.drafts.iter().any(|d| d.changed(state)) {
-            "Review the exclusions and submit the selected locations to apply your changes."
+            Some((
+                "Results may be outdated",
+                "Select a location to refresh its index.",
+                WARNING,
+            ))
         } else {
-            "Indexing complete."
+            None
         };
-        div()
-            .flex_none()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_size(px(18.))
-                            .text_color(rgb(0x003399))
-                            .child(format!(
-                                "{} {} indexed",
-                                total.separate_with_commas(),
-                                if total == 1 { "item" } else { "items" }
-                            )),
+        let mut view = column().flex_none().gap(px(8.));
+        if let Some(p) = state.build.as_ref().or(state.check.as_ref()) {
+            view = view.child(self.progress(
+                p,
+                state.queue.len() + state.checks.len(),
+                state.build.is_none(),
+                window,
+                cx,
+            ));
+            if let Some((status, hint, color)) = warning {
+                view = view.child(
+                    secondary()
+                        .text_color(rgb(color))
+                        .child(format!("{status}  {hint}")),
+                );
+            }
+        } else {
+            let (status, hint, color) = warning.unwrap_or_else(|| {
+                if self.drafts.iter().all(|d| d.location(state).is_none()) {
+                    (
+                        "Ready to index",
+                        "Choose which files and folders to exclude, then start indexing.",
+                        ACCENT,
                     )
-                    .child(
-                        div()
-                            .text_color(rgb(MUTED))
-                            .child(format!("{} used", format_size(Some(state.bytes)))),
-                    ),
+                } else if self.drafts.iter().any(|d| d.changed(state)) {
+                    (
+                        "Changes pending",
+                        "Review the exclusions before starting a scan.",
+                        ACCENT,
+                    )
+                } else {
+                    ("Indexing complete", "", HEALTHY)
+                }
+            });
+            let badge = div()
+                .id("index-status-icon")
+                .debug_selector(|| "index-status-icon".into())
+                .flex_none()
+                .size(px(18.))
+                .rounded_full()
+                .bg(rgb(color))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(rgb(SURFACE))
+                .text_size(px(12.))
+                .line_height(px(16.))
+                .when(color == HEALTHY, |d| d.font(nav_icon_font()))
+                .child(match color {
+                    HEALTHY => CHECK_MARK,
+                    ERROR | WARNING => "!",
+                    _ => "i",
+                });
+            let count = format!(
+                "{} {} indexed",
+                total.separate_with_commas(),
+                if total == 1 { "item" } else { "items" }
+            );
+            let usage = format!("{} used", format_size(Some(state.bytes)));
+            let summary = line()
+                .whitespace_nowrap()
+                .text_color(rgb(MUTED))
+                .child(badge)
+                .child(
+                    heading(status)
+                        .text_color(rgb(TEXT))
+                        .id("index-status")
+                        .debug_selector(|| "index-status".into()),
+                )
+                .child("·")
+                .child(
+                    div()
+                        .id("index-count")
+                        .debug_selector(|| "index-count".into())
+                        .child(count),
+                )
+                .child("·")
+                .child(
+                    div()
+                        .id("index-size")
+                        .debug_selector(|| "index-size".into())
+                        .child(usage),
+                );
+            view = view.child(summary).when(!hint.is_empty(), |d| {
+                d.child(secondary().pl(px(26.)).child(hint))
+            });
+        }
+        view.when_some(state.error.clone(), |d, e| {
+            d.child(
+                secondary()
+                    .id("index-error")
+                    .debug_selector(|| "index-error".into())
+                    .whitespace_nowrap()
+                    .overflow_hidden()
+                    .text_color(rgb(ERROR))
+                    .tooltip(explorer_tooltip(e.clone()))
+                    .child(e),
             )
-            .when(!health.is_empty(), |d| {
-                d.child(div().text_color(rgb(MUTED)).child(health))
-            })
-            .when_some(state.build.as_ref().or(state.check.as_ref()), |d, p| {
-                d.child(self.progress(
-                    p,
-                    state.queue.len() + state.checks.len(),
-                    state.check.is_some(),
-                    window,
-                    cx,
-                ))
-            })
-            .when_some(state.error.clone(), |d, e| {
-                d.child(div().text_color(rgb(0xa4262c)).child(e))
-            })
-            .into_any_element()
+        })
     }
 
-    fn columns(
-        status: impl Into<gpui::SharedString>,
-        items: impl Into<gpui::SharedString>,
-        size: impl Into<gpui::SharedString>,
-    ) -> gpui::Div {
-        div()
-            .flex()
-            .flex_none()
-            .gap_2()
-            .child(div().w(px(151.)).truncate().child(status.into()))
-            .child(div().w(px(94.)).truncate().text_right().child(items.into()))
-            .child(div().w(px(84.)).truncate().text_right().child(size.into()))
-    }
-
-    fn locations(&self, state: &Snapshot, window: &Window, cx: &Context<Self>) -> AnyElement {
-        let header = div()
-            .flex()
-            .items_center()
-            .h(px(27.))
-            .bg(rgb(0xf6f6f6))
-            .px(px(9.))
-            .border_b_1()
-            .border_color(rgb(BORDER))
-            .text_color(rgb(MUTED))
-            .child(div().flex_1().pl(px(22.)).child("Location"))
-            .child(Self::columns("Status", "Items", "Size"));
-        let mut list = div()
+    fn locations(
+        &self,
+        state: &Snapshot,
+        stacked: bool,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let width = if stacked {
+            f32::from(window.viewport_size().width) - 2. * INSET
+        } else {
+            SIDEBAR
+        };
+        let mut list = column()
             .id("index-locations")
             .debug_selector(|| "index-locations".into())
             .track_scroll(&self.rows)
             .overflow_y_scroll()
-            .max_h(px(140.))
-            .min_h(px(56.));
-        if self.drafts.is_empty() {
-            list = list.child(
-                div()
-                    .flex()
-                    .h(px(56.))
-                    .items_center()
-                    .justify_center()
-                    .text_color(rgb(MUTED))
-                    .child("No locations added."),
-            );
-        }
+            .min_h(px(0.))
+            .rounded(px(7.))
+            .when(stacked, |d| d.flex_none().max_h(px(184.)));
         for (i, d) in self.drafts.iter().enumerate() {
             let location = d.location(state);
             let queued = state.queue.iter().position(|r| r.root.0 == d.root);
@@ -869,23 +1046,77 @@ impl Options {
                 };
                 (status, location.map(|l| (l.count, l.bytes)))
             };
-            let (items, bytes) = size.map_or_else(
-                || ("—".into(), "—".into()),
-                |(count, bytes)| (count.separate_with_commas(), format_size(Some(bytes))),
-            );
+
+            let color = match status.as_str() {
+                "Up to date" => HEALTHY,
+                "Offline" | "May be outdated" | "Low disk space" => WARNING,
+                "Scan failed" => ERROR,
+                "Not indexed" | "Paused" => MUTED,
+                _ => ACCENT,
+            };
+            let icon = if d.root.parent().is_none() {
+                drive_icon()
+            } else {
+                folder_icon_sized(20.).into_any_element()
+            };
+            let contents = column()
+                .flex_1()
+                .gap(px(2.))
+                .child(
+                    heading(location_name(&d.root))
+                        .whitespace_nowrap()
+                        .overflow_hidden(),
+                )
+                .child(path_label(
+                    ("location-path", i),
+                    &d.root,
+                    width - 82.,
+                    window,
+                    cx,
+                ))
+                .child(secondary().text_color(rgb(color)).child(status))
+                .when_some(size, |d, (count, bytes)| {
+                    d.child(
+                        secondary()
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .child(format!(
+                                "{} {}  ·  {}",
+                                count.separate_with_commas(),
+                                if count == 1 { "item" } else { "items" },
+                                format_size(Some(bytes))
+                            )),
+                    )
+                });
+            let selected = d.selected;
             list = list.child(
-                self.focusable(("indexed-location", i), cx)
+                self.focusable(("indexed-location", i), Region::OverviewOrLocations, cx)
                     .debug_selector(move || format!("indexed-location-{i}"))
                     .flex()
-                    .h(px(28.))
-                    .items_center()
-                    .gap_2()
-                    .px_2()
-                    .when(d.selected, |row| row.bg(rgb(0xcce8ff)))
-                    .hover(|s| s.bg(rgb(0xe5f3ff)))
+                    .flex_none()
+                    .items_start()
+                    .gap(px(8.))
+                    .px(px(12.))
+                    .py(px(8.))
+                    .relative()
+                    .when(selected, |row| {
+                        row.bg(rgb(SELECTED)).child(
+                            div()
+                                .absolute()
+                                .left(px(0.))
+                                .top(px(8.))
+                                .bottom(px(8.))
+                                .w(px(3.))
+                                .rounded_full()
+                                .bg(rgb(ACCENT)),
+                        )
+                    })
+                    .hover(move |s| s.bg(rgb(if selected { 0xdbeaf7 } else { BACKGROUND })))
+                    .active(|s| s.bg(rgb(BORDER)))
                     .child(
                         div()
                             .id(("select-location", i))
+                            .mt(px(1.))
                             .debug_selector(move || format!("select-location-{i}"))
                             .child(check_box(Some(d.selected)))
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -893,15 +1124,8 @@ impl Options {
                                 this.select_row(i, true, cx);
                             })),
                     )
-                    .child(path_label(
-                        ("location-path", i),
-                        &d.root,
-                        433.,
-                        13.,
-                        window,
-                        cx,
-                    ))
-                    .child(Self::columns(status, items, bytes))
+                    .child(icon)
+                    .child(contents)
                     .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
                         let toggle = e.modifiers().control
                             || e.modifiers().platform
@@ -910,11 +1134,12 @@ impl Options {
                     })),
             );
         }
-        div()
-            .flex_none()
+        column()
+            .bg(rgb(SURFACE))
+            .rounded(px(8.))
+            .min_h(px(0.))
             .border_1()
             .border_color(rgb(BORDER))
-            .child(header)
             .child(list)
             .into_any_element()
     }
@@ -922,6 +1147,8 @@ impl Options {
     fn checkbox(
         &mut self,
         label: &'static str,
+        name: &'static str,
+        explanation: &'static str,
         field: fn(&mut Exclusions) -> &mut bool,
         cx: &Context<Self>,
     ) -> AnyElement {
@@ -932,13 +1159,22 @@ impl Options {
             .map(|d| *field(&mut d.rules));
         let first = values.next().unwrap();
         let checked = values.all(|v| v == first).then_some(first);
-        self.focusable(label, cx)
+        self.focusable(label, Region::Editor, cx)
             .debug_selector(move || label.to_owned())
             .flex()
             .items_center()
-            .gap_2()
+            .gap(px(12.))
+            .px(px(12.))
+            .py(px(8.))
+            .hover(|s| s.bg(rgb(0xf9f9f9)))
+            .active(|s| s.bg(rgb(BACKGROUND)))
             .child(check_box(checked))
-            .child(label)
+            .child(
+                column()
+                    .flex_1()
+                    .child(name)
+                    .child(secondary().child(explanation)),
+            )
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.change_selected(|rules| *field(rules) = checked != Some(true));
                 cx.notify()
@@ -946,7 +1182,7 @@ impl Options {
             .into_any_element()
     }
 
-    fn editor(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    fn editor(&mut self, width: f32, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let input = self
             .pattern
             .input
@@ -958,12 +1194,13 @@ impl Options {
                         false,
                         cx.focus_handle().tab_index(0).tab_stop(true),
                     )
+                    .without_border()
                 })
             })
             .clone();
         let selected: Vec<_> = self.drafts.iter().filter(|d| d.selected).collect();
         let count = selected.len();
-        let mut folders = div().flex().flex_col().gap_1();
+        let mut folders = group().p(px(12.)).gap(px(8.));
         if let [d] = selected.as_slice() {
             let root = d.root.clone();
             folders = folders.child(
@@ -972,15 +1209,17 @@ impl Options {
                     .items_center()
                     .justify_between()
                     .child(heading("Excluded folders"))
-                    .child(self.button(cx, "Add folder…", false, move |this, _, cx| {
-                        this.choose(Some(root.clone()), None, cx)
-                    })),
+                    .child(self.button(
+                        cx,
+                        "Add folder…",
+                        Region::Editor,
+                        false,
+                        move |this, _, cx| this.choose(Some(root.clone()), None, cx),
+                    )),
             );
             if d.rules.excluded.is_empty() {
                 folders = folders.child(
-                    div()
-                        .text_color(rgb(MUTED))
-                        .child("No subfolders excluded."),
+                    secondary().child("All subfolders are included unless a rule excludes them."),
                 );
             }
             for (i, path) in d.rules.excluded.iter().enumerate() {
@@ -988,11 +1227,13 @@ impl Options {
                 let old = path.clone();
                 let remove = old.clone();
                 folders = folders.child(
-                    div()
-                        .flex()
-                        .gap_2()
-                        .items_center()
-                        .child(path_label(("folder", i), &path.0, 160., 13., window, cx))
+                    line()
+                        .child(folder_icon_sized(16.))
+                        .child(
+                            path_label(("folder", i), &path.0, width - 172., window, cx)
+                                .flex_1()
+                                .text_color(rgb(TEXT)),
+                        )
                         .child(self.rule_action(
                             cx,
                             "edit-folder",
@@ -1014,11 +1255,9 @@ impl Options {
                 );
             }
         } else {
-            folders = folders.child(heading("Excluded folders")).child(
-                div()
-                    .text_color(rgb(MUTED))
-                    .child("Select one location to change its excluded subfolders."),
-            );
+            folders = folders
+                .child(heading("Excluded folders"))
+                .child(secondary().child("Select one location to change its excluded subfolders."));
         }
         let mut patterns = std::collections::BTreeMap::new();
         for d in selected {
@@ -1026,13 +1265,25 @@ impl Options {
                 *patterns.entry(p.clone()).or_insert(0usize) += 1;
             }
         }
-        let mut editor = div().flex_none().flex().flex_col().gap_2()
-            .child(heading("Hidden items"))
-            .child(self.checkbox("Exclude hidden files and folders", |r| &mut r.hidden, cx))
-            .child(self.checkbox("Exclude dotfiles and dot-directories", |r| &mut r.dotfiles, cx))
-            .child(folders)
-            .child(heading("Exclude patterns"))
-            .child(div().text_color(rgb(MUTED)).child("Use *.log for files, node_modules/ for folders or **/build/*.tmp for relative paths."));
+        let hidden = group()
+            .child(self.checkbox(
+                "Exclude hidden files and folders",
+                "Hidden files and folders",
+                "Skip items marked hidden by the file system.",
+                |r| &mut r.hidden,
+                cx,
+            ))
+            .child(div().h(px(1.)).mx(px(12.)).bg(rgb(BORDER)))
+            .child(self.checkbox(
+                "Exclude dotfiles and dot-directories",
+                "Dotfiles and dot-folders",
+                "Skip names that start with a period, such as .git.",
+                |r| &mut r.dotfiles,
+                cx,
+            ));
+        let mut editor = group().gap(px(8.)).p(px(12.))
+            .child(heading("Exclusion patterns"))
+            .child(secondary().child("Use *.log for files, node_modules/ for folders, or **/build/*.tmp for paths relative to each location."));
         for (i, (pattern, n)) in patterns.into_iter().enumerate() {
             let edit = pattern.clone();
             let text = input.clone();
@@ -1046,12 +1297,18 @@ impl Options {
                             .id(("pattern", i))
                             .flex_1()
                             .min_w(px(0.))
-                            .truncate()
+                            .whitespace_nowrap()
+                            .overflow_hidden()
                             .tooltip(explorer_tooltip(pattern.clone()))
                             .child(pattern.clone()),
                     )
                     .when(n < count, |row| {
-                        row.child(format!("{n} of {count} locations"))
+                        row.child(
+                            secondary()
+                                .id(("pattern-scope", i))
+                                .debug_selector(move || format!("pattern-scope-{i}"))
+                                .child(format!("{n} of {count} locations")),
+                        )
                     })
                     .child(self.rule_action(
                         cx,
@@ -1090,7 +1347,7 @@ impl Options {
                     )),
             );
         }
-        editor
+        let patterns = editor
             .child(
                 div()
                     .flex()
@@ -1100,12 +1357,28 @@ impl Options {
                         div()
                             .flex_1()
                             .min_w(px(0.))
+                            .relative()
+                            .h(px(32.))
+                            .bg(rgb(SURFACE))
+                            .rounded(px(4.))
+                            .overflow_hidden()
                             .border_1()
-                            .border_color(gpui::transparent_black())
-                            .when(input.read(cx).focus_handle(cx).is_focused(window), |d| {
-                                d.border_color(rgb(ACCENT))
-                            })
-                            .child(input),
+                            .border_color(rgb(BORDER))
+                            .pt(px(1.))
+                            .child(input.clone())
+                            .child(
+                                div()
+                                    .absolute()
+                                    .bottom(px(0.))
+                                    .left(px(0.))
+                                    .right(px(0.))
+                                    .h(px(1.))
+                                    .bg(rgb(0x868686))
+                                    .when(
+                                        input.read(cx).focus_handle(cx).is_focused(window),
+                                        |d| d.h(px(2.)).bg(rgb(ACCENT)),
+                                    ),
+                            ),
                     )
                     .child(self.button(
                         cx,
@@ -1114,18 +1387,40 @@ impl Options {
                         } else {
                             "Add"
                         },
+                        Region::Editor,
                         false,
                         |this, _, cx| this.save_pattern(cx),
                     ))
                     .when(self.pattern.editing.is_some(), |row| {
-                        row.child(self.button(cx, "Cancel edit", false, |this, _, _| {
-                            this.pattern = PatternEdit::default()
-                        }))
+                        row.child(self.button(
+                            cx,
+                            "Cancel edit",
+                            Region::Editor,
+                            false,
+                            |this, _, _| this.pattern = PatternEdit::default(),
+                        ))
                     }),
             )
             .when_some(self.pattern.error.clone(), |d, error| {
-                d.child(div().text_color(rgb(0xa4262c)).child(error))
-            })
+                d.child(
+                    secondary()
+                        .id("pattern-error")
+                        .debug_selector(|| "pattern-error".into())
+                        .text_color(rgb(ERROR))
+                        .child(error),
+                )
+            });
+        column()
+            .flex_none()
+            .gap(px(12.))
+            .child(
+                column()
+                    .gap(px(8.))
+                    .child(heading("Exclusions"))
+                    .child(hidden),
+            )
+            .child(folders)
+            .child(patterns)
             .into_any_element()
     }
 }
@@ -1139,10 +1434,12 @@ impl Options {
         label: &'static str,
         action: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) -> AnyElement {
-        self.focusable((id, i), cx)
+        self.focusable((id, i), Region::Editor, cx)
             .debug_selector(move || format!("{id}-{i}"))
-            .px_1()
-            .text_color(rgb(ACCENT))
+            .px(px(4.))
+            .py(px(2.))
+            .flex_none()
+            .text_color(rgb(if label == "Remove" { ERROR } else { ACCENT }))
             .hover(|s| s.underline())
             .child(label)
             .on_click(cx.listener(move |this, _, window, cx| {
@@ -1158,9 +1455,13 @@ impl Options {
             .flex_none()
             .flex_wrap()
             .gap_2()
-            .child(self.button(cx, "Add location…", false, |this, _, cx| {
-                this.choose(None, None, cx)
-            }));
+            .child(self.button(
+                cx,
+                "Add location…",
+                Region::OverviewOrLocations,
+                false,
+                |this, _, cx| this.choose(None, None, cx),
+            ));
         let selected = self
             .drafts
             .iter()
@@ -1178,6 +1479,7 @@ impl Options {
                 actions = actions.child(self.button(
                     cx,
                     "Remove from queue",
+                    Region::OverviewOrLocations,
                     false,
                     move |_, _, cx| cx.global::<SearchIndexService>().send(Command::Dequeue(id)),
                 ));
@@ -1192,6 +1494,7 @@ impl Options {
                     } else {
                         "Remove location"
                     },
+                    Region::OverviewOrLocations,
                     false,
                     move |this, window, cx| this.remove(root.clone(), id, window, cx),
                 ));
@@ -1252,109 +1555,164 @@ impl Render for Options {
         let state = &service.state;
         self.sync(state);
         let primary = enabled.then(|| self.primary(state)).flatten();
-        let mut body = div()
+        let width = f32::from(window.viewport_size().width);
+        let stacked = width < BREAKPOINT;
+        let mut scroll = column()
             .id("index-options-scroll")
+            .debug_selector(|| "index-options-scroll".into())
             .track_scroll(&self.body)
             .overflow_y_scroll()
             .flex_1()
             .min_h(px(0.))
-            .p_4()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(self.overview(state, enabled, window, cx))
-            .child(heading("Indexed locations").mt_1())
-            .child(self.locations(state, window, cx));
-        let selected = self
-            .drafts
-            .iter()
-            .filter(|d| d.selected)
-            .collect::<Vec<_>>();
-        let count = selected.len();
-        if enabled {
-            body = body.child(self.location_actions(state, cx));
-            if let Some(error) = &self.message {
-                body = body.child(
-                    div()
-                        .flex_none()
-                        .text_color(rgb(0xa4262c))
-                        .child(error.clone()),
-                );
+            .p(px(INSET))
+            .when(stacked, |d| d.pt(px(12.)))
+            .gap(px(16.));
+        let body = if self.drafts.is_empty() {
+            scroll = scroll.items_center().justify_center();
+            if !enabled || state.error.is_some() {
+                scroll = scroll.child(self.overview(state, enabled, window, cx));
             }
-            if primary.is_some() {
-                let mut title = div()
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .mt_1()
-                    .pt_2()
-                    .border_t_1()
-                    .border_color(rgb(BORDER))
-                    .text_color(rgb(0x003399))
-                    .text_size(px(15.));
-                if let [d] = selected.as_slice() {
-                    title = title.child("Exclusions for").child(path_label(
-                        "selection-path",
-                        &d.root,
-                        138.,
-                        15.,
-                        window,
-                        cx,
-                    ));
-                    if let Some(l) = d.location(state)
-                        && l.record.skipped > 0
-                    {
-                        body = body.child(format!(
-                            "{} entries were skipped on the last scan.",
-                            l.record.skipped
-                        ));
-                    }
+            if enabled {
+                scroll = scroll.child(column().id("index-empty").debug_selector(|| "index-empty".into())
+                    .flex_none().items_center().gap(px(12.)).max_w(px(360.)).text_center()
+                    .child(folder_icon_sized(48.))
+                    .child(title().child("Search folders faster"))
+                    .child(div().text_color(rgb(MUTED)).child(
+                        "Add a local drive or folder to search its subfolders faster. Explorer indexes file names only."
+                    ))
+                    .child(self.button(cx, "Add location…", Region::OverviewOrLocations, true, |this, _, cx| this.choose(None, None, cx))));
+            }
+            scroll.into_any_element()
+        } else {
+            let overview = self.overview(state, enabled, window, cx);
+            let locations = column()
+                .id("locations-pane")
+                .debug_selector(|| "locations-pane".into())
+                .flex_none()
+                .min_h(px(0.))
+                .gap(px(8.))
+                .when(!stacked, |d| d.w(px(SIDEBAR)))
+                .child(heading("Locations"))
+                .child(self.locations(state, stacked, window, cx))
+                .when(enabled, |d| d.child(self.location_actions(state, cx)));
+            let details_width = width
+                - 2. * INSET
+                - if stacked {
+                    0.
                 } else {
-                    title = title.child(format!("Exclusions for {count} selected locations"));
+                    SIDEBAR + 2. * INSET + 1.
+                };
+            let selected = self
+                .drafts
+                .iter()
+                .filter(|d| d.selected)
+                .collect::<Vec<_>>();
+            let count = selected.len();
+            let mut details = column()
+                // Constrain wrapping during GPUI's first layout pass so the measured
+                // scroll extent matches the final editor height.
+                .w(px(details_width))
+                .id("exclusions-pane")
+                .debug_selector(|| "exclusions-pane".into())
+                .flex_none()
+                .gap(px(12.));
+            if let [d] = selected.as_slice() {
+                details = details.child(
+                    column()
+                        .child(
+                            title()
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .child(location_name(&d.root)),
+                        )
+                        .child(path_label(
+                            "selection-path",
+                            &d.root,
+                            details_width,
+                            window,
+                            cx,
+                        )),
+                );
+                if let Some(l) = d.location(state)
+                    && l.record.skipped > 0
+                {
+                    details = details.child(secondary().text_color(rgb(WARNING)).child(format!(
+                        "{} entries were skipped on the last scan.",
+                        l.record.skipped
+                    )));
                 }
-                body = body.child(title).child(self.editor(window, cx));
-            } else if !self.drafts.is_empty() {
-                body = body.child(
-                    div()
-                        .flex_none()
-                        .text_color(rgb(MUTED))
-                        .child(if count == 0 {
+            } else if count > 1 {
+                details = details.child(title().child(format!("{count} locations selected")));
+            }
+            if enabled {
+                if let Some(error) = &self.message {
+                    details =
+                        details.child(secondary().text_color(rgb(ERROR)).child(error.clone()));
+                }
+                if primary.is_some() {
+                    details = details.child(self.editor(details_width, window, cx));
+                } else {
+                    details = details.child(group().p(px(12.)).child(heading("Exclusions")).child(
+                        secondary().child(if count == 0 {
                             "Select one or more locations to edit exclusions."
                         } else {
                             "Exclusions cannot be edited for active or queued locations."
                         }),
-                );
+                    ));
+                }
             }
-        }
+            if stacked {
+                scroll
+                    .child(overview)
+                    .child(locations)
+                    .child(details)
+                    .into_any_element()
+            } else {
+                column()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .child(
+                        overview
+                            .px(px(INSET))
+                            .py(px(12.))
+                            .border_b_1()
+                            .border_color(rgb(BORDER)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_1()
+                            .min_h(px(0.))
+                            .child(locations.my(px(INSET)).mx(px(INSET)))
+                            .child(div().flex_none().w(px(1.)).bg(rgb(BORDER)))
+                            .child(
+                                scroll
+                                    .flex_none()
+                                    .flex_basis(px(details_width + 2. * INSET))
+                                    .child(details),
+                            ),
+                    )
+                    .into_any_element()
+            }
+        };
         let hint = match primary {
             Some("Rebuild") => "Rebuild to apply your exclusion changes.",
             Some("Refresh") => "Rescan with the saved exclusions.",
-            Some(_) => "Scans use disk resources. Only filenames are indexed.",
+            Some(_) => "Scans use disk resources. Only file names are indexed.",
             None => "",
         };
-        let footer = div()
+        let footer = line()
             .flex_none()
-            .flex()
-            .items_center()
-            .gap_2()
+            .bg(rgb(0xf9f9f9))
             .border_t_1()
             .border_color(rgb(BORDER))
-            .bg(rgb(0xf5f5f5))
-            .px_4()
-            .py_3()
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .text_size(px(12.))
-                    .text_color(rgb(MUTED))
-                    .child(hint),
-            )
+            .px(px(INSET))
+            .py(px(12.))
+            .child(secondary().flex_1().min_w(px(0.)).child(hint))
+            .child(self.button(cx, "Close", Region::Footer, false, Self::close))
             .when_some(primary, |d, label| {
-                d.child(self.button(cx, label, true, Self::submit))
-            })
-            .child(self.button(cx, "Close", false, Self::close));
+                d.child(self.button(cx, label, Region::Footer, true, Self::submit))
+            });
         // Removing a location or starting a scan can remove the focused control.
         // Return focus to the dialog so Tab and Escape still reach it.
         let focus = self.focus.as_ref().unwrap();
@@ -1369,8 +1727,9 @@ impl Render for Options {
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(0xffffff))
-            .text_color(rgb(0x202020))
+            .bg(rgb(BACKGROUND))
+            .text_color(rgb(TEXT))
+            .line_height(px(18.))
             .text_size(px(13.))
             .font(crate::settings::current_app_font(cx))
             .track_focus(focus)
@@ -1493,6 +1852,45 @@ fn multi_select_and_pattern_editing(cx: &mut gpui::TestAppContext) {
 }
 
 #[gpui::test]
+fn completed_index_summary_fits_one_row(cx: &mut gpui::TestAppContext) {
+    use crate::settings::{ExplorerSettings, SettingsState};
+    let (_temp, source, _monitor) = super::tests::fixture();
+    let (tx, _rx) = mpsc::channel();
+    let bytes = 186 * 1024 * 1024;
+    cx.set_global(SettingsState::for_test(ExplorerSettings::default()));
+    cx.set_global(SearchIndexService {
+        state: Snapshot {
+            locations: vec![Location {
+                record: source.record,
+                status: Status::Ready,
+                sink: None,
+                count: 248_391,
+                bytes,
+            }],
+            bytes,
+            ..Default::default()
+        },
+        sender: Some(tx),
+        window: None,
+    });
+    let (_view, cx) = cx.add_window_view(|_, _| Options::default());
+    for (width, height) in [(860., 660.), (560., 390.)] {
+        cx.simulate_resize(size(px(width), px(height)));
+        cx.run_until_parked();
+        let icon = cx.debug_bounds("index-status-icon").unwrap();
+        assert_eq!(icon.size, size(px(18.), px(18.)));
+        let mut right = icon.right();
+        for id in ["index-status", "index-count", "index-size"] {
+            let bounds = cx.debug_bounds(id).unwrap();
+            assert!((bounds.center().y - icon.center().y).abs() <= px(1.));
+            assert!(bounds.left() > right && bounds.size.width > px(0.));
+            right = bounds.right();
+        }
+        assert!(right <= px(width - INSET));
+    }
+}
+
+#[gpui::test]
 fn actions_and_confirmations_follow_the_selected_drafts(cx: &mut gpui::TestAppContext) {
     use crate::settings::{ExplorerSettings, SettingsState};
     use gpui::{AppContext, Modifiers};
@@ -1548,6 +1946,8 @@ fn actions_and_confirmations_follow_the_selected_drafts(cx: &mut gpui::TestAppCo
         cx.notify();
     });
     cx.run_until_parked();
+    assert!(cx.debug_bounds("check-changes").is_none());
+    click(cx, "scan-details");
     assert!(cx.debug_bounds("check-changes").is_some());
     assert!(cx.debug_bounds("Refresh").is_some());
     click(cx, "Pause");
@@ -1701,5 +2101,155 @@ fn keyboard_reveals_rows_and_patterns_at_minimum_size(cx: &mut gpui::TestAppCont
         assert!(v.drafts[0].rules.patterns.contains(&"*.log".to_string()))
     });
     assert_eq!(cx.debug_bounds("Close").unwrap(), footer);
+    assert!(rx.try_recv().is_err());
+}
+
+#[gpui::test]
+fn responsive_locations_and_empty_state(cx: &mut gpui::TestAppContext) {
+    use crate::settings::{ExplorerSettings, SettingsState};
+    use gpui::AppContext;
+    let (tx, rx) = mpsc::channel();
+    cx.set_global(SettingsState::for_test(ExplorerSettings::default()));
+    cx.set_global(SearchIndexService {
+        state: Snapshot::default(),
+        sender: Some(tx),
+        window: None,
+    });
+    let (view, cx) = cx.add_window_view(|_, _| Options::default());
+    cx.simulate_resize(size(px(860.), px(660.)));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("index-empty").is_some());
+    assert!(cx.debug_bounds("Add location…").is_some());
+    assert!(cx.debug_bounds("exclusions-pane").is_none());
+
+    cx.update_entity(&view, |v, cx| {
+        let root = PathBuf::from("long-folder-name".repeat(10));
+        v.add(vec![root.join("Documents"), root.join("Projects")], cx);
+        v.drafts[0].rules.hidden = false;
+        v.drafts[0].rules.patterns.push("*.tmp".into());
+        cx.notify();
+    });
+    for width in [860., 740., 739., 560.] {
+        cx.simulate_resize(size(px(width), px(390.)));
+        cx.run_until_parked();
+        let locations = cx.debug_bounds("locations-pane").unwrap();
+        let editor = cx.debug_bounds("exclusions-pane").unwrap();
+        if width >= 740. {
+            assert_eq!(locations.size.width, px(300.));
+            assert!(locations.right() < editor.left());
+        } else {
+            assert!(locations.bottom() < editor.top());
+        }
+        assert!(editor.right() <= px(width));
+        assert!(cx.debug_bounds("Add folder…").is_none());
+        assert!(cx.debug_bounds("pattern-scope-0").is_some());
+        assert!(cx.debug_bounds("Start indexing").unwrap().bottom() <= px(390.));
+    }
+    cx.simulate_resize(size(px(860.), px(660.)));
+    cx.run_until_parked();
+    let add = cx.debug_bounds("Add").unwrap();
+    cx.simulate_click(add.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    let error = cx.debug_bounds("pattern-error").unwrap();
+    let input = cx.debug_bounds("Add").unwrap();
+    assert!(input.top() >= cx.debug_bounds("index-options-scroll").unwrap().top());
+    assert!(error.bottom() <= cx.debug_bounds("Close").unwrap().top());
+    let hidden = cx.debug_bounds("Exclude hidden files and folders").unwrap();
+    cx.simulate_click(hidden.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    cx.read_entity(&view, |v, _| {
+        assert!(v.drafts.iter().all(|d| d.rules.hidden))
+    });
+    assert!(rx.try_recv().is_err());
+}
+
+#[gpui::test]
+fn scan_updates_preserve_split_view_state(cx: &mut gpui::TestAppContext) {
+    use crate::settings::{ExplorerSettings, SettingsState};
+    use gpui::{AppContext, Modifiers};
+    let (tx, rx) = mpsc::channel();
+    cx.set_global(SettingsState::for_test(ExplorerSettings::default()));
+    cx.set_global(SearchIndexService {
+        state: Snapshot {
+            build: Some(Progress {
+                id: 77,
+                phase: "Indexing",
+                root: "Active".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        sender: Some(tx),
+        window: None,
+    });
+    let (view, cx) = cx.add_window_view(|_, _| Options::default());
+    cx.simulate_resize(size(px(860.), px(660.)));
+    cx.update_entity(&view, |v, cx| {
+        v.add(
+            (0..12)
+                .map(|i| PathBuf::from(format!("Documents-{i}")))
+                .collect(),
+            cx,
+        );
+        v.select_row(12, false, cx);
+        v.change_selected(|r| r.patterns = (0..20).map(|i| format!("*.{i}")).collect());
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("scan-stats").is_none());
+    assert!(cx.debug_bounds("index-build-progress").is_some());
+    let pos = cx.debug_bounds("scan-details").unwrap().center();
+    cx.simulate_click(pos, Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("scan-stats").is_some());
+    let list_offset = cx.read_entity(&view, |v, _| v.rows.offset());
+    assert!(list_offset.y < px(0.));
+    cx.update(|window, cx| {
+        let v = view.read(cx);
+        v.pattern
+            .input
+            .as_ref()
+            .unwrap()
+            .read(cx)
+            .focus_handle(cx)
+            .focus(window);
+        v.body.scroll_to_bottom();
+        window.refresh();
+    });
+    cx.run_until_parked();
+    cx.simulate_input("*.log");
+    cx.run_until_parked();
+    let editor_offset = cx.read_entity(&view, |v, _| v.body.offset());
+    assert!(editor_offset.y < px(0.));
+    cx.update_entity(&view, |_, cx| {
+        let service = cx.global_mut::<SearchIndexService>();
+        let p = service.state.build.as_mut().unwrap();
+        p.count = 251;
+        p.phase = "Paused";
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("scan-stats").is_some());
+    assert!(cx.debug_bounds("Resume").is_some());
+
+    cx.update(|window, cx| {
+        let v = view.read(cx);
+        assert_eq!(v.rows.offset(), list_offset);
+        assert_eq!(v.body.offset(), editor_offset);
+        assert_eq!(v.selection(), [PathBuf::from("Documents-11")]);
+        let input = v.pattern.input.as_ref().unwrap().read(cx);
+        assert!(input.focus_handle(cx).is_focused(window));
+        assert_eq!(input.content(), "*.log");
+    });
+    cx.update_entity(&view, |_, cx| {
+        cx.global_mut::<SearchIndexService>()
+            .state
+            .build
+            .as_mut()
+            .unwrap()
+            .id = 78;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    cx.read_entity(&view, |v, _| assert!(v.expanded_scan.is_none()));
     assert!(rx.try_recv().is_err());
 }

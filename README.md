@@ -108,59 +108,6 @@ https://github.com/user-attachments/assets/cf7ca1d4-1609-4270-88e4-0798fad9b38a
 
 > Downloading a file URL directly into the current directory.
 
----
-
-## Faster recursive search
-
-Open **View → Indexing Options**, or right-click a drive or folder and choose
-**Indexing Options**. Use **Add location** to select multiple local drives or
-folders. Locations cannot overlap. Check the locations to edit together, then
-click **Start indexing**. The table shows each location's status, item count
-and index size. Hover over a shortened path to see the full location.
-Scans can be disk intensive and run one at a time.
-You can add more locations while a scan runs, pause or cancel the current
-scan, remove queued locations or cancel all scans. Use **Queue selected**
-to submit more locations during a scan. Closing the options window leaves
-submitted scans running. Quitting Explorer stops them.
-
-New locations exclude hidden items and dotfiles by default. Each location
-keeps its own exclusions. Select one location and use **Add folder** under
-**Excluded folders** to skip individual subfolders. You can also apply
-case-insensitive patterns to several locations. A name such as `node_modules` matches at any
-depth. A trailing slash limits matches to directories (`node_modules/`).
-Use `*.log` for matching filenames or `**/build/*.tmp` for files in any build
-directory. Patterns containing a path are relative to each selected location.
-Press Enter in the pattern field to add or save a rule. Switching selections
-preserves drafts. Choose **Refresh** to rescan with saved exclusions or
-**Rebuild** to apply changes. Closing the window prompts before discarding
-unsubmitted changes.
-
-When Explorer starts or an indexed drive reconnects, it restores monitoring
-and checks each available saved location for changes. This walks the included
-folders and updates only changed entries. Searches stay available during the
-check and may show an outdated-index warning. Explorer never adds locations
-automatically or schedules periodic scans.
-
-**Indexing Options** shows **Check queued** or **Checking for changes**, the
-current folder, entries checked, changes applied, elapsed time and skipped
-items. You can pause, resume or cancel a check. Live updates continue while
-paused. Manual scans take priority and replace checks for the same location.
-Cancelling keeps changes already applied. Explorer checks that location again
-on the next startup or reconnection. If a check stops early, skips entries or
-misses filesystem events, use **Refresh** to catch up sooner.
-
-Use **Search subfolders** as usual. Explorer searches indexed filenames and
-watches for changes while it runs. Searches outside the index use the live
-filesystem. A search using a potentially outdated index shows a warning and
-offers **Refresh index** to rescan with saved exclusions. **Search live**
-searches the current folder tree directly, including folders excluded from
-the index, subject to the current visibility settings.
-
-Explorer stores filenames and directory relationships under
-`cache/search-index` in its configuration directory. It does not index file
-contents. Rebuilding temporarily needs room for both generations. **Remove
-index** deletes the saved index and leaves your files untouched.
-
 ## Configuration
 
 Explorer stores settings as JSON and watches the file for changes while the app is running.

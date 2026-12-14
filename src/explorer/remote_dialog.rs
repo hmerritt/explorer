@@ -64,6 +64,7 @@ pub(super) struct DialogTextInput {
     text: EditableTextState,
     placeholder: SharedString,
     password: bool,
+    borderless: bool,
 }
 
 pub(super) fn open_site_dialog(
@@ -694,7 +695,13 @@ impl DialogTextInput {
             text: EditableTextState::new(content),
             placeholder: SharedString::from(placeholder),
             password,
+            borderless: false,
         }
+    }
+
+    pub(super) fn without_border(mut self) -> Self {
+        self.borderless = true;
+        self
     }
 
     pub(super) fn content(&self) -> &str {
@@ -944,8 +951,9 @@ impl Render for DialogTextInput {
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::mouse_up))
             .w_full()
             .h(px(28.0))
-            .border_1()
-            .border_color(rgb(0xa0a0a0))
+            .when(!self.borderless, |d| {
+                d.border_1().border_color(rgb(0xa0a0a0))
+            })
             .bg(rgb(0xffffff))
             .overflow_hidden()
             .px(px(6.0))

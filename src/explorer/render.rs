@@ -1411,7 +1411,7 @@ impl ExplorerView {
                     "Indexing Options…",
                     cx.listener(|this, _: &ClickEvent, window, cx| {
                         this.open_utility_menu = None;
-                        super::search_index::open(None, window, cx);
+                        super::search_index::open(window, cx);
                         cx.stop_propagation();
                         cx.notify();
                     }),
@@ -11701,12 +11701,12 @@ mod tests {
         click(cx, grandchild_row, MouseButton::Right);
         cx.read_entity(&view, |view, _| {
             let menu = view.context_menu.as_ref().unwrap();
-            assert_eq!(menu.items.len(), 3);
+            assert_eq!(menu.items.len(), 2);
             assert!(matches!(&menu.items[0], ContextMenuItem::Action {
                 command: ContextMenuCommand::OpenDirectory { path }, ..
             } if path == &grandchild));
-            assert!(matches!(&menu.items[2], ContextMenuItem::Action {
-                command: ContextMenuCommand::IndexLocation(path), ..
+            assert!(matches!(&menu.items[1], ContextMenuItem::Action {
+                command: ContextMenuCommand::OpenDirectoryInNewTab { path }, ..
             } if path == &grandchild));
         });
         click(cx, "explorer-sidebar-row-0", MouseButton::Right);
