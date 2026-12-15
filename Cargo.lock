@@ -2529,7 +2529,7 @@ dependencies = [
 
 [[package]]
 name = "explorer"
-version = "0.28.0"
+version = "0.29.0"
 dependencies = [
  "ar",
  "ashpd 0.11.1",

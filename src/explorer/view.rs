@@ -169,6 +169,8 @@ pub struct ExplorerView {
     pub(super) horizontal_scrollbar_drag: Option<HorizontalScrollbarDrag>,
     pub(super) mouse_selection_drag: Option<MouseSelectionDrag>,
     pub(super) hovered_entry_path: Option<PathBuf>,
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    pub(super) window_was_hovered: bool,
     pub(super) details_name_whitespace_press: Option<DetailsNameWhitespacePress>,
     pub(super) suppress_next_click: bool,
     pub(super) mouse_down_entry_selection: Option<MouseDownEntrySelection>,
@@ -758,6 +760,8 @@ impl ExplorerView {
             horizontal_scrollbar_drag: None,
             mouse_selection_drag: None,
             hovered_entry_path: None,
+            #[cfg(any(target_os = "windows", target_os = "linux"))]
+            window_was_hovered: false,
             details_name_whitespace_press: None,
             suppress_next_click: false,
             mouse_down_entry_selection: None,

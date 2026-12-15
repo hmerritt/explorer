@@ -4271,6 +4271,19 @@ impl ExplorerView {
             move |bounds, hitbox, window, _| {
                 window.on_mouse_event({
                     let entity = entity.clone();
+                    move |_: &gpui::MouseExitEvent, phase, _, cx| {
+                        if phase == DispatchPhase::Capture {
+                            entity.update(cx, |this, cx| {
+                                if this.clear_hovered_entry() {
+                                    cx.notify();
+                                }
+                            });
+                        }
+                    }
+                });
+
+                window.on_mouse_event({
+                    let entity = entity.clone();
                     move |event: &MouseMoveEvent, phase, window, cx| {
                         if phase != DispatchPhase::Capture {
                             return;
@@ -4579,6 +4592,17 @@ impl ExplorerView {
 
 impl Render for ExplorerView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Windows refreshes on pointer leave without sending MouseExitEvent.
+        // On macOS is_window_hovered reports activation instead of pointer ownership.
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        {
+            let hovered = window.is_window_hovered();
+            if self.window_was_hovered && !hovered {
+                self.clear_hovered_entry();
+            }
+            self.window_was_hovered = hovered;
+        }
+
         self.rendered_image_leases.borrow_mut().clear();
         self.icon_demand = Default::default();
         let focus_handle = self.focus_handle(cx);
@@ -9690,6 +9714,70 @@ mod tests {
         cx.read_entity(&view, |view, _| {
             assert_eq!(hovered_entry_name(view).as_deref(), Some("b.txt"));
         });
+    }
+
+    #[gpui::test]
+    fn window_exit_clears_item_hover_and_preserves_selection(cx: &mut gpui::TestAppContext) {
+        for (mode, first_id, second_id) in [
+            (
+                FileViewMode::Details,
+                "explorer-entry-0",
+                "explorer-entry-1",
+            ),
+            (
+                FileViewMode::LargeIcons,
+                "explorer-large-icon-entry-0",
+                "explorer-large-icon-entry-1",
+            ),
+        ] {
+            let (_temp, view, cx) = test_view_entity_with_mode(cx, &["a.txt", "b.txt"], mode);
+            let first = run_until_debug_bounds(cx, first_id).center();
+            let second = run_until_debug_bounds(cx, second_id).center();
+            cx.simulate_click(first, Modifiers::default());
+            cx.simulate_mouse_move(first, None, Modifiers::default());
+            cx.run_until_parked();
+            cx.read_entity(&view, |view, _| {
+                assert_eq!(hovered_entry_name(view).as_deref(), Some("a.txt"));
+                assert!(view.entry_is_selected(0));
+            });
+
+            cx.simulate_event(gpui::MouseExitEvent {
+                position: first,
+                ..Default::default()
+            });
+            cx.run_until_parked();
+            cx.read_entity(&view, |view, _| {
+                assert_eq!(hovered_entry_name(view), None);
+                assert!(view.entry_is_visually_selected(0));
+            });
+
+            cx.simulate_mouse_move(second, None, Modifiers::default());
+            cx.run_until_parked();
+            cx.read_entity(&view, |view, _| {
+                assert_eq!(hovered_entry_name(view).as_deref(), Some("b.txt"));
+                assert!(view.entry_is_selected(0));
+            });
+        }
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    #[gpui::test]
+    fn window_hover_loss_clears_item_without_mouse_exit_event(cx: &mut gpui::TestAppContext) {
+        let (_temp, view, cx) = test_view_entity(cx, &["a.txt"]);
+        let first = run_until_debug_bounds(cx, "explorer-entry-0").center();
+        cx.simulate_mouse_move(first, None, Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|window, app| {
+            // The GPUI test window always reports unhovered. Seed the previous frame.
+            assert!(!window.is_window_hovered());
+            view.update(app, |view, _| {
+                assert_eq!(hovered_entry_name(view).as_deref(), Some("a.txt"));
+                view.window_was_hovered = true;
+            });
+            window.refresh();
+        });
+        cx.run_until_parked();
+        cx.read_entity(&view, |view, _| assert_eq!(hovered_entry_name(view), None));
     }
 
     #[gpui::test]
