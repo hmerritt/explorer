@@ -40,7 +40,7 @@ use windows::{
                 MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
                 SetForegroundWindow, SetMenuDefaultItem, SetMenuItemInfoW, SetWindowLongPtrW,
                 TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, WINDOW_EX_STYLE, WINDOW_STYLE,
-                WM_APP, WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONUP, WM_NCCREATE, WM_NULL, WNDCLASSW,
+                WM_APP, WM_CONTEXTMENU, WM_DESTROY, WM_NCCREATE, WM_NULL, WNDCLASSW,
             },
         },
     },
@@ -600,14 +600,10 @@ unsafe extern "system" fn tray_window_proc(
         match message {
             TRAY_CALLBACK_MESSAGE => {
                 let notification = lparam.0 as u32 & 0xffff;
-                match notification {
-                    NIN_SELECT | NIN_KEYSELECT | WM_LBUTTONUP => {
-                        let _ = state.events.unbounded_send(TrayEvent::OpenExplorer);
-                    }
-                    WM_CONTEXTMENU => unsafe {
-                        show_context_menu(hwnd, wparam, state.icon, &state.events)
-                    },
-                    _ => {}
+                if let Some(event) = tray_event_for_notification(notification) {
+                    let _ = state.events.unbounded_send(event);
+                } else if notification == WM_CONTEXTMENU {
+                    unsafe { show_context_menu(hwnd, wparam, state.icon, &state.events) }
                 }
                 return LRESULT(0);
             }
@@ -896,6 +892,14 @@ fn create_argb_dib(width: u32, height: u32) -> Result<MenuBitmapDib, String> {
     })
 }
 
+fn tray_event_for_notification(notification: u32) -> Option<TrayEvent> {
+    // Version 4 can send both WM_LBUTTONUP and NIN_SELECT for one click.
+    match notification {
+        NIN_SELECT | NIN_KEYSELECT => Some(TrayEvent::OpenExplorer),
+        _ => None,
+    }
+}
+
 fn tray_event_for_command(command: u32) -> Option<TrayEvent> {
     match command {
         MENU_VERSION => Some(TrayEvent::About),
@@ -939,6 +943,23 @@ fn copy_wide<const N: usize>(target: &mut [u16; N], value: &str) {
 mod tests {
     use super::*;
     use gpui::TestAppContext;
+    use windows::Win32::UI::WindowsAndMessaging::{WM_LBUTTONDOWN, WM_LBUTTONUP};
+
+    #[test]
+    fn tray_mouse_click_opens_explorer_once() {
+        let events = [WM_LBUTTONDOWN, WM_LBUTTONUP, NIN_SELECT]
+            .into_iter()
+            .filter_map(tray_event_for_notification);
+        assert!(events.eq([TrayEvent::OpenExplorer]));
+    }
+
+    #[test]
+    fn tray_keyboard_activation_opens_explorer() {
+        assert_eq!(
+            tray_event_for_notification(NIN_KEYSELECT),
+            Some(TrayEvent::OpenExplorer)
+        );
+    }
 
     #[test]
     fn tray_menu_starts_with_version_and_has_no_windows_submenu() {
