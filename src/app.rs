@@ -1208,6 +1208,7 @@ fn key_bindings_for_profile(profile: KeyBindingProfile) -> Vec<KeyBinding> {
     }
     push_split_pane_key_bindings(&mut bindings);
     push_large_icon_key_bindings(&mut bindings);
+    push_preview_navigation_key_bindings(&mut bindings);
     use crate::epub_reader::{
         EpubActivate, EpubBack, EpubBeginning, EpubBookmark, EpubContents, EpubCopy, EpubDismiss,
         EpubEnd, EpubFind, EpubFocusNext, EpubFocusPrevious, EpubFullscreen, EpubNext,
@@ -1309,6 +1310,21 @@ fn push_large_icon_key_bindings(bindings: &mut Vec<KeyBinding>) {
         KeyBinding::new("shift-right", ExtendLargeIconRight, context),
         KeyBinding::new("shift-up", ExtendLargeIconUp, context),
         KeyBinding::new("shift-down", ExtendLargeIconDown, context),
+    ]);
+}
+
+// Register after the platform and split-pane shortcuts so only a focused
+// keyboard preview overrides folder history or pane navigation.
+fn push_preview_navigation_key_bindings(bindings: &mut Vec<KeyBinding>) {
+    let details = Some("Explorer && preview_navigation && view != large_icons");
+    let icons = Some("Explorer && preview_navigation && view == large_icons");
+    bindings.extend([
+        KeyBinding::new("alt-up", MoveUp, details),
+        KeyBinding::new("alt-down", MoveDown, details),
+        KeyBinding::new("alt-left", MoveLargeIconLeft, icons),
+        KeyBinding::new("alt-right", MoveLargeIconRight, icons),
+        KeyBinding::new("alt-up", MoveLargeIconUp, icons),
+        KeyBinding::new("alt-down", MoveLargeIconDown, icons),
     ]);
 }
 
@@ -2157,6 +2173,43 @@ mod tests {
             "alt-down",
             &ordinary
         ));
+    }
+
+    #[test]
+    fn preview_navigation_overrides_only_the_requested_alt_arrows() {
+        let details = KeyContext::parse("Explorer preview_navigation").unwrap();
+        let icons = KeyContext::parse("Explorer view = large_icons preview_navigation").unwrap();
+        for profile in [KeyBindingProfile::Mac, KeyBindingProfile::WindowsLike] {
+            let bindings = key_bindings_for_profile(profile);
+            for split in [false, true] {
+                let tabs = KeyContext::parse(if split {
+                    "ExplorerTabs split = true"
+                } else {
+                    "ExplorerTabs"
+                })
+                .unwrap();
+                let list = [tabs.clone(), details.clone()];
+                let grid = [tabs, icons.clone()];
+                assert!(resolves_to(&bindings, MoveUp, "alt-up", &list));
+                assert!(resolves_to(&bindings, MoveDown, "alt-down", &list));
+                if split {
+                    assert!(resolves_to(&bindings, FocusPaneLeft, "alt-left", &list));
+                    assert!(resolves_to(&bindings, FocusPaneRight, "alt-right", &list));
+                } else {
+                    assert!(resolves_to(&bindings, GoBack, "alt-left", &list));
+                    assert!(resolves_to(&bindings, GoForward, "alt-right", &list));
+                }
+                assert!(resolves_to(&bindings, MoveLargeIconLeft, "alt-left", &grid));
+                assert!(resolves_to(
+                    &bindings,
+                    MoveLargeIconRight,
+                    "alt-right",
+                    &grid
+                ));
+                assert!(resolves_to(&bindings, MoveLargeIconUp, "alt-up", &grid));
+                assert!(resolves_to(&bindings, MoveLargeIconDown, "alt-down", &grid));
+            }
+        }
     }
 
     #[test]

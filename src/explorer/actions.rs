@@ -339,6 +339,22 @@ impl ExplorerView {
         cx.notify();
     }
 
+    pub(super) fn file_list_accepts_shortcuts(&self, window: &Window) -> bool {
+        self.pane_active
+            && !self.pane_input_blocked
+            && self
+                .focus_handle
+                .as_ref()
+                .is_some_and(|focus| focus.is_focused(window))
+            && !self.has_active_text_input()
+            && self.context_menu.is_none()
+            && self.open_utility_menu.is_none()
+            && self.scrollbar_drag.is_none()
+            && self.horizontal_scrollbar_drag.is_none()
+            && self.sidebar_resize_drag.is_none()
+            && self.file_column_resize_drag.is_none()
+    }
+
     pub(super) fn handle_cancel_drag(
         &mut self,
         _: &CancelDrag,
@@ -350,14 +366,24 @@ impl ExplorerView {
         let cleared_drop_indicator = self.clear_drop_indicator();
         let cleared_sidebar_drag = self.dragging_sidebar_item.take().is_some();
 
-        if stopped_drag
+        let cancelled_drag = stopped_drag
             || stopped_mouse_selection_drag
             || cleared_drop_indicator
-            || cleared_sidebar_drag
-        {
-            cx.stop_propagation();
-            cx.notify();
+            || cleared_sidebar_drag;
+
+        // One Esc cancels the drag. A subsequent Esc can clear the selection.
+        if !cancelled_drag {
+            if self.selection.selected_indices.is_empty()
+                || !self.file_list_accepts_shortcuts(window)
+            {
+                return;
+            }
+            self.cancel_pending_transfer_reveal();
+            self.pending_delete_reveal.take();
+            self.clear_selection();
         }
+        cx.stop_propagation();
+        cx.notify();
     }
 
     pub(super) fn handle_open_selected(
@@ -586,6 +612,75 @@ mod tests {
     };
     use gpui::{AppContext, ClipboardItem, Image, ImageFormat, TestAppContext};
     use std::fs;
+
+    #[gpui::test]
+    fn escape_clears_selection_and_pending_reveals_only_when_selected(cx: &mut TestAppContext) {
+        use crate::explorer::{
+            remote_transfer::RevealTarget,
+            view::{PendingTransferReveal, TransferRevealJob},
+        };
+
+        cx.update(|app| app.bind_keys(crate::app::platform_key_bindings()));
+        let (temp, view, cx) = test_view_entity(cx, &["a.txt", "b.txt"]);
+        cx.update(|_, app| {
+            view.update(app, |v, _| {
+                v.pending_transfer_reveal = Some(PendingTransferReveal {
+                    job_id: TransferRevealJob::Server(1),
+                    target: RevealTarget {
+                        directory: temp.path().to_path_buf(),
+                        paths: vec![temp.path().join("b.txt")],
+                    },
+                });
+            });
+        });
+        cx.simulate_keystrokes("escape");
+        cx.update(|_, app| {
+            view.update(app, |v, cx| {
+                assert!(v.pending_transfer_reveal.is_some());
+                v.select_single_index(1);
+                *v.pending_delete_reveal.borrow_mut() = Some(temp.path().join("b.txt"));
+                cx.notify();
+            });
+        });
+        cx.simulate_keystrokes("escape");
+        cx.read_entity(&view, |v, _| {
+            assert_eq!(v.selection, Default::default());
+            assert!(v.pending_transfer_reveal.is_none());
+            assert!(v.pending_delete_reveal.borrow().is_none());
+        });
+        cx.simulate_keystrokes("down");
+        cx.read_entity(&view, |v, _| assert_eq!(selected_names(v), ["a.txt"]));
+    }
+
+    #[gpui::test]
+    fn escape_cancels_rename_and_drag_before_deselecting(cx: &mut TestAppContext) {
+        cx.update(|app| app.bind_keys(crate::app::platform_key_bindings()));
+        let (_temp, view, cx) = test_view_entity(cx, &["a.txt", "b.txt"]);
+        cx.simulate_keystrokes("down f2");
+        cx.read_entity(&view, |v, _| assert!(v.has_active_text_input()));
+        cx.simulate_keystrokes("escape");
+        cx.update(|_, app| {
+            view.update(app, |v, cx| {
+                assert!(!v.has_active_text_input());
+                assert_eq!(selected_names(v), ["a.txt"]);
+                v.begin_mouse_selection_drag(
+                    gpui::MouseButton::Left,
+                    Default::default(),
+                    Default::default(),
+                );
+                cx.notify();
+            });
+        });
+        cx.simulate_keystrokes("escape");
+        cx.read_entity(&view, |v, _| {
+            assert!(v.mouse_selection_drag.is_none());
+            assert_eq!(selected_names(v), ["a.txt"]);
+        });
+        cx.simulate_keystrokes("escape");
+        cx.read_entity(&view, |v, _| {
+            assert!(v.selection.selected_indices.is_empty())
+        });
+    }
 
     #[gpui::test]
     fn selection_action_handlers_move_extend_and_select_all(cx: &mut TestAppContext) {

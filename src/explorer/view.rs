@@ -107,6 +107,7 @@ pub struct ExplorerView {
     pub(super) trash_dialog_serial: u64,
     pub(super) pane_visible: bool,
     pub(super) pane_active: bool,
+    pub(super) pane_input_blocked: bool,
     pub(super) entries: Vec<FileEntry>,
     // Weak references to this token identify pending icons in the current viewport.
     pub(super) icon_demand: std::rc::Rc<()>,
@@ -189,6 +190,7 @@ pub struct ExplorerView {
     pub(super) sidebar_resize_drag: Option<SidebarResizeDrag>,
     pub(super) image_hover_preview: Option<ImageHoverPreview>,
     pub(super) image_hover_preview_alt: bool,
+    pub(super) preview_geometry: super::render::PreviewGeometry,
     pub(super) media_preview_size: u32,
     pub(super) animated_hover_image_cache:
         Option<(String, PathBuf, gpui::Entity<gpui::RetainAllImageCache>)>,
@@ -703,6 +705,7 @@ impl ExplorerView {
             trash_dialog_serial: 0,
             pane_visible: true,
             pane_active: true,
+            pane_input_blocked: false,
             entries: Vec::new(),
             icon_demand: Default::default(),
             rendered_image_leases: RefCell::new(HashMap::new()),
@@ -780,6 +783,7 @@ impl ExplorerView {
             sidebar_resize_drag: None,
             image_hover_preview: None,
             image_hover_preview_alt: false,
+            preview_geometry: Default::default(),
             media_preview_size: settings.view.media_preview_size,
             animated_hover_image_cache: None,
             video_hover_preview: None,

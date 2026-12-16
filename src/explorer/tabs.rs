@@ -2842,11 +2842,17 @@ impl Render for ExplorerTabs {
                         view.pane_visible = pane_visible;
                         if !pane_visible {
                             view.icon_demand = Default::default();
+                            // Hidden panes will miss pointer movement and Alt release.
+                            view.preview_geometry = Default::default();
+                            view.clear_image_hover_preview();
+                            view.handle_hover_preview_modifiers(gpui::Modifiers::default(), cx);
                         }
                         view.clipboard_target_revision =
                             view.clipboard_target_revision.wrapping_add(1);
                     }
                     let active = view.pane_visible && pane.id == tab.active_pane;
+                    view.pane_input_blocked =
+                        self.tab_context_menu.is_some() || self.split_resize_drag.is_some();
                     if view.pane_active != active {
                         view.pane_active = active;
                         cx.notify();
@@ -2987,6 +2993,15 @@ impl Render for ExplorerTabs {
                                     .min_h(px(0.0))
                                     .w_full()
                                     .overflow_hidden()
+                                    .on_children_prepainted(move |children, window, cx| {
+                                        if let (Some(view), Some(bounds)) =
+                                            (&active_view, children.first())
+                                        {
+                                            view.update(cx, |view, cx| {
+                                                view.update_preview_panes(*bounds, window, cx)
+                                            });
+                                        }
+                                    })
                                     .when_some(active_layout, |this, layout| this.child(layout)),
                             )
                             .child(transfers)
@@ -3222,6 +3237,12 @@ fn observe_window_activation(window: &mut Window, cx: &mut Context<ExplorerTabs>
                 }
             }
             crate::explorer::clipboard::refresh_clipboard_summary(cx);
+        } else if let Some(tab) = this.active_tab() {
+            for pane in &tab.panes {
+                pane.view.update(cx, |view, cx| {
+                    view.handle_hover_preview_modifiers(gpui::Modifiers::default(), cx);
+                });
+            }
         }
     })
     .detach();
@@ -4052,6 +4073,91 @@ mod tests {
     }
 
     #[gpui::test]
+    fn preview_navigation_yields_to_pane_focus_when_pointer_returns(cx: &mut TestAppContext) {
+        cx.update(|app| app.bind_keys(crate::app::platform_key_bindings()));
+        cx.set_global(SettingsState::for_test(ExplorerSettings::default()));
+        let (temp, tabs, cx) =
+            test_tabs_with_directories_and_files(cx, &["folder"], &["notes.txt"]);
+        let view = active_test_view(&tabs, cx);
+        cx.update(|window, app| {
+            window.activate_window();
+            tabs.update(app, |tabs, cx| {
+                tabs.add_background_tab(temp.path().join("folder"), window, cx);
+                assert!(tabs.split_tab_into_pane(
+                    tabs.tabs[1].id,
+                    tabs.tabs[0].id,
+                    PaneId(1),
+                    SplitDirection::Up,
+                    window,
+                    cx,
+                ));
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+        cx.dispatch_action(FocusPaneDown);
+        cx.simulate_keystrokes("down");
+        let alt = Modifiers {
+            alt: true,
+            ..Default::default()
+        };
+        cx.simulate_modifiers_change(alt);
+        cx.read_entity(&view, |v, _| {
+            assert_eq!(v.focused_entry().unwrap().name, "folder");
+            assert!(v.text_hover_preview.is_none());
+        });
+        cx.simulate_keystrokes("alt-down");
+        cx.read_entity(&view, |v, _| assert!(v.text_hover_preview.is_some()));
+        cx.simulate_keystrokes("alt-up");
+        cx.read_entity(&view, |v, _| {
+            assert_eq!(v.focused_entry().unwrap().name, "folder");
+            assert!(v.text_hover_preview.is_none());
+        });
+        assert_eq!(active_test_view(&tabs, cx), view);
+        let sibling = cx.debug_bounds("explorer-pane-2").unwrap();
+        cx.simulate_mouse_move(sibling.center(), None, alt);
+        cx.simulate_keystrokes("alt-up");
+        assert_ne!(active_test_view(&tabs, cx), view);
+    }
+
+    #[gpui::test]
+    fn keyboard_preview_stops_for_tab_menu_and_hidden_tab(cx: &mut TestAppContext) {
+        cx.set_global(SettingsState::for_test(ExplorerSettings::default()));
+        let (temp, tabs, cx) = test_tabs_with_two_files(cx);
+        let view = active_test_view(&tabs, cx);
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        cx.dispatch_action(MoveDown);
+        cx.run_until_parked();
+        cx.simulate_modifiers_change(Modifiers {
+            alt: true,
+            ..Default::default()
+        });
+        cx.run_until_parked();
+        cx.read_entity(&view, |view, _| assert!(view.text_hover_preview.is_some()));
+        cx.update(|_, app| {
+            tabs.update(app, |tabs, cx| {
+                tabs.tab_context_menu = Some(super::TabContextMenu {
+                    tab: tabs.active_tab,
+                    position: gpui::point(px(30.), px(10.)),
+                });
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+        cx.read_entity(&view, |view, _| assert!(view.text_hover_preview.is_none()));
+        cx.update(|window, app| {
+            tabs.update(app, |tabs, cx| {
+                tabs.tab_context_menu = None;
+                tabs.add_foreground_tab(temp.path().to_path_buf(), window, cx);
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+        cx.read_entity(&view, |view, _| assert!(!view.image_hover_preview_alt));
+    }
+
+    #[gpui::test]
     fn stationary_alt_hover_with_shared_chrome_focus(cx: &mut TestAppContext) {
         assert_stationary_alt_hover(cx, false, false);
     }
@@ -4121,6 +4227,14 @@ mod tests {
         } else {
             cx.dispatch_action(SearchEdit);
         }
+        cx.update(|window, _| window.activate_window());
+        let active = active_test_view(&tabs, cx);
+        cx.update(|_, app| {
+            active.update(app, |view, cx| {
+                view.select_single_index(0);
+                cx.notify();
+            });
+        });
         cx.run_until_parked();
         cx.update(|window, app| {
             assert!(!view.read(app).focus_handle(app).is_focused(window));
@@ -4203,6 +4317,9 @@ mod tests {
                 ..Modifiers::default()
             });
             cx.run_until_parked();
+            cx.read_entity(&active, |view, _| {
+                assert!(view.text_hover_preview.is_none())
+            });
             cx.update(|window, app| {
                 view.update(app, |view, cx| {
                     assert!(view.image_hover_preview.is_none());
@@ -4213,6 +4330,25 @@ mod tests {
                 });
             });
             cx.simulate_modifiers_change(Modifiers::default());
+        }
+
+        // Over the toolbar only the focused pane may preview its selection.
+        // When the search box owns focus, neither source should be active.
+        cx.simulate_mouse_move(gpui::point(position.x, px(10.)), None, Modifiers::default());
+        cx.simulate_modifiers_change(Modifiers {
+            alt: true,
+            ..Default::default()
+        });
+        cx.run_until_parked();
+        cx.read_entity(&view, |view, _| assert!(view.text_hover_preview.is_none()));
+        cx.read_entity(&active, |view, _| {
+            assert_eq!(view.text_hover_preview.is_some(), split)
+        });
+        if split {
+            let right = cx.debug_bounds("explorer-pane-2").unwrap();
+            let preview = cx.debug_bounds("image-hover-preview").unwrap();
+            assert!(preview.left() >= right.left() && preview.right() <= right.right());
+            assert!(preview.top() >= right.top() && preview.bottom() <= right.bottom());
         }
     }
 
@@ -8988,6 +9124,7 @@ mod tests {
 
     #[gpui::test]
     fn split_selection_follows_active_pane_without_losing_selected_items(cx: &mut TestAppContext) {
+        cx.update(|app| app.bind_keys(crate::app::platform_key_bindings()));
         cx.set_global(SettingsState::for_test(ExplorerSettings::default()));
         let (temp, tabs, cx) = test_tabs_with_directories(cx, &["a", "b", "c"]);
         let (workspace, other_tab, left, right) = cx.update(|window, app| {
@@ -9034,6 +9171,12 @@ mod tests {
                 assert_eq!(selected_names(view), vec!["c"]);
             });
         };
+        assert_selections(cx, false, true);
+
+        cx.simulate_keystrokes("escape");
+        cx.read_entity(&left, |v, _| assert_eq!(selected_names(v), ["a", "b"]));
+        cx.read_entity(&right, |v, _| assert_eq!(v.selection, Default::default()));
+        cx.simulate_keystrokes("end");
         assert_selections(cx, false, true);
 
         cx.dispatch_action(FocusPaneLeft);
