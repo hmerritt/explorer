@@ -195,6 +195,37 @@ const IMAGE_HOVER_PREVIEW_OFFSET_X: f32 = 4.0;
 const IMAGE_HOVER_PREVIEW_OFFSET_Y: f32 = 4.0;
 const IMAGE_HOVER_PREVIEW_RADIUS: f32 = 15.0;
 
+#[derive(Default)]
+pub(super) struct PreviewGeometry {
+    // All panes in the active tab, including headers, empty space and scrollbars.
+    panes: Option<Bounds<Pixels>>,
+    pointer: Option<Point<Pixels>>,
+    focused: Option<(usize, Bounds<Pixels>)>,
+    measured: Option<(usize, Bounds<Pixels>)>,
+}
+
+impl PreviewGeometry {
+    fn pointer_in_panes(&self) -> bool {
+        self.panes
+            .zip(self.pointer)
+            .is_some_and(|(area, point)| area.contains(&point))
+    }
+
+    fn set_pointer(&mut self, pointer: Option<Point<Pixels>>) -> bool {
+        let inside = self.pointer_in_panes();
+        self.pointer = pointer;
+        inside != self.pointer_in_panes()
+    }
+}
+
+enum PreviewAnchor {
+    Mouse(Point<Pixels>),
+    Keyboard {
+        item: Bounds<Pixels>,
+        pane: Bounds<Pixels>,
+    },
+}
+
 enum SidebarItemPresentation {
     Row {
         content_indent: f32,
@@ -1510,43 +1541,105 @@ impl ExplorerView {
         Some(overlay.into_any_element())
     }
 
+    pub(super) fn update_preview_panes(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let geometry = &mut self.preview_geometry;
+        if geometry.panes.is_none() {
+            geometry.pointer = Some(window.mouse_position());
+        }
+        if geometry.panes.replace(bounds) != Some(bounds) && self.image_hover_preview_alt {
+            defer_preview_redraw(cx);
+        }
+    }
+
+    fn preview_enabled(&self) -> bool {
+        self.image_hover_preview_alt
+            && self.context_menu.is_none()
+            && self.mouse_selection_drag.is_none()
+            && self.active_drop_indicator.is_none()
+    }
+
+    // Keep the arrow bindings active through unsupported files and while the
+    // virtualized list is measuring a newly selected row or tile.
+    fn keyboard_preview_index(&self, window: &Window, cx: &App) -> Option<usize> {
+        let geometry = &self.preview_geometry;
+        if !self.preview_enabled()
+            || self.image_hover_preview.is_some()
+            || self.is_sidebar_group_view()
+            || !self.file_list_accepts_shortcuts(window)
+            || !window.is_window_active()
+            || cx.has_active_drag()
+            || geometry.pointer_in_panes()
+        {
+            return None;
+        }
+        let ix = self.selection.focused_index?;
+        (ix < self.entries.len() && self.entry_is_selected(ix)).then_some(ix)
+    }
+
+    fn preview_target(&self, window: &Window, cx: &App) -> Option<(FileEntry, PreviewAnchor)> {
+        if let Some(hovered) = &self.image_hover_preview {
+            return self.preview_enabled().then(|| {
+                (
+                    hovered.entry.clone(),
+                    PreviewAnchor::Mouse(hovered.position),
+                )
+            });
+        }
+
+        let ix = self.keyboard_preview_index(window, cx)?;
+        let geometry = &self.preview_geometry;
+        let (measured_ix, item) = geometry.focused?;
+        if measured_ix != ix {
+            return None;
+        }
+        let pane = if self.shared_chrome_hosted {
+            Bounds::new(self.view_origin, self.view_size)
+        } else {
+            geometry.panes?
+        };
+        Some((
+            self.entries.get(ix)?.clone(),
+            PreviewAnchor::Keyboard { item, pane },
+        ))
+    }
+
     pub(super) fn render_image_hover_preview_overlay(
         &mut self,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        if self
-            .animated_hover_image_cache
-            .as_ref()
-            .is_some_and(|(_, path, _)| {
-                !self.image_hover_preview_alt
-                    || self.context_menu.is_some()
-                    || self.mouse_selection_drag.is_some()
-                    || self.active_drop_indicator.is_some()
-                    || self
-                        .image_hover_preview
-                        .as_ref()
-                        .is_none_or(|preview| &preview.entry.path != path)
-            })
-        {
+        let target = self
+            .preview_target(window, cx)
+            .and_then(|(entry, anchor)| Some((hover_preview_kind(&entry)?, entry, anchor)));
+        let Some((kind, entry, anchor)) = target else {
             self.animated_hover_image_cache = None;
-        }
-        if !self.image_hover_preview_alt
-            || self.context_menu.is_some()
-            || self.mouse_selection_drag.is_some()
-            || self.active_drop_indicator.is_some()
-        {
             self.cancel_video_hover_preview(cx);
             self.cancel_text_hover_preview();
             return None;
+        };
+        if self
+            .animated_hover_image_cache
+            .as_ref()
+            .is_some_and(|(_, path, _)| *path != entry.path)
+        {
+            self.animated_hover_image_cache = None;
         }
 
-        let state = self.image_hover_preview.clone()?;
-        let window_size = self.overlay_view_size(window);
-        let (width, height, content) = match hover_preview_kind(&state.entry)? {
+        let window_size = match anchor {
+            PreviewAnchor::Mouse(_) => self.overlay_view_size(window),
+            PreviewAnchor::Keyboard { pane, .. } => {
+                (f32::from(pane.size.width), f32::from(pane.size.height))
+            }
+        };
+        let (width, height, content) = match kind {
             HoverPreviewKind::Video => {
                 self.cancel_text_hover_preview();
-                match self.hover_video_preview_for_entry(&state.entry, cx)? {
+                match self.hover_video_preview_for_entry(&entry, cx)? {
                     VideoHoverPreviewLookup::Loading {
                         width,
                         height,
@@ -1571,7 +1664,7 @@ impl ExplorerView {
             kind @ (HoverPreviewKind::Image | HoverPreviewKind::Pdf | HoverPreviewKind::Epub) => {
                 self.cancel_video_hover_preview(cx);
                 self.cancel_text_hover_preview();
-                match self.hover_image_preview_for_entry(&state.entry, cx)? {
+                match self.hover_image_preview_for_entry(&entry, cx)? {
                     HoverImagePreviewLookup::Loading {
                         width,
                         height,
@@ -1612,22 +1705,24 @@ impl ExplorerView {
                     window_size,
                 );
                 let line_limit = text_hover_preview_line_limit(preview_size.1);
-                let content =
-                    match self.hover_text_preview_for_entry(&state.entry, line_limit, cx)? {
-                        TextHoverPreviewLookup::Loading => {
-                            image_hover_preview_loading_content(None)
-                        }
-                        TextHoverPreviewLookup::Ready(content) => {
-                            text_hover_preview_content(content)
-                        }
-                        TextHoverPreviewLookup::Failed => return None,
-                    };
+                let content = match self.hover_text_preview_for_entry(&entry, line_limit, cx)? {
+                    TextHoverPreviewLookup::Loading => image_hover_preview_loading_content(None),
+                    TextHoverPreviewLookup::Ready(content) => text_hover_preview_content(content),
+                    TextHoverPreviewLookup::Failed => return None,
+                };
                 (self.media_preview_size, self.media_preview_size, content)
             }
         };
         let preview_size = image_hover_preview_render_size(width, height, window_size);
-        let local_position = state.position - self.view_origin;
-        let (left, top) = image_hover_preview_origin(local_position, preview_size, window_size);
+        let (left, top) = match anchor {
+            PreviewAnchor::Mouse(position) => {
+                image_hover_preview_origin(position - self.view_origin, preview_size, window_size)
+            }
+            PreviewAnchor::Keyboard { item, pane } => {
+                let origin = keyboard_preview_origin(item, pane, preview_size) - self.view_origin;
+                (f32::from(origin.x), f32::from(origin.y))
+            }
+        };
 
         Some(
             div()
@@ -1728,7 +1823,7 @@ impl ExplorerView {
         }
     }
 
-    fn clear_image_hover_preview(&mut self) -> bool {
+    pub(super) fn clear_image_hover_preview(&mut self) -> bool {
         self.animated_hover_image_cache = None;
         self.image_hover_preview.take().is_some()
     }
@@ -3233,6 +3328,9 @@ impl ExplorerView {
             );
             let name_hit_target = name_cell_hit_target(name_widths)
                 .id(("explorer-entry-name-hit", ix))
+                .when(self.selection.focused_index == Some(ix), |this| {
+                    this.child(measure_preview_anchor(ix, cx.entity()))
+                })
                 .debug_selector(move || format!("explorer-entry-name-hit-{ix}"));
             let name_hit_target = name_hit_target.when_some(
                 recursive_result_path_tooltip(&entry, recursive_results_active),
@@ -3396,6 +3494,9 @@ impl ExplorerView {
 
         let mut tile = div()
             .id(("explorer-large-icon-entry", ix))
+            .when(self.selection.focused_index == Some(ix), |this| {
+                this.child(measure_preview_anchor(ix, cx.entity()))
+            })
             .debug_selector(move || format!("explorer-large-icon-entry-{ix}"))
             .relative()
             .flex()
@@ -4263,6 +4364,14 @@ impl ExplorerView {
         (ix < self.entries.len()).then_some(ix)
     }
 
+    fn pointer_left_window(&mut self) -> bool {
+        // GPUI retains the last in-window coordinates after an exit.
+        let crossed = self.preview_geometry.set_pointer(None);
+        let cleared_hover = self.clear_hovered_entry();
+        let cleared_preview = self.clear_image_hover_preview();
+        cleared_hover || cleared_preview || (crossed && self.image_hover_preview_alt)
+    }
+
     fn render_mouse_selection_hit_layer(&self, cx: &mut Context<Self>) -> AnyElement {
         let entity = cx.entity();
 
@@ -4274,7 +4383,7 @@ impl ExplorerView {
                     move |_: &gpui::MouseExitEvent, phase, _, cx| {
                         if phase == DispatchPhase::Capture {
                             entity.update(cx, |this, cx| {
-                                if this.clear_hovered_entry() {
+                                if this.pointer_left_window() {
                                     cx.notify();
                                 }
                             });
@@ -4289,6 +4398,7 @@ impl ExplorerView {
                             return;
                         }
                         entity.update(cx, |this, cx| {
+                            let crossed = this.preview_geometry.set_pointer(Some(event.position));
                             let changed =
                                 if event.pressed_button.is_some() || !hitbox.is_hovered(window)
                                 {
@@ -4299,7 +4409,7 @@ impl ExplorerView {
                                         viewport_size(&bounds),
                                     )
                                 };
-                            if changed {
+                            if changed || (crossed && this.image_hover_preview_alt) {
                                 cx.notify();
                             }
                         });
@@ -4476,6 +4586,14 @@ fn search_bar_icon_button(
 impl ExplorerView {
     fn render_pane_body(&mut self, window: &Window, cx: &mut Context<Self>) -> Div {
         div()
+            .when(!self.shared_chrome_hosted, |body| {
+                let view = cx.entity();
+                body.on_children_prepainted(move |children, window, cx| {
+                    if let Some(bounds) = children.into_iter().reduce(|a, b| a.union(&b)) {
+                        view.update(cx, |view, cx| view.update_preview_panes(bounds, window, cx));
+                    }
+                })
+            })
             .flex()
             .flex_col()
             .flex_1()
@@ -4598,7 +4716,7 @@ impl Render for ExplorerView {
         {
             let hovered = window.is_window_hovered();
             if self.window_was_hovered && !hovered {
-                self.clear_hovered_entry();
+                self.pointer_left_window();
             }
             self.window_was_hovered = hovered;
         }
@@ -4612,6 +4730,10 @@ impl Render for ExplorerView {
             } else {
                 "Explorer"
             };
+        let mut key_context = gpui::KeyContext::parse(key_context).expect("valid Explorer context");
+        if self.keyboard_preview_index(window, cx).is_some() {
+            key_context.add("preview_navigation");
+        }
         let entity = cx.entity();
         let window_width = f32::from(window.bounds().size.width);
         let sidebar_width = normalized_sidebar_width_f32(self.sidebar_width);
@@ -4799,8 +4921,17 @@ impl Render for ExplorerView {
             .flex()
             .flex_col()
             .on_children_prepainted(move |child_bounds, _, cx| {
-                let _ = entity.update(cx, |this, _| {
+                let _ = entity.update(cx, |this, cx| {
                     this.update_view_origin_from_child_bounds(&child_bounds);
+                    // Virtualized lists only measure the focused item while it is visible.
+                    let geometry = &mut this.preview_geometry;
+                    let measured = geometry.measured.take();
+                    if geometry.focused != measured {
+                        geometry.focused = measured;
+                        if this.image_hover_preview_alt {
+                            defer_preview_redraw(cx);
+                        }
+                    }
                 });
             })
             .bg(rgb(0xffffff))
@@ -5397,6 +5528,56 @@ fn image_hover_preview_loading_progress() -> impl IntoElement {
     linear_indeterminate(
         "image-hover-preview-loading-progress-bar",
         LinearProgressStyle::explorer_copy_green(),
+    )
+}
+
+// GPUI ignores invalidations during prepaint. Redraw once layout has committed
+// the new anchor so a held Alt preview follows selection without another event.
+fn defer_preview_redraw(cx: &mut Context<ExplorerView>) {
+    let id = cx.entity_id();
+    cx.defer(move |app| app.notify(id));
+}
+
+fn measure_preview_anchor(ix: usize, view: Entity<ExplorerView>) -> impl IntoElement {
+    canvas(
+        move |bounds, window, cx| {
+            let visible = bounds.intersect(&window.content_mask().bounds);
+            if !visible.is_empty() {
+                view.update(cx, |view, _| {
+                    view.preview_geometry.measured = Some((ix, visible))
+                });
+            }
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .top(px(0.0))
+    .left(px(0.0))
+    .size_full()
+}
+
+fn keyboard_preview_origin(
+    item: Bounds<Pixels>,
+    pane: Bounds<Pixels>,
+    size: (f32, f32),
+) -> Point<Pixels> {
+    let (width, height) = (px(size.0), px(size.1));
+    let right = item.right() + px(IMAGE_HOVER_PREVIEW_OFFSET_X);
+    let left = item.left() - px(IMAGE_HOVER_PREVIEW_OFFSET_X) - width;
+    let below = item.bottom() + px(IMAGE_HOVER_PREVIEW_OFFSET_Y);
+    let above = item.top() - px(IMAGE_HOVER_PREVIEW_OFFSET_Y) - height;
+    let (x, y) = if right + width <= pane.right() {
+        (right, item.top())
+    } else if left >= pane.left() {
+        (left, item.top())
+    } else if below + height <= pane.bottom() || item.center().y <= pane.center().y {
+        (item.left(), below)
+    } else {
+        (item.left(), above)
+    };
+    gpui::point(
+        x.clamp(pane.left(), (pane.right() - width).max(pane.left())),
+        y.clamp(pane.top(), (pane.bottom() - height).max(pane.top())),
     )
 }
 
@@ -13287,6 +13468,253 @@ mod tests {
         assert_eq!(file_entry_tile_border_color(true, true), 0x000000);
         for active in [false, true] {
             assert_eq!(file_entry_tile_border_color(false, active), 0xffffff);
+        }
+    }
+
+    #[gpui::test]
+    fn preview_navigation_keeps_alt_held_across_unsupported_entries(cx: &mut gpui::TestAppContext) {
+        cx.update(|app| app.bind_keys(crate::app::platform_key_bindings()));
+        let temp = TempDir::new();
+        for name in ["a.bin", "b.txt", "c.bin", "e.txt"] {
+            fs::write(temp.path().join(name), name).unwrap();
+        }
+        write_test_png(&temp.path().join("d.png"));
+        let (view, cx) =
+            add_hover_preview_test_view(cx, temp.path().to_path_buf(), FileViewMode::Details);
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        let alt = Modifiers {
+            alt: true,
+            ..Default::default()
+        };
+        cx.simulate_modifiers_change(alt);
+        cx.simulate_keystrokes("alt-down");
+        cx.read_entity(&view, |v, _| assert!(v.selection.focused_index.is_none()));
+        cx.simulate_modifiers_change(Modifiers::default());
+        cx.simulate_keystrokes("down");
+        cx.simulate_modifiers_change(alt);
+        for (key, ix, preview) in [
+            ("alt-up", 0, None),
+            ("alt-down", 1, Some("b.txt")),
+            ("alt-down", 2, None),
+            ("alt-down", 3, None),
+            ("alt-down", 4, Some("e.txt")),
+            ("alt-down", 4, Some("e.txt")),
+        ] {
+            cx.simulate_keystrokes(key);
+            if ix == 3 {
+                run_until_image_hover_preview_size(cx, (400., 200.));
+            }
+            cx.read_entity(&view, |v, _| {
+                assert_eq!(v.path, temp.path());
+                assert_eq!(v.selection.focused_index, Some(ix));
+                assert_eq!(
+                    v.text_hover_preview_path_for_test(),
+                    preview.map(|n| temp.path().join(n)).as_deref()
+                );
+            });
+        }
+        cx.simulate_keystrokes("alt-up alt-up alt-up");
+        run_until_text_hover_preview_ready(&view, cx);
+        cx.read_entity(&view, |v, _| {
+            assert_eq!(
+                v.text_hover_preview_path_for_test(),
+                Some(temp.path().join("b.txt").as_path())
+            );
+        });
+        cx.simulate_modifiers_change(Modifiers::default());
+        cx.read_entity(&view, |v, _| {
+            assert_eq!(v.selection.focused_index, Some(1));
+            assert!(v.text_hover_preview.is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn preview_navigation_uses_grid_directions_and_key_repeat(cx: &mut gpui::TestAppContext) {
+        cx.update(|app| app.bind_keys(crate::app::platform_key_bindings()));
+        let files = (0..60).map(|ix| format!("{ix:02}.txt")).collect::<Vec<_>>();
+        let names = files.iter().map(String::as_str).collect::<Vec<_>>();
+        let (_temp, view, cx) = test_view_entity_with_mode(cx, &names, FileViewMode::LargeIcons);
+        cx.update(|window, _| window.activate_window());
+        cx.simulate_resize(gpui::size(gpui::px(1000.), gpui::px(600.)));
+        cx.run_until_parked();
+        let columns = cx.read_entity(&view, |v, _| v.large_icon_layout.as_ref().unwrap().columns);
+        assert!(columns > 1);
+        cx.simulate_keystrokes("right");
+        cx.simulate_modifiers_change(Modifiers {
+            alt: true,
+            ..Default::default()
+        });
+        let check = |ix: usize, cx: &gpui::VisualTestContext| {
+            cx.read_entity(&view, |v, _| {
+                assert_eq!(v.selection.focused_index, Some(ix));
+                assert_eq!(
+                    v.text_hover_preview_path_for_test(),
+                    Some(v.entries[ix].path.as_path())
+                );
+            });
+        };
+        for (key, ix) in [
+            ("alt-right", 1),
+            ("alt-down", columns + 1),
+            ("alt-left", columns),
+            ("alt-up", 0),
+        ] {
+            cx.simulate_keystrokes(key);
+            check(ix, cx);
+        }
+        for row in 1..=5 {
+            cx.simulate_event(gpui::KeyDownEvent {
+                keystroke: gpui::Keystroke::parse("alt-down").unwrap(),
+                is_held: row > 1,
+            });
+            check(columns * row, cx);
+        }
+        cx.read_entity(&view, |v, _| {
+            assert!(v.scrollbar_metrics().unwrap().scroll_top > 0.)
+        });
+    }
+
+    #[gpui::test]
+    fn keyboard_preview_follows_focus_and_yields_to_mouse(cx: &mut gpui::TestAppContext) {
+        use crate::explorer::{MoveDown, MoveLargeIconRight};
+        for (mode, selector) in [
+            (FileViewMode::Details, "explorer-entry-name-hit-0"),
+            (FileViewMode::LargeIcons, "explorer-large-icon-entry-0"),
+        ] {
+            let (temp, view, cx) =
+                test_view_entity_with_mode(cx, &["a.txt", "b.txt", "c.bin"], mode);
+            cx.update(|window, _| window.activate_window());
+            cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(800.)));
+            let first = run_until_debug_bounds(cx, selector);
+            let alt = Modifiers {
+                alt: true,
+                ..Default::default()
+            };
+            let next = |cx: &mut gpui::VisualTestContext| {
+                if mode == FileViewMode::Details {
+                    cx.dispatch_action(MoveDown);
+                } else {
+                    cx.dispatch_action(MoveLargeIconRight);
+                }
+                cx.run_until_parked();
+            };
+            let check = |cx: &mut gpui::VisualTestContext, name: Option<&str>| {
+                cx.run_until_parked();
+                cx.read_entity(&view, |view, _| {
+                    assert_eq!(
+                        view.text_hover_preview_path_for_test(),
+                        name.map(|n| temp.path().join(n)).as_deref()
+                    );
+                });
+            };
+
+            next(cx);
+            check(cx, None);
+            cx.simulate_modifiers_change(alt);
+            check(cx, Some("a.txt"));
+            let preview = run_until_image_hover_preview(cx);
+            assert!(preview.left() >= first.right() - gpui::px(1.));
+            cx.simulate_modifiers_change(Modifiers::default());
+            check(cx, None);
+            next(cx);
+            cx.simulate_modifiers_change(alt);
+            check(cx, Some("b.txt"));
+            cx.simulate_mouse_move(first.center(), None, alt);
+            check(cx, Some("a.txt"));
+            let panes = cx.read_entity(&view, |v, _| v.preview_geometry.panes.unwrap());
+            let blank = gpui::point(first.center().x, panes.bottom() - gpui::px(80.));
+            cx.simulate_mouse_move(blank, None, alt);
+            check(cx, None);
+            cx.simulate_mouse_move(gpui::point(first.center().x, gpui::px(10.)), None, alt);
+            check(cx, Some("b.txt"));
+            cx.simulate_mouse_move(first.center(), None, alt);
+            cx.simulate_event(gpui::MouseExitEvent {
+                position: first.center(),
+                modifiers: alt,
+                ..Default::default()
+            });
+            check(cx, Some("b.txt"));
+            cx.simulate_modifiers_change(Modifiers::default());
+            next(cx);
+            cx.simulate_modifiers_change(alt);
+            check(cx, None);
+        }
+    }
+
+    #[gpui::test]
+    fn escape_dismisses_selection_preview_without_scrolling(cx: &mut gpui::TestAppContext) {
+        cx.update(|app| app.bind_keys(crate::app::platform_key_bindings()));
+        let files = (0..80).map(|ix| format!("{ix:02}.txt")).collect::<Vec<_>>();
+        let names = files.iter().map(String::as_str).collect::<Vec<_>>();
+        for mode in [FileViewMode::Details, FileViewMode::LargeIcons] {
+            let (_temp, view, cx) = test_view_entity_with_mode(cx, &names, mode);
+            cx.update(|window, _| window.activate_window());
+            cx.simulate_resize(gpui::size(gpui::px(1000.), gpui::px(600.)));
+            cx.run_until_parked();
+            cx.simulate_keystrokes("down shift-end");
+            cx.simulate_modifiers_change(Modifiers {
+                alt: true,
+                ..Default::default()
+            });
+            let top = cx.read_entity(&view, |v, _| {
+                assert_eq!(v.selection.selected_indices.len(), names.len());
+                assert!(v.text_hover_preview.is_some());
+                v.scrollbar_metrics().unwrap().scroll_top
+            });
+            assert!(top > 0.);
+            cx.simulate_keystrokes("escape");
+            cx.read_entity(&view, |v, _| {
+                assert_eq!(v.selection, Default::default());
+                assert!(v.text_hover_preview.is_none());
+                assert_eq!(v.scrollbar_metrics().unwrap().scroll_top, top);
+                assert!(
+                    folder_status_summary(&v.entries, &v.selection.selected_indices)
+                        .selection_info
+                        .is_none()
+                );
+            });
+            cx.simulate_modifiers_change(Modifiers::default());
+            cx.simulate_keystrokes("down");
+            cx.read_entity(&view, |v, _| assert_eq!(selected_names(v), ["00.txt"]));
+        }
+    }
+
+    #[gpui::test]
+    fn keyboard_preview_uses_focused_selection_after_scrolling(cx: &mut gpui::TestAppContext) {
+        let files = (0..80).map(|ix| format!("{ix:02}.txt")).collect::<Vec<_>>();
+        let names = files.iter().map(String::as_str).collect::<Vec<_>>();
+        for mode in [FileViewMode::Details, FileViewMode::LargeIcons] {
+            let (temp, view, cx) = test_view_entity_with_mode(cx, &names, mode);
+            cx.update(|window, _| window.activate_window());
+            cx.simulate_resize(gpui::size(gpui::px(1000.), gpui::px(600.)));
+            cx.run_until_parked();
+            cx.update(|_, app| {
+                view.update(app, |v, cx| {
+                    v.select_single_index(0);
+                    v.extend_selection_to_index(79);
+                    cx.notify();
+                });
+            });
+            cx.run_until_parked();
+            cx.simulate_modifiers_change(Modifiers {
+                alt: true,
+                ..Default::default()
+            });
+            let preview = run_until_image_hover_preview(cx);
+            cx.read_entity(&view, |v, _| {
+                assert!(v.scrollbar_metrics().unwrap().scroll_top > 0.);
+                assert_eq!(
+                    v.text_hover_preview_path_for_test(),
+                    Some(temp.path().join("79.txt").as_path())
+                );
+                let pane = v.preview_geometry.panes.unwrap();
+                assert_eq!(preview.intersect(&pane), preview);
+                assert!(v.preview_geometry.focused.unwrap().1.center().y > pane.center().y);
+            });
+            cx.deactivate_window();
+            cx.run_until_parked();
+            cx.read_entity(&view, |v, _| assert!(v.text_hover_preview.is_none()));
         }
     }
 
