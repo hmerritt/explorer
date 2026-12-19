@@ -119,6 +119,12 @@ fn recursive_search_benchmarks(criterion: &mut Criterion) {
     scan_group.bench_function("hidden_files_off", |bencher| {
         bencher.iter(|| black_box(scan(black_box(&fixture.root), false)));
     });
+    // The fixture contains only visible entries. Compare the cost of filtering
+    // hidden attributes without changing the number of paths scanned.
+    assert_eq!(scan(&fixture.root, true).len(), SCANNED_PATH_COUNT);
+    scan_group.bench_function("hidden_files_on", |bencher| {
+        bencher.iter(|| black_box(scan(black_box(&fixture.root), true)));
+    });
     scan_group.finish();
 
     let mut filter_group = criterion.benchmark_group("recursive_search/cached_filter");
@@ -170,15 +176,24 @@ fn recursive_search_benchmarks(criterion: &mut Criterion) {
     let mut uncached_group = criterion.benchmark_group("recursive_search/uncached_full_search");
     uncached_group.sample_size(10);
     uncached_group.measurement_time(Duration::from_secs(10));
-    uncached_group.bench_function("sparse_match", |bencher| {
-        bencher.iter(|| {
-            black_box(uncached_search(
-                black_box(&fixture.root),
-                black_box(SPARSE_QUERY),
-                false,
-            ))
+    for (name, query, count) in [
+        ("no_match", NO_MATCH_QUERY, 0),
+        ("sparse_match", SPARSE_QUERY, SPARSE_MATCH_COUNT),
+        ("dense_match", DENSE_QUERY, DENSE_MATCH_COUNT),
+    ] {
+        let result = uncached_search(&fixture.root, query, false);
+        assert_eq!(result.entry_count(), count);
+        assert_eq!(result.scanned_path_count(), SCANNED_PATH_COUNT);
+        uncached_group.bench_function(name, |bencher| {
+            bencher.iter(|| {
+                black_box(uncached_search(
+                    black_box(&fixture.root),
+                    black_box(query),
+                    false,
+                ))
+            });
         });
-    });
+    }
     uncached_group.finish();
 
     let mut cancellation_group = criterion.benchmark_group("recursive_search/cancellation");
@@ -195,10 +210,6 @@ fn recursive_search_benchmarks(criterion: &mut Criterion) {
     assert_eq!(
         cached_search(&cached_paths, SPARSE_QUERY).entry_count(),
         SPARSE_MATCH_COUNT
-    );
-    assert_eq!(
-        uncached_search(&fixture.root, SPARSE_QUERY, false).scanned_path_count(),
-        SCANNED_PATH_COUNT
     );
 }
 

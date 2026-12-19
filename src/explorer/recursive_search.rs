@@ -21,7 +21,6 @@ macro_rules! recursive_search_timing {
     };
 }
 
-use jwalk::{Parallelism, WalkDirGeneric};
 use rayon::prelude::*;
 
 use crate::explorer::{
@@ -62,7 +61,6 @@ pub(super) struct RecursiveSearchPath {
     file_name: OsString,
     normalized_name: String,
     depth: usize,
-    materialized_entry: Option<FileEntry>,
 }
 
 impl RecursiveSearchPath {
@@ -187,70 +185,120 @@ fn scan_recursive_paths_with_progress(
     cancel: Arc<AtomicBool>,
     progress: Option<&AtomicUsize>,
 ) -> Arc<Vec<RecursiveSearchPath>> {
-    if cancel.load(Ordering::Relaxed) {
+    if cancel.load(Ordering::Relaxed)
+        || root
+            .file_name()
+            .is_some_and(|name| should_hide_entry(name, root, visibility))
+    {
         return Arc::new(Vec::new());
     }
 
-    let process_cancel = cancel.clone();
-    let walker = WalkDirGeneric::<((), String)>::new(root)
-        .parallelism(Parallelism::RayonNewPool(recursive_search_parallelism(
-            usize::MAX,
-        )))
-        .sort(false)
-        .skip_hidden(false)
-        .follow_links(false)
-        .min_depth(1)
-        .process_read_dir(move |_, _, _, children| {
-            if process_cancel.load(Ordering::Relaxed) {
-                children.clear();
-                return;
-            }
-
-            for child in children.iter_mut() {
-                let Ok(entry) = child else {
-                    continue;
-                };
-                entry.client_state = entry.file_name().to_string_lossy().to_lowercase();
-
-                if entry.file_type().is_dir() {
-                    let path = entry.path();
-                    if should_hide_entry(entry.file_name(), &path, visibility) {
-                        entry.read_children_path = None;
-                    }
-                }
-            }
-        });
-
+    // A breadth-first walk keeps the previous shallow-first result order.
+    // Merge each batch in directory order, independent of worker completion.
     let mut paths = Vec::new();
-    for (index, entry_result) in walker.into_iter().enumerate() {
-        if index % CANCELLATION_CHECK_INTERVAL == 0 && cancel.load(Ordering::Relaxed) {
+    let mut directories = vec![Arc::<Path>::from(root)];
+    let mut depth = 1;
+    let threads = recursive_search_parallelism(usize::MAX);
+    let mut pool = None;
+    while !directories.is_empty() {
+        let mut next = Vec::new();
+        let read = |parent: &Arc<Path>| {
+            read_search_directory(parent, depth, visibility, &cancel, progress)
+        };
+        // Bound read-ahead on wide trees. A flat folder needs no worker pool.
+        for batch in directories.chunks(threads * 2) {
+            let results: Vec<_> = if batch.len() > 1
+                && threads > 1
+                && let Ok(workers) = pool.get_or_insert_with(|| {
+                    rayon::ThreadPoolBuilder::new().num_threads(threads).build()
+                }) {
+                workers.install(|| batch.par_iter().map(read).collect())
+            } else {
+                batch.iter().map(read).collect()
+            };
+            for (entries, children) in results {
+                if cancel.load(Ordering::Relaxed) {
+                    return Arc::new(Vec::new());
+                }
+                if paths.is_empty() {
+                    paths = entries;
+                } else {
+                    paths.extend(entries);
+                }
+                next.extend(children);
+            }
+        }
+        directories = next;
+        depth += 1;
+    }
+    Arc::new(paths)
+}
+
+fn read_search_directory(
+    parent: &Arc<Path>,
+    depth: usize,
+    visibility: EntryVisibility,
+    cancel: &AtomicBool,
+    progress: Option<&AtomicUsize>,
+) -> (Vec<RecursiveSearchPath>, Vec<Arc<Path>>) {
+    let mut entries = Vec::new();
+    let mut children = Vec::new();
+    if cancel.load(Ordering::Relaxed) {
+        return (entries, children);
+    }
+    let Ok(dir) = fs::read_dir(parent) else {
+        return (entries, children);
+    };
+    for entry in dir.flatten() {
+        if cancel.load(Ordering::Relaxed) {
             break;
         }
-
-        if let Ok(entry) = entry_result {
-            let path = entry.path();
-            if should_hide_entry(entry.file_name(), &path, visibility) {
-                continue;
-            }
-            let depth = entry.depth();
-            paths.push(RecursiveSearchPath {
-                parent_path: entry.parent_path,
-                file_name: entry.file_name,
-                normalized_name: entry.client_state,
-                depth,
-                materialized_entry: None,
-            });
-            if let Some(progress) = progress {
-                progress.store(paths.len(), Ordering::Relaxed);
-            }
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        let file_name = entry.file_name();
+        let path = parent.join(&file_name);
+        if hide_search_entry(&entry, &file_name, &path, visibility) {
+            continue;
+        }
+        // DirEntry::file_type does not follow symlinks.
+        if kind.is_dir() {
+            children.push(Arc::from(path));
+        }
+        entries.push(RecursiveSearchPath {
+            parent_path: parent.clone(),
+            normalized_name: file_name.to_string_lossy().to_lowercase(),
+            file_name,
+            depth,
+        });
+        // Avoid contending on one counter for every file in parallel scans.
+        if let Some(progress) = progress
+            && entries.len().is_multiple_of(256)
+        {
+            progress.fetch_add(256, Ordering::Relaxed);
         }
     }
-
-    if cancel.load(Ordering::Relaxed) {
-        return Arc::new(Vec::new());
+    if let Some(progress) = progress {
+        progress.fetch_add(entries.len() % 256, Ordering::Relaxed);
     }
+    (entries, children)
+}
 
-    Arc::new(paths)
+fn hide_search_entry(
+    _entry: &fs::DirEntry,
+    name: &std::ffi::OsStr,
+    path: &Path,
+    visibility: EntryVisibility,
+) -> bool {
+    // Windows supplies attributes with ordinary directory entries. Use the
+    // same fallback for reparse points as the folder view.
+    #[cfg(windows)]
+    if !visibility.show_hidden_attributes
+        && let Ok(metadata) = super::filesystem::directory_entry_link_metadata(_entry, path)
+    {
+        return should_hide_entry_with_metadata(name, path, visibility, &metadata);
+    }
+    should_hide_entry(name, path, visibility)
 }
 
 fn filter_recursive_paths(
@@ -363,10 +411,6 @@ fn materialize_recursive_entry(
 ) -> Option<FileEntry> {
     if cancel.load(Ordering::Relaxed) {
         return None;
-    }
-
-    if let Some(entry) = &recursive_path.materialized_entry {
-        return Some(entry.clone());
     }
 
     let path = recursive_path.path();
@@ -520,7 +564,6 @@ mod tests {
                         normalized_name: file_name.to_string_lossy().to_lowercase(),
                         file_name,
                         depth,
-                        materialized_entry: None,
                     }
                 })
                 .collect::<Vec<_>>(),
@@ -585,6 +628,110 @@ mod tests {
 
         assert_eq!(progress.load(Ordering::Relaxed), paths.len());
         assert_eq!(progress.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn parallel_scan_keeps_sibling_order_and_counts_each_visible_path_once() {
+        let temp = TempDir::new();
+        // Span multiple batches and the progress update boundary.
+        for i in 0..35 {
+            let dir = temp.path().join(format!("shelf-{i}"));
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join("ΒΗΤΑ.txt"), b"").unwrap();
+            fs::write(dir.join(".hidden"), b"").unwrap();
+        }
+        let extra = temp.path().join("shelf-0");
+        for i in 0..257 {
+            fs::write(extra.join(format!("other-{i}")), b"").unwrap();
+        }
+        let progress = AtomicUsize::new(0);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let paths = scan_recursive_paths_with_progress(
+            temp.path(),
+            false.into(),
+            cancel.clone(),
+            Some(&progress),
+        );
+        assert_eq!(paths.len(), 35 * 2 + 257);
+        assert_eq!(progress.load(Ordering::Relaxed), paths.len());
+        let expected = paths
+            .iter()
+            .filter(|entry| entry.depth == 1)
+            .map(|dir| dir.path().join("ΒΗΤΑ.txt"))
+            .collect::<Vec<_>>();
+        assert_eq!(expected.len(), 35);
+        assert_eq!(filtered_paths(&paths, "βητα", &cancel), expected);
+        assert_eq!(filter_recursive_paths(&paths, "other", &cancel).len(), 257);
+        assert!(filter_recursive_paths(&paths, "hidden", &cancel).is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_scan_checks_hidden_attributes_before_caching_or_descending() {
+        use windows::{
+            Win32::Storage::FileSystem::{
+                FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL, SetFileAttributesW,
+            },
+            core::PCWSTR,
+        };
+        let temp = TempDir::new();
+        let dir = temp.path().join("private");
+        let file = temp.path().join("secret.txt");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("nested.txt"), b"").unwrap();
+        fs::write(&file, b"").unwrap();
+        fs::write(temp.path().join(".visible"), b"").unwrap();
+        let set_attributes = |attributes| {
+            for path in [&file, &dir] {
+                let wide = crate::os_paths::native_path_wide(path);
+                unsafe { SetFileAttributesW(PCWSTR(wide.as_ptr()), attributes).unwrap() };
+            }
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        set_attributes(FILE_ATTRIBUTE_HIDDEN);
+        let filtered = scan_recursive_paths(
+            temp.path(),
+            EntryVisibility::new(true, false),
+            cancel.clone(),
+        );
+        let all = scan_recursive_paths(temp.path(), true, cancel);
+        set_attributes(FILE_ATTRIBUTE_NORMAL);
+        assert_eq!(path_names(&filtered), [".visible"]);
+        assert_eq!(
+            path_names(&all),
+            [".visible", "nested.txt", "private", "secret.txt"]
+        );
+    }
+
+    #[test]
+    fn missing_search_directory_is_skipped() {
+        let temp = TempDir::new();
+        let missing = temp.path().join("removed");
+        let paths = scan_recursive_paths(&missing, false, Arc::new(AtomicBool::new(false)));
+        assert!(paths.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_subtree_does_not_hide_its_siblings() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = TempDir::new();
+        let blocked = temp.path().join("blocked");
+        fs::create_dir(&blocked).unwrap();
+        fs::write(blocked.join("nested.txt"), b"").unwrap();
+        fs::write(temp.path().join("visible.txt"), b"").unwrap();
+        let original = fs::metadata(&blocked).unwrap().permissions();
+        fs::set_permissions(&blocked, fs::Permissions::from_mode(0)).unwrap();
+        // Root can still read a directory with mode 000.
+        let inaccessible = fs::read_dir(&blocked).is_err();
+        let paths = scan_recursive_paths(temp.path(), true, Arc::new(AtomicBool::new(false)));
+        fs::set_permissions(&blocked, original).unwrap();
+        if inaccessible {
+            assert_eq!(path_names(&paths), ["blocked", "visible.txt"]);
+        } else {
+            assert_eq!(path_names(&paths), ["blocked", "nested.txt", "visible.txt"]);
+        }
     }
 
     #[test]

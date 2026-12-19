@@ -2178,7 +2178,10 @@ fn visible_directory_entry_candidate(
 }
 
 #[cfg(target_os = "windows")]
-fn directory_entry_link_metadata(entry: &fs::DirEntry, path: &Path) -> io::Result<fs::Metadata> {
+pub(super) fn directory_entry_link_metadata(
+    entry: &fs::DirEntry,
+    path: &Path,
+) -> io::Result<fs::Metadata> {
     // Windows returns ordinary entry metadata with the directory enumeration.
     // Keep the path-based lookup for reparse points before resolving the target.
     match entry.metadata() {

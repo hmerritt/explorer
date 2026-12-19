@@ -19,6 +19,7 @@ macro_rules! recursive_search_timing {
     };
 }
 
+use futures::FutureExt;
 use globset::{GlobBuilder, GlobMatcher};
 use gpui::{
     App, Bounds, ClipboardItem, Context, Element, ElementId, ElementInputHandler, Entity,
@@ -935,41 +936,36 @@ impl ExplorerView {
                 return;
             }
 
-            let finished = Arc::new(AtomicBool::new(false));
-            let output_task = cx.background_executor().spawn({
-                let finished = finished.clone();
-                let progress = progress.clone();
-                {
-                    let cancel = cancel.clone();
-                    async move {
-                        let output = recursive_search_entries(
-                            generation,
-                            root,
-                            query,
-                            visibility,
-                            cached_search,
-                            cancel,
-                            progress,
-                        );
-                        finished.store(true, Ordering::Relaxed);
-                        output
-                    }
-                }
-            });
+            let worker_progress = progress.clone();
+            let output_task = cx
+                .background_executor()
+                .spawn(async move {
+                    recursive_search_entries(
+                        generation,
+                        root,
+                        query,
+                        visibility,
+                        cached_search,
+                        cancel,
+                        worker_progress,
+                    )
+                })
+                .fuse();
+            futures::pin_mut!(output_task);
 
-            while !finished.load(Ordering::Relaxed) {
-                cx.background_executor()
-                    .timer(Duration::from_millis(100))
-                    .await;
+            // Throttle progress updates without delaying completed searches.
+            let output = loop {
+                futures::select_biased! {
+                    output = output_task => break output,
+                    _ = cx.background_executor().timer(Duration::from_millis(100)).fuse() => {}
+                }
                 let progress = progress.snapshot();
                 let _ = this.update(cx, |explorer, cx| {
                     if explorer.update_recursive_search_progress(generation, progress) {
                         cx.notify();
                     }
                 });
-            }
-
-            let output = output_task.await;
+            };
 
             let _ = this.update(cx, |explorer, cx| {
                 explorer.apply_recursive_search_output(output);
@@ -1378,6 +1374,33 @@ mod tests {
         assert!(recursive_search_query_is_ready("ab"));
         assert!(!recursive_search_query_is_ready("文"));
         assert!(recursive_search_query_is_ready("文件"));
+    }
+
+    #[gpui::test]
+    fn live_search_applies_the_latest_query_without_waiting_for_a_progress_tick(
+        cx: &mut TestAppContext,
+    ) {
+        let (_temp, view, cx) = test_view_entity(cx, &["alpha.txt", "beta.txt"]);
+        cx.update(|_, app| {
+            view.update(app, |v, cx| {
+                v.search.recursive_enabled = true;
+                v.search.force_live = true;
+                v.search.content = "alpha".into();
+                v.schedule_recursive_search(cx);
+                v.search.content = "beta".into();
+                v.schedule_recursive_search(cx);
+            });
+        });
+        cx.run_until_parked();
+        // Advance through the typing delay only. Worker completion should wake
+        // the foreground task even when the progress timer has not fired.
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.run_until_parked();
+        cx.read_entity(&view, |v, _| {
+            assert_eq!(v.search.recursive_status, RecursiveSearchStatus::Idle);
+            assert_eq!(names(&v.entries), ["beta.txt"]);
+            assert_eq!(v.search.recursive_cache.as_ref().unwrap().paths.len(), 2);
+        });
     }
 
     #[gpui::test]
