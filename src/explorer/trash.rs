@@ -171,6 +171,28 @@ fn snapshot() -> &'static Mutex<BTreeMap<TrashItemId, TrashEntry>> {
 pub(super) fn cached(path: &Path) -> Option<TrashEntry> {
     cached_by_id(&item_id(path)?)
 }
+pub(super) fn operation_paths(
+    ids: &[TrashItemId],
+    recovery: Option<&RecoveryRequest>,
+) -> Vec<PathBuf> {
+    let entries = snapshot().lock().unwrap();
+    let mut paths = Vec::new();
+    for id in ids {
+        let Some(item) = entries.get(id) else {
+            return Vec::new();
+        };
+        paths.push(item.payload.clone());
+        if let Some(request) = recovery
+            && let Some(path) = request
+                .directory
+                .as_deref()
+                .or(item.original_path.as_deref())
+        {
+            paths.push(path.to_owned());
+        }
+    }
+    paths
+}
 pub(super) fn cached_by_id(id: &TrashItemId) -> Option<TrashEntry> {
     snapshot().lock().unwrap().get(id).cloned()
 }

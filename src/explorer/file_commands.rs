@@ -1,3 +1,7 @@
+#[cfg(test)]
+use super::transfers::Phase;
+use super::transfers::Transfer;
+use std::rc::Rc;
 use std::{
     borrow::Cow,
     collections::BTreeMap,
@@ -23,20 +27,17 @@ use crate::explorer::{
     },
     explorer_fs::ExplorerFs,
     filesystem::{
-        ConflictChoice, FileOperationCopyUndo, FileOperationError, FileOperationJob,
-        FileOperationKind, FileOperationMove, FileOperationReplacedFile, FileOperationSummary,
-        PreparedFileOperation, RemoteDeleteError, RemoteDeletePhase, RemoteDeleteProgress,
-        RemoteDeleteSummary, archive_path_is_supported, cleanup_copy_undo_backups,
-        execute_file_operation, execute_file_operation_with_progress,
+        ConflictChoice, FileOperationCopyUndo, FileOperationError, FileOperationKind,
+        FileOperationMove, FileOperationReplacedFile, FileOperationSummary, PreparedFileOperation,
+        RemoteDeleteError, RemoteDeletePhase, RemoteDeleteProgress, RemoteDeleteSummary,
+        archive_path_is_supported, cleanup_copy_undo_backups, execute_file_operation,
         mountable_image_path_is_supported, prepare_compress_paths,
         prepare_copy_paths_to_directory_for_paste, prepare_extract_archives_to_directory,
         prepare_move_paths_to_directory, remove_existing_paths_permanently,
         remove_paths_permanently, remove_remote_paths_permanently_with_progress,
         restore_replaced_file_from_copy_undo,
     },
-    view::{
-        ExplorerView, FileOperationState, PendingPermanentDelete, PendingTrash, RemoteDeleteState,
-    },
+    view::{ExplorerView, PendingPermanentDelete, PendingTrash, RemoteDeleteState},
 };
 
 #[cfg(test)]
@@ -529,37 +530,48 @@ impl ExplorerView {
             );
             return;
         }
-        if self.pending_drop_task.is_some() || self.has_active_mutating_operation() {
-            self.set_error_notice("Another file operation is already running.");
-            return;
-        }
-        let destination = self.path.clone();
-        let prepare = move |destination: &Path| match clipboard.operation {
-            FileClipboardOperation::Copy => {
-                prepare_copy_paths_to_directory_for_paste(&clipboard.paths, destination)
-            }
-            FileClipboardOperation::Cut => {
-                prepare_move_paths_to_directory(&clipboard.paths, destination)
-            }
+        let (title, prepare): (
+            _,
+            fn(&[PathBuf], &Path) -> Result<PreparedFileOperation, String>,
+        ) = match clipboard.operation {
+            FileClipboardOperation::Copy => ("Copying", prepare_copy_paths_to_directory_for_paste),
+            FileClipboardOperation::Cut => ("Moving", prepare_move_paths_to_directory),
         };
-        if cfg!(test) {
-            self.handle_prepared_file_command_result_and_open_dialog(prepare(&destination), cx);
-            return;
-        }
-        let target_revision = self.clipboard_target_revision;
-        self.pending_drop_task = Some(cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move { prepare(&destination) })
-                .await;
-            let _ = this.update(cx, |view, cx| {
-                view.pending_drop_task = None;
-                if view.clipboard_target_revision == target_revision {
-                    view.handle_prepared_file_command_result_and_open_dialog(result, cx);
-                    cx.notify();
-                }
-            });
-        }));
+        self.queue_file_operation(title, clipboard.paths, self.path.clone(), prepare, cx);
+    }
+
+    pub(super) fn queue_file_operation(
+        &mut self,
+        title: &'static str,
+        paths: Vec<PathBuf>,
+        destination: PathBuf,
+        prepare: impl Fn(&[PathBuf], &Path) -> Result<PreparedFileOperation, String>
+        + Send
+        + Sync
+        + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let sources = paths.clone();
+        let target = destination.clone();
+        let verify = self.copy_verify;
+        self.enqueue_transfer(
+            title,
+            &paths,
+            Some(&destination),
+            cx,
+            move |transfer, _, cx| {
+                cx.spawn(async move |this, cx| {
+                    let result = transfer
+                        .run_local(move || prepare(&sources, &target), verify, cx)
+                        .await;
+                    let _ = this.update(cx, |view, cx| {
+                        transfer.finish(view, cx);
+                        view.complete_active_file_operation(result, cx);
+                    });
+                })
+                .detach();
+            },
+        );
     }
 
     pub(super) fn start_portable_transfer(
@@ -569,15 +581,32 @@ impl ExplorerView {
         move_sources: bool,
         cx: &mut Context<Self>,
     ) {
-        if self.pending_drop_task.is_some() || self.has_active_mutating_operation() {
-            self.set_error_notice("Another file operation is already running.".to_owned());
-            return;
-        }
+        let inputs = sources.clone();
+        let target = destination.clone();
+        self.enqueue_transfer(
+            if move_sources { "Moving" } else { "Copying" },
+            &inputs,
+            Some(&target),
+            cx,
+            move |job, view, cx| {
+                view.run_portable_transfer(job, sources, destination, move_sources, cx)
+            },
+        );
+    }
+
+    fn run_portable_transfer(
+        &mut self,
+        job: Rc<Transfer>,
+        sources: Vec<PathBuf>,
+        destination: PathBuf,
+        move_sources: bool,
+        cx: &mut Context<Self>,
+    ) {
         use super::filesystem::{FileOperationPhase, FileOperationProgress};
 
         let origin = self.path.clone();
         let revision = self.clipboard_target_revision;
-        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel = job.cancel.clone();
         let total = sources.len();
         let progress = FileOperationProgress {
             kind: if move_sources {
@@ -601,65 +630,62 @@ impl ExplorerView {
             work_completed_bytes: 0,
             cancellable: true,
         };
-        let task = cx.spawn({
-            let cancel = cancel.clone();
-            async move |this, cx| {
-                let mut completed = Vec::new();
-                let mut failure = None;
-                for source in sources {
-                    let _ = this.update(cx, |view, cx| {
-                        if let Some(op) = &mut view.active_file_operation {
-                            op.progress.current_item = Some(source.clone());
-                            op.progress.completed_files = completed.len();
-                            cx.notify();
-                        }
-                    });
-                    let result = super::portable_devices::transfer_item(
-                        source.clone(),
-                        destination.clone(),
-                        move_sources,
-                        cancel.clone(),
-                    )
-                    .await;
-                    match result {
-                        Ok(_) => completed.push(source),
-                        Err(error) => {
-                            failure = Some(format!(
-                                "Transfer stopped after {} of {total} items. {error}",
-                                completed.len()
-                            ));
-                            break;
-                        }
+        *job.progress.lock().unwrap() = Some(progress);
+        job.pausable.set(true);
+        cx.spawn(async move |this, cx| {
+            let mut completed = Vec::new();
+            let mut failure = None;
+            for source in sources {
+                let worker = loop {
+                    if let Some(worker) = job.pause.try_enter() {
+                        break worker;
+                    }
+                    cx.background_executor()
+                        .timer(Duration::from_millis(50))
+                        .await;
+                };
+                if cancel.load(Ordering::Acquire) {
+                    break;
+                }
+                if let Some(p) = job.progress.lock().unwrap().as_mut() {
+                    p.current_item = Some(source.clone());
+                    p.completed_files = completed.len();
+                }
+                let result = super::portable_devices::transfer_item(
+                    source.clone(),
+                    destination.clone(),
+                    move_sources,
+                    cancel.clone(),
+                )
+                .await;
+                drop(worker);
+                match result {
+                    Ok(_) => completed.push(source),
+                    Err(error) => {
+                        failure = Some(format!(
+                            "Transfer stopped after {} of {total} items. {error}",
+                            completed.len()
+                        ));
+                        break;
                     }
                 }
-                let _ = this.update(cx, |view, cx| {
-                    if let Some(handle) = view.active_dialog_window.take() {
-                        let _ = handle.update(cx, |_, window, _| window.remove_window());
-                    }
-                    view.active_file_operation = None;
-                    if move_sources {
-                        view.remove_cut_paths(&completed);
-                    }
-                    if view.path == origin && view.clipboard_target_revision == revision {
-                        view.reload_async_with_entry_metadata_resolution(cx);
-                    }
-                    if let Some(error) = failure {
-                        view.set_error_notice(error);
-                    }
-                    view.emit_filesystem_changed(cx);
-                    cx.notify();
-                });
             }
-        });
-        self.active_file_operation = Some(FileOperationState {
-            progress,
-            cancel,
-            terminate: Arc::new(AtomicBool::new(false)),
-            task: Some(task),
-            archive_diagnostics: None,
-        });
-        self.clear_operation_notice();
-        self.open_file_operation_window(cx);
+            let _ = this.update(cx, |view, cx| {
+                job.finish(view, cx);
+                if move_sources {
+                    view.remove_cut_paths(&completed);
+                }
+                if view.path == origin && view.clipboard_target_revision == revision {
+                    view.reload_async_with_entry_metadata_resolution(cx);
+                }
+                if let Some(error) = failure {
+                    view.set_error_notice(error);
+                }
+                view.emit_filesystem_changed(cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn paste_clipboard_image(&mut self, image: Image, window: &mut Window, cx: &mut Context<Self>) {
@@ -706,60 +732,68 @@ impl ExplorerView {
         cx: &mut Context<Self>,
     ) {
         if super::portable_devices::is_portable_path(&self.path) {
-            if self.has_active_mutating_operation() || self.pending_drop_task.is_some() {
-                self.set_error_notice("Another file operation is already running.");
-                return;
-            }
             let directory = self.path.clone();
             let revision = self.clipboard_target_revision;
             let focus = window.focused(cx);
             let selection = self.selected_paths();
             self.hosted_window = Some(window.window_handle());
-            self.portable_write_task = Some(cx.spawn(async move |this, cx| {
-                let result = super::portable_devices::run_command(&directory.clone(), move || {
-                    write(&directory)
-                })
-                .await;
-                let _ = cx.update(|cx| {
-                    let mut pending = Some(result);
-                    let host = this.upgrade().and_then(|view| view.read(cx).hosted_window);
-                    if let Some(host) = host {
-                        let _ = host.update(cx, |_, window, cx| {
-                            if !window.is_window_active() || window.focused(cx) != focus {
-                                return;
+            self.enqueue_transfer(
+                "Creating",
+                std::slice::from_ref(&directory.clone()),
+                None,
+                cx,
+                move |job, _, cx| {
+                    cx.spawn(async move |this, cx| {
+                        let result =
+                            super::portable_devices::run_command(&directory.clone(), move || {
+                                write(&directory)
+                            })
+                            .await;
+                        let _ = cx.update(|cx| {
+                            let mut pending = Some(result);
+                            let host = this.upgrade().and_then(|view| view.read(cx).hosted_window);
+                            if let Some(host) = host {
+                                let _ = host.update(cx, |_, window, cx| {
+                                    if !window.is_window_active() || window.focused(cx) != focus {
+                                        return;
+                                    }
+                                    let _ = this.update(cx, |view, cx| {
+                                        if view.clipboard_target_revision == revision
+                                            && view.pane_visible
+                                            && view.selected_paths() == selection
+                                            && view.active_rename.is_none()
+                                        {
+                                            job.finish(view, cx);
+                                            view.finish_materialized_paste(
+                                                pending.take().unwrap(),
+                                                window,
+                                                cx,
+                                            );
+                                            cx.notify();
+                                        }
+                                    });
+                                });
                             }
-                            let _ = this.update(cx, |view, cx| {
-                                if view.clipboard_target_revision == revision
-                                    && view.pane_visible
-                                    && view.selected_paths() == selection
-                                    && view.active_rename.is_none()
-                                {
-                                    view.portable_write_task = None;
-                                    view.finish_materialized_paste(
-                                        pending.take().unwrap(),
-                                        window,
-                                        cx,
-                                    );
+                            if let Some(result) = pending {
+                                let _ = this.update(cx, |view, cx| {
+                                    job.finish(view, cx);
+                                    if view.clipboard_target_revision == revision {
+                                        view.reload_async_with_entry_metadata_resolution(cx);
+                                    }
+                                    if let Err(error) = result {
+                                        view.set_error_notice(error);
+                                    }
+                                    view.emit_filesystem_changed(cx);
                                     cx.notify();
-                                }
-                            });
-                        });
-                    }
-                    if let Some(result) = pending {
-                        let _ = this.update(cx, |view, cx| {
-                            view.portable_write_task = None;
-                            if view.clipboard_target_revision == revision {
-                                view.reload_async_with_entry_metadata_resolution(cx);
+                                });
                             }
-                            if let Err(error) = result {
-                                view.set_error_notice(error);
-                            }
-                            view.emit_filesystem_changed(cx);
-                            cx.notify();
                         });
-                    }
-                });
-            }));
+                    })
+                    .detach();
+                },
+            )
+            .cancellable
+            .set(false);
             return;
         }
         if cfg!(test) {
@@ -830,42 +864,29 @@ impl ExplorerView {
             return;
         };
 
-        if self.pending_drop_task.is_some() || self.has_active_mutating_operation() {
-            self.set_error_notice("Another file operation is already running.".to_owned());
-            return;
-        }
-        let directory = self.path.clone();
-        self.pending_drop_task = Some(cx.spawn(async move |this, cx| {
-            let prepared = cx
-                .background_executor()
-                .spawn(async move { prepare_extract_archives_to_directory(&paths, &directory) })
-                .await;
-            let _ = this.update(cx, |view, cx| {
-                view.pending_drop_task = None;
-                view.handle_prepared_file_command_result_and_open_dialog(prepared, cx);
-                cx.notify();
-            });
-        }));
+        self.queue_file_operation(
+            "Extracting",
+            paths,
+            self.path.clone(),
+            prepare_extract_archives_to_directory,
+            cx,
+        );
     }
 
     pub(super) fn compress_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
-        if paths.is_empty() {
-            return;
+        if let Some(parent) = paths
+            .first()
+            .and_then(|p| p.parent())
+            .map(Path::to_path_buf)
+        {
+            self.queue_file_operation(
+                "Compressing",
+                paths,
+                parent,
+                |paths, _| prepare_compress_paths(paths),
+                cx,
+            );
         }
-        if self.pending_drop_task.is_some() || self.has_active_mutating_operation() {
-            return;
-        }
-        self.pending_drop_task = Some(cx.spawn(async move |this, cx| {
-            let prepared = cx
-                .background_executor()
-                .spawn(async move { prepare_compress_paths(&paths) })
-                .await;
-            let _ = this.update(cx, |view, cx| {
-                view.pending_drop_task = None;
-                view.handle_prepared_file_command_result_and_open_dialog(prepared, cx);
-                cx.notify();
-            });
-        }));
     }
 
     pub(super) fn trash_selected_paths(&mut self, cx: &mut Context<Self>) {
@@ -876,13 +897,6 @@ impl ExplorerView {
         if self.is_sidebar_group_view()
             || !crate::explorer::explorer_fs::ExplorerFs::new().can_mutate(&self.path)
         {
-            return;
-        }
-        if self.pending_trash_task.is_some() {
-            return;
-        }
-        if self.has_active_mutating_operation() {
-            self.set_error_notice("Another file operation is already running.".to_owned());
             return;
         }
 
@@ -908,11 +922,7 @@ impl ExplorerView {
         paths: Vec<PathBuf>,
         cx: &mut Context<Self>,
     ) {
-        if paths.is_empty() || self.pending_trash_task.is_some() {
-            return;
-        }
-        if self.has_active_mutating_operation() {
-            self.set_error_notice("Another file operation is already running.".to_owned());
+        if paths.is_empty() {
             return;
         }
 
@@ -935,9 +945,6 @@ impl ExplorerView {
         let Some(pending) = self.pending_trash.take() else {
             return;
         };
-        if self.pending_trash_task.is_some() {
-            return;
-        }
 
         self.start_trash_operation(pending.paths, cx);
     }
@@ -1002,48 +1009,61 @@ impl ExplorerView {
         operation: fn(&[PathBuf]) -> Result<Option<FileOperationUndo>, String>,
         cx: &mut Context<Self>,
     ) {
-        if paths.is_empty() || self.pending_trash_task.is_some() {
+        if paths.is_empty() {
             return;
         }
 
-        if self.has_active_mutating_operation() || self.pending_drop_task.is_some() {
-            self.set_error_notice("Another file operation is already running.".to_owned());
-            return;
-        }
         let operation_path = self.path.clone();
-        let selection_after_delete = self.mark_pending_deletions(&paths);
-        self.clear_operation_notice();
-        cx.notify();
-
-        let task = cx.spawn(async move |this, cx| {
-            let (paths, result) = if let Some(device) = paths
-                .iter()
-                .find(|path| super::portable_devices::is_portable_path(path))
-            {
-                let targets = paths.clone();
-                let result =
-                    super::portable_devices::run_command(device, move || operation(&targets)).await;
-                (paths, result)
-            } else {
-                cx.background_executor()
-                    .spawn(async move {
-                        let result = operation(&paths);
-                        (paths, result)
-                    })
-                    .await
-            };
-
-            let _ = this.update(cx, move |explorer, cx| {
-                explorer.complete_trash_operation(
-                    operation_path,
-                    paths,
-                    selection_after_delete,
-                    result,
-                    cx,
-                );
+        let first = Transfer::jobs(cx).is_empty();
+        let selection = first.then(|| self.mark_pending_deletions(&paths));
+        let inputs = paths.clone();
+        let queued = self.enqueue_transfer("Deleting", &inputs, None, cx, move |job, view, cx| {
+            job.cancellable.set(false);
+            let selection_after_delete = selection.unwrap_or_else(|| {
+                if view.path != operation_path {
+                    return None;
+                }
+                let mut pending = std::mem::take(&mut view.pending_deleted_paths);
+                let next = view.mark_pending_deletions(&paths);
+                view.pending_deleted_paths.append(&mut pending);
+                next
             });
+            cx.notify();
+            cx.spawn(async move |this, cx| {
+                let (paths, result) = if let Some(device) = paths
+                    .iter()
+                    .find(|path| super::portable_devices::is_portable_path(path))
+                {
+                    let targets = paths.clone();
+                    let result =
+                        super::portable_devices::run_command(device, move || operation(&targets))
+                            .await;
+                    (paths, result)
+                } else {
+                    cx.background_executor()
+                        .spawn(async move {
+                            let result = operation(&paths);
+                            (paths, result)
+                        })
+                        .await
+                };
+
+                let _ = this.update(cx, move |explorer, cx| {
+                    job.finish(explorer, cx);
+                    explorer.complete_trash_operation(
+                        operation_path,
+                        paths,
+                        selection_after_delete,
+                        result,
+                        cx,
+                    );
+                });
+            })
+            .detach();
         });
-        self.pending_trash_task = Some(task);
+        if first {
+            queued.cancellable.set(false);
+        }
     }
 
     fn complete_trash_operation(
@@ -1054,8 +1074,9 @@ impl ExplorerView {
         result: Result<Option<FileOperationUndo>, String>,
         cx: &mut Context<Self>,
     ) {
-        self.pending_trash_task = None;
-        self.pending_deleted_paths.clear();
+        let completed = paths.iter().collect::<std::collections::HashSet<_>>();
+        self.pending_deleted_paths
+            .retain(|p| !completed.contains(p));
 
         match result {
             Ok(trash_undo) => {
@@ -1105,10 +1126,6 @@ impl ExplorerView {
         {
             return;
         }
-        if self.has_active_mutating_operation() {
-            self.set_error_notice("Another file operation is already running.".to_owned());
-            return;
-        }
         let paths = self.selected_paths();
         if paths.is_empty() {
             return;
@@ -1154,8 +1171,8 @@ impl ExplorerView {
         if paths.is_empty() {
             return;
         }
-        if self.has_active_mutating_operation() || self.pending_drop_task.is_some() {
-            self.set_error_notice("Another file operation is already running.".to_owned());
+        if self.active_remote_delete.is_some() {
+            self.set_error_notice("A remote deletion is already running.");
             return;
         }
 
@@ -1257,7 +1274,8 @@ impl ExplorerView {
             let _ = handle.update(cx, |_, window, _| window.remove_window());
         }
         self.active_remote_delete = None;
-        self.pending_deleted_paths.clear();
+        self.pending_deleted_paths
+            .retain(|path| !paths.contains(path));
 
         let deleted_any = result
             .as_ref()
@@ -1313,37 +1331,40 @@ impl ExplorerView {
         if cleanup_source {
             let origin = self.path.clone();
             let paths = source_paths.to_vec();
-            self.pending_source_cleanup += 1;
-            cx.spawn(async move |this, cx| {
-                let (paths, result) = cx
-                    .background_executor()
-                    .spawn(async move {
-                        let result = remove_existing_paths_permanently(&paths);
-                        (paths, result)
-                    })
-                    .await;
-                let _ = this.update(cx, |view, cx| {
-                    view.pending_source_cleanup -= 1;
-                    if view.path == origin {
-                        view.reload_with_entry_metadata_resolution(cx);
-                        if result.is_ok() {
-                            view.clear_selection();
-                            view.clear_operation_notice();
-                        }
-                    }
-                    match result {
-                        Ok(removed_any) => {
-                            view.remove_cut_paths(&paths);
-                            if removed_any || operation == ExternalPathDragOperation::Move {
-                                view.emit_filesystem_changed(cx);
+            self.enqueue_transfer("Moving", source_paths, None, cx, move |job, _, cx| {
+                cx.spawn(async move |this, cx| {
+                    let (paths, result) = cx
+                        .background_executor()
+                        .spawn(async move {
+                            let result = remove_existing_paths_permanently(&paths);
+                            (paths, result)
+                        })
+                        .await;
+                    let _ = this.update(cx, |view, cx| {
+                        job.finish(view, cx);
+                        if view.path == origin {
+                            view.reload_with_entry_metadata_resolution(cx);
+                            if result.is_ok() {
+                                view.clear_selection();
+                                view.clear_operation_notice();
                             }
                         }
-                        Err(error) => view.set_error_notice(error),
-                    }
-                    cx.notify();
-                });
+                        match result {
+                            Ok(removed_any) => {
+                                view.remove_cut_paths(&paths);
+                                if removed_any || operation == ExternalPathDragOperation::Move {
+                                    view.emit_filesystem_changed(cx);
+                                }
+                            }
+                            Err(error) => view.set_error_notice(error),
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
             })
-            .detach();
+            .cancellable
+            .set(false);
         } else {
             self.refresh_with_entry_metadata_resolution(cx);
             self.clear_operation_notice();
@@ -1428,167 +1449,11 @@ impl ExplorerView {
         }
     }
 
-    pub(super) fn handle_prepared_file_command_result_and_open_dialog(
-        &mut self,
-        result: Result<PreparedFileOperation, String>,
-        cx: &mut Context<Self>,
-    ) {
-        match result {
-            Ok(PreparedFileOperation::Ready(job)) => {
-                self.start_file_operation(job, ConflictChoice::Replace, cx);
-            }
-            Ok(PreparedFileOperation::Conflicts(conflicts)) => {
-                if let Some(diagnostics) = conflicts.archive_diagnostics() {
-                    diagnostics.mark_conflict_wait_started();
-                }
-                self.pending_file_conflict = Some(conflicts);
-                self.clear_operation_notice();
-                self.open_pending_dialog_window(cx);
-            }
-            Err(error) => {
-                self.set_error_notice(error);
-                self.reload_with_entry_metadata_resolution(cx);
-            }
-        }
-    }
-
-    pub(super) fn resolve_pending_file_conflicts_and_open_progress(
-        &mut self,
-        choice: ConflictChoice,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(conflicts) = self.pending_file_conflict.take() else {
-            return;
-        };
-        if let Some(diagnostics) = conflicts.archive_diagnostics() {
-            diagnostics.mark_conflict_wait_finished();
-        }
-        self.start_file_operation(conflicts.into_job(), choice, cx);
-    }
-
-    pub(super) fn cancel_active_file_operation(&mut self) {
-        if let Some(operation) = self.active_file_operation.as_ref() {
-            if let Some(diagnostics) = &operation.archive_diagnostics {
-                diagnostics.mark_cancel_requested();
-            }
-            operation.cancel.store(true, Ordering::Relaxed);
-        }
-    }
-
-    pub(super) fn terminate_active_file_operation(&mut self) {
-        if let Some(operation) = self.active_file_operation.as_ref() {
-            operation.terminate.store(true, Ordering::Relaxed);
-        }
-        self.cancel_active_file_operation();
-    }
-
-    fn start_file_operation(
-        &mut self,
-        mut job: FileOperationJob,
-        conflict_choice: ConflictChoice,
-        cx: &mut Context<Self>,
-    ) {
-        if self.has_active_mutating_operation() {
-            self.set_error_notice("Another file operation is already running.".to_owned());
-            return;
-        }
-
-        if let Some(verify) = self.copy_verify {
-            job.set_copy_verify(verify);
-        }
-
-        let cancel = Arc::new(AtomicBool::new(false));
-        let terminate = Arc::new(AtomicBool::new(false));
-        let progress = job.initial_progress();
-        let archive_diagnostics = job.archive_diagnostics();
-        self.active_file_operation = Some(FileOperationState {
-            progress: progress.clone(),
-            cancel: cancel.clone(),
-            terminate: terminate.clone(),
-            task: None,
-            archive_diagnostics: archive_diagnostics.clone(),
-        });
-        self.clear_operation_notice();
-        self.open_file_operation_window(cx);
-        if let Some(diagnostics) = &archive_diagnostics {
-            diagnostics.mark_progress_dialog_visible();
-        }
-
-        let progress_rx = Arc::new(std::sync::Mutex::new(None));
-        let progress_tx = progress_rx.clone();
-        let finished = Arc::new(AtomicBool::new(false));
-        let task = cx.spawn({
-            let cancel = cancel.clone();
-            let terminate = terminate.clone();
-            let finished = finished.clone();
-            async move |this, cx| {
-                let operation_task = cx.background_executor().spawn({
-                    let progress_tx = progress_tx.clone();
-                    let finished = finished.clone();
-                    async move {
-                        let result = execute_file_operation_with_progress(
-                            job,
-                            conflict_choice,
-                            cancel,
-                            terminate,
-                            |progress| {
-                                *progress_tx.lock().unwrap() = Some(progress);
-                            },
-                        );
-                        finished.store(true, Ordering::Relaxed);
-                        result
-                    }
-                });
-
-                while !finished.load(Ordering::Relaxed) {
-                    cx.background_executor()
-                        .timer(FILE_OPERATION_PROGRESS_INTERVAL)
-                        .await;
-                    Self::drain_file_operation_progress(&this, cx, &progress_rx);
-                }
-
-                let result = operation_task.await;
-                Self::drain_file_operation_progress(&this, cx, &progress_rx);
-
-                let _ = this.update(cx, |explorer, cx| {
-                    explorer.complete_active_file_operation(result, cx);
-                    cx.notify();
-                });
-            }
-        });
-
-        if let Some(operation) = self.active_file_operation.as_mut() {
-            operation.task = Some(task);
-        }
-    }
-
-    fn drain_file_operation_progress(
-        this: &gpui::WeakEntity<Self>,
-        cx: &mut gpui::AsyncApp,
-        progress_rx: &std::sync::Mutex<Option<crate::explorer::filesystem::FileOperationProgress>>,
-    ) {
-        let latest = progress_rx.try_lock().ok().and_then(|mut slot| slot.take());
-
-        if let Some(progress) = latest {
-            let _ = this.update(cx, |explorer, cx| {
-                if let Some(operation) = explorer.active_file_operation.as_mut() {
-                    operation.progress = progress;
-                    cx.notify();
-                }
-            });
-        }
-    }
-
     fn complete_active_file_operation(
         &mut self,
         result: Result<FileOperationSummary, FileOperationError>,
         cx: &mut Context<Self>,
     ) {
-        if let Some(handle) = self.active_dialog_window.take() {
-            let _ = handle.update(cx, |_, window, _| window.remove_window());
-        }
-        self.active_file_operation = None;
-
         match result {
             Ok(summary) => {
                 let diagnostics = summary.archive_diagnostics.clone();
@@ -1604,15 +1469,26 @@ impl ExplorerView {
                 self.reload_with_entry_metadata_resolution(cx);
             }
             Err(FileOperationError::Failed(error)) => {
-                self.set_error_notice(error);
                 self.reload_with_entry_metadata_resolution(cx);
+                self.set_error_notice(error);
             }
         }
     }
 
     fn finish_file_operation(&mut self, summary: FileOperationSummary, cx: &mut Context<Self>) {
         let reload_started = Instant::now();
-        let destination_paths = summary.destination_paths.clone();
+        // Extracting should leave the archive selected. An operation finishing
+        // after navigation should also leave the current folder's selection alone.
+        let destination_paths = if summary.kind == FileOperationKind::Extract {
+            Vec::new()
+        } else {
+            summary
+                .destination_paths
+                .iter()
+                .filter(|p| p.parent() == Some(self.path.as_path()))
+                .cloned()
+                .collect()
+        };
         self.clear_operation_notice();
         self.record_file_operation_undo(&summary);
         self.remove_cut_paths(&summary.moved_source_paths);
@@ -1700,54 +1576,72 @@ impl ExplorerView {
         let verify = self.copy_verify.unwrap_or(true);
         let origin = self.path.clone();
         self.undo_pending = true;
-        cx.spawn(async move |this, cx| {
-            let (result, undo) = cx
-                .background_executor()
-                .spawn(async move {
-                    let result = execute_undo(&undo, verify);
-                    (result, undo)
-                })
-                .await;
-            let result_failed = result.is_err();
-            let mut retained = Some(undo);
-            let _ = this.update(cx, |view, cx| {
-                view.undo_pending = false;
-                match result {
-                    Ok(selection) => {
-                        if let UndoSelection::Paths(paths) = &selection {
-                            view.remove_cut_paths(paths);
-                        }
-                        if view.path == origin {
-                            view.clear_operation_notice();
-                            match selection {
-                                UndoSelection::Clear => {
-                                    view.clear_selection();
-                                    view.reload_with_entry_metadata_resolution(cx);
-                                }
-                                UndoSelection::Paths(paths) => {
-                                    view.reload_with_entry_metadata_resolution_selecting(paths, cx)
+        let paths = match &undo {
+            FileOperationUndo::Copy { undo } => undo
+                .created_files
+                .iter()
+                .chain(&undo.created_directories)
+                .chain(undo.replaced_files.iter().map(|r| &r.destination))
+                .cloned()
+                .collect::<Vec<_>>(),
+            FileOperationUndo::Move { paths } => paths
+                .iter()
+                .flat_map(|p| [p.source.clone(), p.destination.clone()])
+                .collect(),
+            _ => Vec::new(),
+        };
+        self.enqueue_transfer("Undoing", &paths, None, cx, move |job, _, cx| {
+            cx.spawn(async move |this, cx| {
+                let (result, undo) = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let result = execute_undo(&undo, verify);
+                        (result, undo)
+                    })
+                    .await;
+                let result_failed = result.is_err();
+                let mut retained = Some(undo);
+                let _ = this.update(cx, |view, cx| {
+                    view.undo_pending = false;
+                    job.finish(view, cx);
+                    match result {
+                        Ok(selection) => {
+                            if let UndoSelection::Paths(paths) = &selection {
+                                view.remove_cut_paths(paths);
+                            }
+                            if view.path == origin {
+                                view.clear_operation_notice();
+                                match selection {
+                                    UndoSelection::Clear => {
+                                        view.clear_selection();
+                                        view.reload_with_entry_metadata_resolution(cx);
+                                    }
+                                    UndoSelection::Paths(paths) => view
+                                        .reload_with_entry_metadata_resolution_selecting(paths, cx),
                                 }
                             }
+                            view.emit_filesystem_changed(cx);
                         }
-                        view.emit_filesystem_changed(cx);
-                    }
-                    Err(error) => {
-                        view.push_file_operation_undo(retained.take());
-                        if view.path == origin {
-                            view.reload_with_entry_metadata_resolution(cx);
+                        Err(error) => {
+                            view.push_file_operation_undo(retained.take());
+                            if view.path == origin {
+                                view.reload_with_entry_metadata_resolution(cx);
+                            }
+                            view.set_error_notice(error);
                         }
-                        view.set_error_notice(error);
                     }
+                    cx.notify();
+                });
+                if let Some(undo) = retained
+                    && result_failed
+                {
+                    cleanup_file_operation_undo(undo);
                 }
-                cx.notify();
-            });
-            if let Some(undo) = retained
-                && result_failed
-            {
-                cleanup_file_operation_undo(undo);
-            }
+            })
+            .detach();
         })
-        .detach();
+        .cancellable
+        .set(false);
     }
 
     #[cfg(test)]
@@ -1778,9 +1672,6 @@ fn execute_undo(undo: &FileOperationUndo, verify: bool) -> Result<UndoSelection,
 
 impl Drop for ExplorerView {
     fn drop(&mut self) {
-        if let Some(operation) = &self.trash_operation {
-            operation.cancel.store(true, Ordering::Relaxed);
-        }
         for undo in self.file_operation_undo_stack.drain(..) {
             cleanup_file_operation_undo(undo);
         }
@@ -2406,7 +2297,7 @@ mod tests {
                 view.update(app, |view, cx| {
                     view.start_portable_transfer(vec![source.clone()], storage.clone(), true, cx);
                     assert!(view.has_background_operation());
-                    view.cancel_active_file_operation();
+                    cx.defer(|cx| Transfer::jobs(cx)[0].request_cancel(false, cx));
                 })
             });
             drop(busy);
@@ -2811,19 +2702,64 @@ mod tests {
                     FileClipboard::new(FileClipboardOperation::Copy, vec![source.clone()]),
                     cx,
                 );
-                assert!(view.pending_file_conflict.is_some());
-                assert!(view.operation_notice.is_none());
-
-                view.pending_file_conflict = None;
-                view.clear_active_dialog_window();
                 view.paste_file_clipboard(
                     FileClipboard::new(FileClipboardOperation::Cut, vec![source.clone()]),
                     cx,
                 );
-                assert!(view.pending_file_conflict.is_some());
-                assert!(view.operation_notice.is_none());
             });
         });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let jobs = Transfer::jobs(cx);
+            assert_eq!(jobs.len(), 2);
+            assert_eq!(jobs[0].phase.get(), Phase::Conflict);
+            assert_eq!(jobs[1].phase.get(), Phase::Waiting);
+            jobs[1].request_cancel(false, cx);
+            assert_eq!(Transfer::jobs(cx).len(), 1);
+        });
+        assert_eq!(fs::read(source).unwrap(), b"source");
+    }
+
+    #[gpui::test]
+    fn second_copy_checks_conflicts_after_the_first_copy_commits(cx: &mut TestAppContext) {
+        let tmp = TempDir::new();
+        let dest = tmp.path().join("target");
+        fs::create_dir(&dest).unwrap();
+        let (view, cx) = test_view_entity_at_path(cx, dest.clone());
+        cx.update(|_, app| {
+            view.update(app, |view, cx| {
+                for name in ["one", "two"] {
+                    let dir = tmp.path().join(name);
+                    fs::create_dir(&dir).unwrap();
+                    let source = dir.join("same.txt");
+                    fs::write(&source, name).unwrap();
+                    view.paste_file_clipboard(
+                        FileClipboard::new(FileClipboardOperation::Copy, vec![source]),
+                        cx,
+                    );
+                }
+                view.prepare_for_tab_close(cx);
+            })
+        });
+        cx.run_until_parked();
+        assert_eq!(fs::read(dest.join("same.txt")).unwrap(), b"one");
+        cx.update(|_, app| {
+            let jobs = Transfer::jobs(app);
+            assert_eq!(jobs.len(), 1);
+            assert_eq!(jobs[0].phase.get(), Phase::Conflict);
+            assert_eq!(view.read(app).file_operation_undo_stack.len(), 1);
+            let prompt = app
+                .windows()
+                .into_iter()
+                .find_map(|w| w.downcast::<super::super::dialog::ExplorerDialog>())
+                .unwrap();
+            prompt
+                .update(app, |_, window, _| window.remove_window())
+                .unwrap();
+        });
+        cx.run_until_parked();
+        assert_eq!(fs::read(dest.join("same.txt")).unwrap(), b"one");
+        cx.update(|_, app| assert!(Transfer::jobs(app).is_empty()));
     }
 
     #[gpui::test]
@@ -2896,7 +2832,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn duplicate_trash_request_is_ignored_while_delete_is_pending(cx: &mut TestAppContext) {
+    fn second_trash_request_runs_after_first_delete(cx: &mut TestAppContext) {
         let temp = TempDir::new();
         let first = temp.path().join("first.txt");
         let second = temp.path().join("second.txt");
@@ -2909,21 +2845,21 @@ mod tests {
             view.update(app, |view, cx| {
                 view.restore_selection_from_paths(std::slice::from_ref(&first));
                 view.trash_selected_paths(cx);
-                assert!(view.pending_trash_task.is_some());
+                assert!(view.transfer_count > 0);
 
                 view.restore_selection_from_paths(std::slice::from_ref(&second));
                 view.trash_selected_paths(cx);
-                assert!(view.pending_trash_task.is_some());
+                assert!(view.transfer_count > 0);
             });
         });
 
         cx.run_until_parked();
 
         assert!(!first.exists());
-        assert!(second.exists());
+        assert!(!second.exists());
         cx.read_entity(&view, |view, _| {
-            assert!(view.pending_trash_task.is_none());
-            assert_eq!(view.file_operation_undo_stack.len(), 1);
+            assert_eq!(view.transfer_count, 0);
+            assert_eq!(view.file_operation_undo_stack.len(), 2);
         });
     }
 
@@ -2936,12 +2872,12 @@ mod tests {
         cx.update(|_, app| {
             view.update(app, |view, cx| {
                 view.start_trash_operation(vec![missing.clone()], cx);
-                assert!(view.pending_trash_task.is_some());
+                assert!(view.transfer_count > 0);
                 assert_eq!(view.pending_deleted_paths, vec![missing.clone()]);
                 assert!(view.has_background_operation());
 
                 view.prepare_for_tab_close(cx);
-                assert!(view.pending_trash_task.is_some());
+                assert!(view.transfer_count > 0);
                 assert_eq!(view.pending_deleted_paths, vec![missing.clone()]);
                 assert!(view.has_background_operation());
             });
@@ -2950,7 +2886,7 @@ mod tests {
         cx.run_until_parked();
 
         cx.read_entity(&view, |view, _| {
-            assert!(view.pending_trash_task.is_none());
+            assert_eq!(view.transfer_count, 0);
             assert!(view.pending_deleted_paths.is_empty());
             assert!(!view.has_background_operation());
             assert!(view.file_operation_undo_stack.is_empty());
@@ -3200,48 +3136,13 @@ mod tests {
 
         cx.update(|_, app| {
             view.update(app, |view, cx| {
-                view.handle_prepared_file_command_result_and_open_dialog(
-                    Err("prepare failed".to_owned()),
-                    cx,
-                );
-                assert!(view.active_file_operation.is_none());
-
-                view.resolve_pending_file_conflicts_and_open_progress(ConflictChoice::Skip, cx);
-                assert!(view.active_file_operation.is_none());
-
-                let cancel = Arc::new(AtomicBool::new(false));
-                let terminate = Arc::new(AtomicBool::new(false));
-                view.active_file_operation = Some(FileOperationState {
-                    progress: test_progress(),
-                    cancel: cancel.clone(),
-                    terminate: terminate.clone(),
-                    task: None,
-                    archive_diagnostics: None,
-                });
-                view.cancel_active_file_operation();
-                assert!(cancel.load(Ordering::Relaxed));
-                assert!(!terminate.load(Ordering::Relaxed));
-
-                view.terminate_active_file_operation();
-                assert!(cancel.load(Ordering::Relaxed));
-                assert!(terminate.load(Ordering::Relaxed));
-
                 view.complete_active_file_operation(Err(FileOperationError::Cancelled), cx);
-                assert!(view.active_file_operation.is_none());
                 assert!(view.operation_notice.is_none());
-
-                view.active_file_operation = Some(FileOperationState {
-                    progress: test_progress(),
-                    cancel: Arc::new(AtomicBool::new(false)),
-                    terminate: Arc::new(AtomicBool::new(false)),
-                    task: None,
-                    archive_diagnostics: None,
-                });
                 view.complete_active_file_operation(
                     Err(FileOperationError::Failed("copy failed".to_owned())),
                     cx,
                 );
-                assert!(view.active_file_operation.is_none());
+                assert!(view.operation_notice.is_some());
             });
         });
     }
@@ -3693,23 +3594,6 @@ mod tests {
             .write_to(&mut bytes, image::ImageFormat::Tiff)
             .expect("encode test tiff");
         bytes.into_inner()
-    }
-
-    fn test_progress() -> crate::explorer::filesystem::FileOperationProgress {
-        crate::explorer::filesystem::FileOperationProgress {
-            kind: crate::explorer::filesystem::FileOperationKind::Copy,
-            phase: crate::explorer::filesystem::FileOperationPhase::Copying,
-            total_bytes: 1,
-            copied_bytes: 0,
-            verified_bytes: 0,
-            work_total_bytes: 1,
-            work_completed_bytes: 0,
-            items_only: false,
-            total_files: 1,
-            completed_files: 0,
-            current_item: None,
-            cancellable: true,
-        }
     }
 
     fn assert_saved_png_image(bytes: &[u8]) {

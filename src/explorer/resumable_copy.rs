@@ -6,7 +6,6 @@ use std::{
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
-        mpsc,
     },
     time::{Duration, Instant},
 };
@@ -518,6 +517,9 @@ fn copy_with_delta_progress_impl(
         };
 
         if same_data {
+            if cancel.load(Ordering::Acquire) {
+                return Err(cancelled_error());
+            }
             progress.begin_finalizing(on_progress);
             time_copy_stage("metadata", destination, || {
                 preserve_file_metadata(&metadata, destination)
@@ -605,6 +607,9 @@ fn copy_with_delta_progress_impl(
         }
     }
 
+    if cancel.load(Ordering::Acquire) {
+        return Err(cancelled_error());
+    }
     progress.begin_finalizing(on_progress);
     time_copy_stage("metadata", &partial, || {
         preserve_file_metadata(&metadata, &partial)
@@ -670,7 +675,7 @@ pub(super) fn destination_content_matches_source_with_progress(
     })
 }
 
-fn partial_path_for(destination: &Path) -> PathBuf {
+pub(super) fn partial_path_for(destination: &Path) -> PathBuf {
     let parent = destination.parent().unwrap_or_else(|| Path::new("."));
     let mut file_name = destination
         .file_name()
@@ -1301,47 +1306,6 @@ fn verify_repair_pass_parallel(
     cancel: &Arc<AtomicBool>,
     mut on_chunk_verified: impl FnMut(u64),
 ) -> io::Result<Vec<(u64, usize)>> {
-    let (progress_tx, progress_rx) = mpsc::channel::<u64>();
-    let (result_tx, result_rx) = mpsc::channel::<io::Result<Vec<(u64, usize)>>>();
-
-    std::thread::scope(|scope| {
-        scope.spawn(|| {
-            let result = verify_repair_pass_impl(
-                source,
-                scratch,
-                source_len,
-                block_size,
-                cancel,
-                progress_tx,
-            );
-            let _ = result_tx.send(result);
-        });
-
-        loop {
-            match result_rx.recv_timeout(PARALLEL_COPY_PROGRESS_POLL_INTERVAL) {
-                Ok(result) => {
-                    drain_parallel_copy_progress(&progress_rx, &mut on_chunk_verified);
-                    return result;
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    drain_parallel_copy_progress(&progress_rx, &mut on_chunk_verified);
-                }
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    return Err(io::Error::other("parallel repair worker disconnected"));
-                }
-            }
-        }
-    })
-}
-
-fn verify_repair_pass_impl(
-    source: &Path,
-    scratch: &Path,
-    source_len: u64,
-    block_size: usize,
-    cancel: &Arc<AtomicBool>,
-    progress_tx: mpsc::Sender<u64>,
-) -> io::Result<Vec<(u64, usize)>> {
     let source = Arc::new(File::open(source)?);
     let scratch_file = Arc::new(
         fs::OpenOptions::new()
@@ -1355,44 +1319,52 @@ fn verify_repair_pass_impl(
     let batch_count = source_len.div_ceil(batch_size_u64);
     let repaired = Mutex::new(Vec::new());
 
-    (0..batch_count).into_par_iter().try_for_each_init(
-        || (vec![0; batch_size], vec![0; batch_size]),
-        |(source_block, scratch_block), batch_index| {
-            if cancel.load(Ordering::Relaxed) {
-                return Err(cancelled_error());
-            }
+    for batch in parallel_batches(batch_count) {
+        let lengths = batch
+            .into_par_iter()
+            .map_init(
+                || (vec![0; batch_size], vec![0; batch_size]),
+                |(source_block, scratch_block), batch_index| {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err(cancelled_error());
+                    }
 
-            let offset = batch_index.saturating_mul(batch_size_u64);
-            let len = (source_len - offset).min(batch_size_u64) as usize;
-            read_exact_at(&source, offset, &mut source_block[..len])?;
-            let scratch_read = read_at_or_eof(&scratch_file, offset, &mut scratch_block[..len])?;
+                    let offset = batch_index.saturating_mul(batch_size_u64);
+                    let len = (source_len - offset).min(batch_size_u64) as usize;
+                    read_exact_at(&source, offset, &mut source_block[..len])?;
+                    let scratch_read =
+                        read_at_or_eof(&scratch_file, offset, &mut scratch_block[..len])?;
 
-            let mut batch_repaired = Vec::new();
-            let mut batch_offset = 0usize;
-            while batch_offset < len {
-                let block_len = (len - batch_offset).min(block_size);
-                let block_range = batch_offset..batch_offset + block_len;
-                let scratch_has_block = scratch_read >= block_range.end;
-                let matches = scratch_has_block
-                    && source_block[block_range.clone()] == scratch_block[block_range.clone()];
-                if !matches {
-                    let repair_offset = offset.saturating_add(batch_offset as u64);
-                    write_all_at(&scratch_file, repair_offset, &source_block[block_range])?;
-                    batch_repaired.push((repair_offset, block_len));
-                }
-                batch_offset += block_len;
-            }
-            if !batch_repaired.is_empty() {
-                repaired
-                    .lock()
-                    .map_err(|_| io::Error::other("verification state poisoned"))?
-                    .extend(batch_repaired);
-            }
-            let _ = progress_tx.send(len as u64);
-
-            Ok(())
-        },
-    )?;
+                    let mut batch_repaired = Vec::new();
+                    let mut batch_offset = 0usize;
+                    while batch_offset < len {
+                        let block_len = (len - batch_offset).min(block_size);
+                        let block_range = batch_offset..batch_offset + block_len;
+                        let scratch_has_block = scratch_read >= block_range.end;
+                        let matches = scratch_has_block
+                            && source_block[block_range.clone()]
+                                == scratch_block[block_range.clone()];
+                        if !matches {
+                            let repair_offset = offset.saturating_add(batch_offset as u64);
+                            write_all_at(&scratch_file, repair_offset, &source_block[block_range])?;
+                            batch_repaired.push((repair_offset, block_len));
+                        }
+                        batch_offset += block_len;
+                    }
+                    if !batch_repaired.is_empty() {
+                        repaired
+                            .lock()
+                            .map_err(|_| io::Error::other("verification state poisoned"))?
+                            .extend(batch_repaired);
+                    }
+                    Ok(len as u64)
+                },
+            )
+            .collect::<io::Result<Vec<_>>>()?;
+        for length in lengths {
+            on_chunk_verified(length);
+        }
+    }
 
     scratch_file.set_len(source_len)?;
     repaired
@@ -1444,40 +1416,6 @@ pub(super) fn copy_file_contents_parallel_with_progress(
     cancel: &Arc<AtomicBool>,
     mut on_chunk_copied: impl FnMut(u64),
 ) -> io::Result<u64> {
-    let (progress_tx, progress_rx) = mpsc::channel::<u64>();
-    let (result_tx, result_rx) = mpsc::channel::<io::Result<u64>>();
-
-    std::thread::scope(|scope| {
-        scope.spawn(|| {
-            let result =
-                copy_file_contents_parallel_impl(source, output, source_len, cancel, progress_tx);
-            let _ = result_tx.send(result);
-        });
-
-        loop {
-            match result_rx.recv_timeout(PARALLEL_COPY_PROGRESS_POLL_INTERVAL) {
-                Ok(result) => {
-                    drain_parallel_copy_progress(&progress_rx, &mut on_chunk_copied);
-                    return result;
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    drain_parallel_copy_progress(&progress_rx, &mut on_chunk_copied);
-                }
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    return Err(io::Error::other("parallel copy worker disconnected"));
-                }
-            }
-        }
-    })
-}
-
-fn copy_file_contents_parallel_impl(
-    source: &Path,
-    output: &File,
-    source_len: u64,
-    cancel: &Arc<AtomicBool>,
-    progress_tx: mpsc::Sender<u64>,
-) -> io::Result<u64> {
     output.set_len(source_len)?;
     if source_len == 0 {
         return Ok(0);
@@ -1488,33 +1426,37 @@ fn copy_file_contents_parallel_impl(
     let chunk_size = PARALLEL_COPY_CHUNK_SIZE as u64;
     let chunk_count = source_len.div_ceil(chunk_size);
 
-    (0..chunk_count).into_par_iter().try_for_each_with(
-        progress_tx,
-        |progress_tx, chunk_index| {
-            if cancel.load(Ordering::Relaxed) {
-                return Err(cancelled_error());
-            }
+    for batch in parallel_batches(chunk_count) {
+        let lengths = batch
+            .into_par_iter()
+            .map(|chunk_index| {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(cancelled_error());
+                }
 
-            let offset = chunk_index.saturating_mul(chunk_size);
-            let len = (source_len - offset).min(chunk_size) as usize;
-            let mut buffer = vec![0; len];
-            read_exact_at(&source, offset, &mut buffer)?;
-            write_all_at(&output, offset, &buffer)?;
-            let _ = progress_tx.send(len as u64);
-            Ok(())
-        },
-    )?;
+                let offset = chunk_index.saturating_mul(chunk_size);
+                let len = (source_len - offset).min(chunk_size) as usize;
+                let mut buffer = vec![0; len];
+                read_exact_at(&source, offset, &mut buffer)?;
+                write_all_at(&output, offset, &buffer)?;
+                Ok(len as u64)
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        for length in lengths {
+            on_chunk_copied(length);
+        }
+    }
 
     Ok(source_len)
 }
 
-fn drain_parallel_copy_progress(
-    progress_rx: &mpsc::Receiver<u64>,
-    on_chunk_copied: &mut impl FnMut(u64),
-) {
-    while let Ok(bytes) = progress_rx.try_recv() {
-        on_chunk_copied(bytes);
-    }
+// Join each bounded batch before reporting progress. A progress callback may park
+// the whole operation and release both volumes to a different transfer.
+fn parallel_batches(count: u64) -> impl Iterator<Item = std::ops::Range<u64>> {
+    let width = rayon::current_num_threads().clamp(1, 8);
+    (0..count)
+        .step_by(width)
+        .map(move |start| start..count.min(start + width as u64))
 }
 
 fn verification_strategy(source: &Path, destination: &Path, len: u64) -> VerificationStrategy {
@@ -1608,49 +1550,6 @@ fn files_equal_parallel_with_progress(
     cancel: &Arc<AtomicBool>,
     mut on_block_verified: impl FnMut(u64),
 ) -> io::Result<bool> {
-    let (progress_tx, progress_rx) = mpsc::channel::<u64>();
-    let (result_tx, result_rx) = mpsc::channel::<io::Result<bool>>();
-
-    std::thread::scope(|scope| {
-        scope.spawn(|| {
-            let result = files_equal_parallel_impl(
-                source,
-                destination,
-                len,
-                block_size,
-                cancel,
-                progress_tx,
-            );
-            let _ = result_tx.send(result);
-        });
-
-        loop {
-            match result_rx.recv_timeout(PARALLEL_COPY_PROGRESS_POLL_INTERVAL) {
-                Ok(result) => {
-                    drain_parallel_copy_progress(&progress_rx, &mut on_block_verified);
-                    return result;
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    drain_parallel_copy_progress(&progress_rx, &mut on_block_verified);
-                }
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    return Err(io::Error::other(
-                        "parallel verification worker disconnected",
-                    ));
-                }
-            }
-        }
-    })
-}
-
-fn files_equal_parallel_impl(
-    source: &Path,
-    destination: &Path,
-    len: u64,
-    block_size: usize,
-    cancel: &Arc<AtomicBool>,
-    progress_tx: mpsc::Sender<u64>,
-) -> io::Result<bool> {
     if len == 0 {
         return Ok(true);
     }
@@ -1663,28 +1562,40 @@ fn files_equal_parallel_impl(
     let batch_count = len.div_ceil(batch_size_u64);
     let equal = std::sync::atomic::AtomicBool::new(true);
 
-    (0..batch_count).into_par_iter().try_for_each_init(
-        || (vec![0; batch_size], vec![0; batch_size]),
-        |(source_block, destination_block), batch_index| {
-            if cancel.load(Ordering::Relaxed) {
-                return Err(cancelled_error());
-            }
-            if !equal.load(Ordering::Relaxed) {
-                return Ok(());
-            }
+    for batch in parallel_batches(batch_count) {
+        let lengths = batch
+            .into_par_iter()
+            .map_init(
+                || (vec![0; batch_size], vec![0; batch_size]),
+                |(source_block, destination_block), batch_index| {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err(cancelled_error());
+                    }
+                    if !equal.load(Ordering::Relaxed) {
+                        return Ok(0);
+                    }
 
-            let offset = batch_index.saturating_mul(batch_size_u64);
-            let read_len = (len - offset).min(batch_size_u64) as usize;
-            read_exact_at(&source, offset, &mut source_block[..read_len])?;
-            read_exact_at(&destination, offset, &mut destination_block[..read_len])?;
-            if source_block[..read_len] != destination_block[..read_len] {
-                equal.store(false, Ordering::Relaxed);
-            } else {
-                let _ = progress_tx.send(read_len as u64);
+                    let offset = batch_index.saturating_mul(batch_size_u64);
+                    let read_len = (len - offset).min(batch_size_u64) as usize;
+                    read_exact_at(&source, offset, &mut source_block[..read_len])?;
+                    read_exact_at(&destination, offset, &mut destination_block[..read_len])?;
+                    if source_block[..read_len] != destination_block[..read_len] {
+                        equal.store(false, Ordering::Relaxed);
+                        return Ok(0);
+                    }
+                    Ok(read_len as u64)
+                },
+            )
+            .collect::<io::Result<Vec<_>>>()?;
+        for length in lengths {
+            if length > 0 {
+                on_block_verified(length);
             }
-            Ok(())
-        },
-    )?;
+        }
+        if !equal.load(Ordering::Relaxed) {
+            break;
+        }
+    }
 
     Ok(equal.load(Ordering::Relaxed))
 }

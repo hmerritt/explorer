@@ -68,6 +68,7 @@ mod text_hover_preview;
 pub(crate) mod text_input;
 mod thumbnail_io;
 mod tooltip;
+mod transfers;
 mod trash;
 mod trash_ui;
 mod url_shortcut;

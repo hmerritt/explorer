@@ -1,27 +1,23 @@
+use super::transfers::Phase;
 use super::{
     dialog::{
-        DELETE_DIALOG_BUTTON_HEIGHT, DeleteDialogIconKind, PermanentDeleteDialogText,
-        PermanentDeleteItemKind, delete_confirmation, delete_confirmation_size, dialog_button,
-        shell_dialog_body,
+        DeleteDialogIconKind, PermanentDeleteDialogText, PermanentDeleteItemKind,
+        delete_confirmation, delete_confirmation_size, dialog_button, shell_dialog_body,
     },
     trash::{self, BatchResult, RecoveryChoice, RecoveryRequest, RecoveryUndo, TrashItemId},
     view::ExplorerView,
 };
 use crate::dialog_height::DialogHeight;
 use crate::settings::{FileColumnSettings, FileSortSettings, FileViewMode};
+use futures::channel::oneshot;
 use gpui::{
     AppContext, Bounds, Context, FocusHandle, Focusable, IntoElement, MouseButton, Render,
-    SharedString, Task, TitlebarOptions, WeakEntity, Window, WindowBounds, WindowOptions, div,
+    SharedString, TitlebarOptions, WeakEntity, Window, WindowBounds, WindowOptions, div,
     prelude::*, px, rgb, size,
 };
-use std::{
-    path::PathBuf,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::Duration,
-};
+#[cfg(test)]
+use std::time::Duration;
+use std::{path::PathBuf, sync::atomic::AtomicBool};
 
 const DIALOG_WIDTH: f32 = 520.0;
 const DIALOG_PADDING: f32 = 24.0;
@@ -32,7 +28,6 @@ const DIALOG_BUTTON_HEIGHT: f32 = 36.0;
 const PROPERTIES_GAP: f32 = 10.0;
 const PROPERTIES_SCROLL_SPACE: f32 = 16.0;
 const PROPERTIES_MAX_HEIGHT: f32 = 360.0;
-const PROGRESS_BAR_HEIGHT: f32 = 16.0;
 
 pub(super) struct TrashRevision(pub(super) u64);
 impl gpui::Global for TrashRevision {}
@@ -52,24 +47,11 @@ pub(super) struct TrashViewState {
     pub(super) location_sort: Option<crate::settings::SortDirection>,
 }
 
-pub(super) struct TrashOperation {
-    pub(super) cancel: Arc<AtomicBool>,
-    pub(super) task: Option<Task<()>>,
-}
-#[derive(Default)]
-struct Progress {
-    done: usize,
-    total: usize,
-    name: String,
-    finished: bool,
-}
-
 #[derive(Clone)]
 enum DialogKind {
     Purge(PurgeConfirmation),
-    Conflict(RecoveryRequest),
+    Conflict,
     Properties(Vec<trash::TrashEntry>),
-    Progress(Arc<Mutex<Progress>>, Arc<AtomicBool>),
 }
 
 #[derive(Clone)]
@@ -153,7 +135,7 @@ struct TrashDialog {
     completed: bool,
     serial: u64,
     focused_choice: usize,
-    poll: Option<Task<()>>,
+    decision: Option<oneshot::Sender<RecoveryChoice>>,
 }
 
 impl ExplorerView {
@@ -244,7 +226,7 @@ impl ExplorerView {
         );
     }
     pub(super) fn empty_bin(&mut self, cx: &mut Context<Self>) {
-        if self.has_background_operation() {
+        if self.pending_trash_task.is_some() {
             return;
         }
         let task = cx.spawn(async move |this, cx| {
@@ -274,7 +256,7 @@ impl ExplorerView {
 
     pub(super) fn restore_bin_to_folder(&mut self, cx: &mut Context<Self>) {
         let ids = trash::ids(&self.selected_paths());
-        if ids.is_empty() || self.has_background_operation() {
+        if ids.is_empty() || self.pending_trash_task.is_some() {
             return;
         }
         let prompt = cx.prompt_for_paths(gpui::PathPromptOptions {
@@ -306,31 +288,14 @@ impl ExplorerView {
         request: RecoveryRequest,
         cx: &mut Context<Self>,
     ) {
-        if request.ids.is_empty() || self.has_background_operation() {
-            return;
+        if !request.ids.is_empty() {
+            self.start_bin_job(Some(request), Vec::new(), cx);
         }
-        let task = cx.spawn(async move |this, cx| {
-            let request_for_check = request.clone();
-            let result = cx
-                .background_executor()
-                .spawn(async move { trash::has_conflicts(&request_for_check) })
-                .await;
-            let _ = this.update(cx, |view, cx| {
-                view.pending_trash_task = None;
-                match result {
-                    Ok(true) => view.show_bin_dialog(DialogKind::Conflict(request), cx),
-                    Ok(false) => view.start_bin_recovery(request, RecoveryChoice::Skip, cx),
-                    Err(error) => view.set_error_notice(error),
-                }
-                cx.notify();
-            });
-        });
-        self.pending_trash_task = Some(task);
     }
 
     pub(super) fn request_bin_delete(&mut self, cx: &mut Context<Self>) {
         let ids = trash::ids(&self.selected_paths());
-        if !ids.is_empty() && !self.has_background_operation() {
+        if !ids.is_empty() {
             self.show_bin_dialog(
                 DialogKind::Purge(PurgeConfirmation::new(ids, &self.date_format)),
                 cx,
@@ -346,21 +311,32 @@ impl ExplorerView {
     }
 
     fn show_bin_dialog(&mut self, kind: DialogKind, cx: &mut Context<Self>) {
+        self.open_bin_dialog(kind, None, cx);
+    }
+
+    fn open_bin_dialog(
+        &mut self,
+        kind: DialogKind,
+        decision: Option<oneshot::Sender<RecoveryChoice>>,
+        cx: &mut Context<Self>,
+    ) {
+        let independent = decision.is_some();
         self.close_context_menu();
-        if self.active_dialog_window.is_some() {
+        if !independent && self.active_dialog_window.is_some() {
             return;
         }
-        self.trash_dialog_serial = self.trash_dialog_serial.wrapping_add(1);
+        if !independent {
+            self.trash_dialog_serial = self.trash_dialog_serial.wrapping_add(1);
+        }
         let serial = self.trash_dialog_serial;
         let focused_choice = match &kind {
-            DialogKind::Conflict(_) => 3,
+            DialogKind::Conflict => 3,
             _ => 0,
         };
         let title = match &kind {
             DialogKind::Purge(_) => "Delete permanently",
-            DialogKind::Conflict(_) => "Restore files",
+            DialogKind::Conflict => "Restore files",
             DialogKind::Properties(_) => "Properties",
-            DialogKind::Progress(_, _) => "File operation",
         };
         let (width, height) = dialog_size(&kind, cx);
         let mut options = WindowOptions {
@@ -384,12 +360,7 @@ impl ExplorerView {
             focus.focus(window);
             cx.new(|cx| {
                 cx.on_release(|dialog: &mut TrashDialog, cx| {
-                    if !dialog.completed
-                        && let DialogKind::Progress(_, cancel) = &dialog.kind
-                    {
-                        cancel.store(true, Ordering::Relaxed);
-                    }
-                    if !dialog.completed {
+                    if !dialog.completed && dialog.decision.is_none() {
                         let _ = dialog.explorer.update(cx, |view, _| {
                             if view.trash_dialog_serial == dialog.serial {
                                 view.active_dialog_window = None;
@@ -398,32 +369,6 @@ impl ExplorerView {
                     }
                 })
                 .detach();
-                let poll = if matches!(kind, DialogKind::Progress(_, _)) {
-                    Some(cx.spawn(async move |this, cx| {
-                        loop {
-                            cx.background_executor()
-                                .timer(Duration::from_millis(100))
-                                .await;
-                            if this
-                                .update(cx, |dialog, cx| {
-                                    cx.notify();
-                                    match &dialog.kind {
-                                        DialogKind::Progress(progress, _) => {
-                                            !progress.lock().unwrap().finished
-                                        }
-                                        _ => false,
-                                    }
-                                })
-                                .unwrap_or(false)
-                                == false
-                            {
-                                break;
-                            }
-                        }
-                    }))
-                } else {
-                    None
-                };
                 TrashDialog {
                     kind,
                     explorer,
@@ -431,69 +376,97 @@ impl ExplorerView {
                     completed: false,
                     serial,
                     focused_choice,
-                    poll,
+                    decision,
                 }
             })
         }) {
-            Ok(handle) => self.active_dialog_window = Some(handle.into()),
+            Ok(handle) => {
+                if !independent {
+                    self.active_dialog_window = Some(handle.into())
+                }
+            }
             Err(error) => self.set_error_notice(format!("Could not open dialog: {error}")),
         }
     }
 
-    fn start_bin_recovery(
-        &mut self,
-        request: RecoveryRequest,
-        choice: RecoveryChoice,
-        cx: &mut Context<Self>,
-    ) {
-        self.start_bin_job(Some((request, choice)), Vec::new(), cx);
-    }
     fn start_bin_job(
         &mut self,
-        recovery: Option<(RecoveryRequest, RecoveryChoice)>,
+        recovery: Option<RecoveryRequest>,
         purge: Vec<TrashItemId>,
         cx: &mut Context<Self>,
     ) {
-        if self.has_background_operation() {
-            return;
-        }
-        let cancel = Arc::new(AtomicBool::new(false));
-        let progress = Arc::new(Mutex::new(Progress::default()));
-        self.trash_operation = Some(TrashOperation {
-            cancel: cancel.clone(),
-            task: None,
+        let ids = recovery.as_ref().map_or(&purge, |r| &r.ids);
+        let count = ids.len();
+        let paths = trash::operation_paths(ids, recovery.as_ref());
+        let title = if recovery.is_some() {
+            "Restoring"
+        } else {
+            "Deleting"
+        };
+        let job = self.enqueue_transfer(title, &paths, None, cx, move |job, _, cx| {
+            cx.spawn(async move |this, cx| {
+                let mut choice = RecoveryChoice::Skip;
+                if let Some(request) = &recovery {
+                    let check = request.clone();
+                    match cx
+                        .background_executor()
+                        .spawn(async move { trash::has_conflicts(&check) })
+                        .await
+                    {
+                        Ok(true) if !job.cancel.load(std::sync::atomic::Ordering::Acquire) => {
+                            job.phase.set(Phase::Conflict);
+                            let (tx, rx) = oneshot::channel();
+                            let _ = this.update(cx, |v, cx| {
+                                v.open_bin_dialog(DialogKind::Conflict, Some(tx), cx)
+                            });
+                            let Ok(answer) = rx.await else {
+                                let _ = this.update(cx, |v, cx| job.finish(v, cx));
+                                return;
+                            };
+                            choice = answer;
+                            job.phase.set(Phase::Running);
+                        }
+                        Err(e) => {
+                            let _ = this.update(cx, |v, cx| {
+                                v.set_error_notice(e);
+                                job.finish(v, cx)
+                            });
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+                let progress = job.items.clone();
+                let cancel = job.cancel.clone();
+                let result = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let report = move |done, total, name: &str| {
+                            *progress.lock().unwrap() = Some((done, total, name.into()));
+                        };
+                        if let Some(request) = recovery {
+                            trash::recover(request, choice, &cancel, report)
+                        } else {
+                            trash::purge(purge, cancel, report)
+                        }
+                    })
+                    .await;
+                let _ = this.update(cx, |v, cx| {
+                    job.finish(v, cx);
+                    v.finish_bin_job(result, cx)
+                });
+            })
+            .detach();
         });
-        self.show_bin_dialog(DialogKind::Progress(progress.clone(), cancel.clone()), cx);
-        let task = cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    let reported_progress = progress.clone();
-                    let report = move |done, total, name: &str| {
-                        let mut state = reported_progress.lock().unwrap();
-                        state.done = done;
-                        state.total = total;
-                        state.name = name.into();
-                    };
-                    let result = if let Some((request, choice)) = recovery {
-                        trash::recover(request, choice, &cancel, report)
-                    } else {
-                        trash::purge(purge, cancel, report)
-                    };
-                    progress.lock().unwrap().finished = true;
-                    result
-                })
-                .await;
-            let _ = this.update(cx, |view, cx| view.finish_bin_job(result, cx));
-        });
-        self.trash_operation.as_mut().unwrap().task = Some(task);
+        let label = if count == 1 {
+            "1 item".to_owned()
+        } else {
+            format!("{count} items")
+        };
+        *job.items.lock().unwrap() = Some((0, count, label));
     }
 
     fn finish_bin_job(&mut self, result: BatchResult, cx: &mut Context<Self>) {
-        self.trash_operation = None;
-        if let Some(handle) = self.active_dialog_window.take() {
-            let _ = handle.update(cx, |_, window, _| window.remove_window());
-        }
         if !result.undo.paths.is_empty() {
             self.push_file_operation_undo(Some(super::file_commands::FileOperationUndo::Recovery(
                 result.undo,
@@ -571,89 +544,117 @@ impl ExplorerView {
         original_paths: Vec<PathBuf>,
         cx: &mut Context<Self>,
     ) {
-        let task = cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    trash::recover(
-                        RecoveryRequest {
-                            ids,
-                            directory: None,
-                        },
-                        RecoveryChoice::Skip,
-                        &AtomicBool::new(false),
-                        |_, _, _| {},
-                    )
+        self.undo_pending = true;
+        self.enqueue_transfer(
+            "Restoring",
+            &original_paths.clone(),
+            None,
+            cx,
+            move |job, _, cx| {
+                cx.spawn(async move |this, cx| {
+                    let result = cx
+                        .background_executor()
+                        .spawn(async move {
+                            trash::recover(
+                                RecoveryRequest {
+                                    ids,
+                                    directory: None,
+                                },
+                                RecoveryChoice::Skip,
+                                &AtomicBool::new(false),
+                                |_, _, _| {},
+                            )
+                        })
+                        .await;
+                    let _ = this.update(cx, |view, cx| {
+                        view.undo_pending = false;
+                        job.finish(view, cx);
+                        trash::cleanup_undo(result.undo);
+                        view.reconcile_bin_undo();
+                        view.reload_async_with_options(
+                            super::view::ReloadMode {
+                                cache_policy:
+                                    super::remote_directory_cache::DirectoryLoadPolicy::Fresh,
+                                preserve_selection: true,
+                                rebuild_sidebar: true,
+                                preserve_context_menu: false,
+                            },
+                            original_paths,
+                            true,
+                            false,
+                            false,
+                            cx,
+                        );
+                        if !result.failures.is_empty() || !result.skipped.is_empty() {
+                            view.set_error_notice(format!(
+                                "Some deleted items could not be restored. {}",
+                                result.failures.join("\n")
+                            ));
+                        }
+                        view.emit_filesystem_changed(cx);
+                        cx.notify();
+                    });
                 })
-                .await;
-            let _ = this.update(cx, |view, cx| {
-                view.pending_trash_task = None;
-                trash::cleanup_undo(result.undo);
-                view.reconcile_bin_undo();
-                view.reload_async_with_options(
-                    super::view::ReloadMode {
-                        cache_policy: super::remote_directory_cache::DirectoryLoadPolicy::Fresh,
-                        preserve_selection: true,
-                        rebuild_sidebar: true,
-                        preserve_context_menu: false,
-                    },
-                    original_paths,
-                    true,
-                    false,
-                    false,
-                    cx,
-                );
-                if !result.failures.is_empty() || !result.skipped.is_empty() {
-                    view.set_error_notice(format!(
-                        "Some deleted items could not be restored. {}",
-                        result.failures.join("\n")
-                    ));
-                }
-                view.emit_filesystem_changed(cx);
-                cx.notify();
-            });
-        });
-        self.pending_trash_task = Some(task);
+                .detach();
+            },
+        )
+        .cancellable
+        .set(false);
     }
 
     pub(super) fn undo_bin_recovery(&mut self, mut undo: RecoveryUndo, cx: &mut Context<Self>) {
         if self.has_background_operation() {
             return;
         }
-        let task = cx.spawn(async move |this, cx| {
-            let (undo, result) = cx
-                .background_executor()
-                .spawn(async move {
-                    let result = trash::undo_recovery(&mut undo);
-                    (undo, result)
-                })
-                .await;
-            let _ = this.update(cx, |view, cx| {
-                view.pending_trash_task = None;
-                match result {
-                    Ok(()) => {
-                        view.file_operation_undo_stack.pop();
-                        view.clear_operation_notice();
-                    }
-                    Err(error) => {
-                        if let Some(last) = view.file_operation_undo_stack.last_mut() {
-                            *last = super::file_commands::FileOperationUndo::Recovery(undo);
+        self.undo_pending = true;
+        self.file_operation_undo_stack.pop();
+        let paths = undo
+            .paths
+            .iter()
+            .map(|item| item.path.clone())
+            .collect::<Vec<_>>();
+        self.enqueue_transfer("Undoing", &paths, None, cx, move |job, _, cx| {
+            cx.spawn(async move |this, cx| {
+                let (undo, result) = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let result = trash::undo_recovery(&mut undo);
+                        (undo, result)
+                    })
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    view.undo_pending = false;
+                    job.finish(view, cx);
+                    match result {
+                        Ok(()) => {
+                            view.clear_operation_notice();
                         }
-                        view.set_error_notice(error);
+                        Err(error) => {
+                            view.push_file_operation_undo(Some(
+                                super::file_commands::FileOperationUndo::Recovery(undo),
+                            ));
+                            view.set_error_notice(error);
+                        }
                     }
-                }
-                view.reload_async_with_entry_metadata_resolution(cx);
-                view.emit_filesystem_changed(cx);
-                cx.notify();
-            });
-        });
-        self.pending_trash_task = Some(task);
+                    view.reload_async_with_entry_metadata_resolution(cx);
+                    view.emit_filesystem_changed(cx);
+                    cx.notify();
+                });
+            })
+            .detach();
+        })
+        .cancellable
+        .set(false);
     }
 }
 
 impl TrashDialog {
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.completed = true;
+        if matches!(self.kind, DialogKind::Conflict) {
+            window.remove_window();
+            return;
+        }
         let _ = self
             .explorer
             .update(cx, |view, _| view.active_dialog_window = None);
@@ -662,9 +663,12 @@ impl TrashDialog {
     fn choose(&mut self, choice: RecoveryChoice, window: &mut Window, cx: &mut Context<Self>) {
         let kind = self.kind.clone();
         self.close(window, cx);
+        if let Some(tx) = self.decision.take() {
+            let _ = tx.send(choice);
+            return;
+        }
         let _ = self.explorer.update(cx, |view, cx| match kind {
             DialogKind::Purge(pending) => view.start_bin_job(None, pending.ids, cx),
-            DialogKind::Conflict(request) => view.start_bin_recovery(request, choice, cx),
             _ => {}
         });
     }
@@ -676,7 +680,6 @@ impl Focusable for TrashDialog {
 }
 impl Render for TrashDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let _ = &self.poll;
         let font = crate::settings::current_app_font(cx);
         let root = if matches!(self.kind, DialogKind::Purge(_)) {
             shell_dialog_body(font.clone())
@@ -695,9 +698,6 @@ impl Render for TrashDialog {
         .track_focus(&self.focus)
         .on_action(
             cx.listener(|this, _: &super::dialog::DialogCancel, window, cx| {
-                if let DialogKind::Progress(_, cancel) = &this.kind {
-                    cancel.store(true, Ordering::Relaxed);
-                }
                 this.close(window, cx);
             }),
         )
@@ -707,7 +707,7 @@ impl Render for TrashDialog {
                     DialogKind::Purge(_) if this.focused_choice == 0 => {
                         this.choose(RecoveryChoice::Replace, window, cx)
                     }
-                    DialogKind::Conflict(_) if this.focused_choice < 3 => this.choose(
+                    DialogKind::Conflict if this.focused_choice < 3 => this.choose(
                         [
                             RecoveryChoice::Replace,
                             RecoveryChoice::Skip,
@@ -716,9 +716,6 @@ impl Render for TrashDialog {
                         window,
                         cx,
                     ),
-                    DialogKind::Progress(_, cancel) => {
-                        cancel.store(true, Ordering::Relaxed);
-                    }
                     _ => this.close(window, cx),
                 }
                 cx.stop_propagation();
@@ -735,7 +732,7 @@ impl Render for TrashDialog {
             cx.listener(|this, _: &super::dialog::DialogFocusSecondary, _, cx| {
                 let max = match this.kind {
                     DialogKind::Purge(_) => 1,
-                    DialogKind::Conflict(_) => 3,
+                    DialogKind::Conflict => 3,
                     _ => 0,
                 };
                 this.focused_choice = (this.focused_choice + 1).min(max);
@@ -785,7 +782,7 @@ impl Render for TrashDialog {
                     cx.stop_propagation();
                 })),
             ),
-            DialogKind::Conflict(_) => {
+            DialogKind::Conflict => {
                 let body = column()
                     .child(dialog_text(
                         "The destination already contains items with the same names.",
@@ -848,65 +845,6 @@ impl Render for TrashDialog {
                 ));
                 (details.into_any_element(), Some(actions.into_any_element()))
             }
-            DialogKind::Progress(progress, _) => {
-                let progress = progress.lock().unwrap();
-                let fraction = if progress.total == 0 {
-                    0.0
-                } else {
-                    progress.done as f32 / progress.total as f32
-                };
-                let body = column()
-                    .child(dialog_text("Working…"))
-                    .child(
-                        div()
-                            .debug_selector(|| "trash-progress-track".into())
-                            .w_full()
-                            .h(px(PROGRESS_BAR_HEIGHT))
-                            .flex_shrink_0()
-                            .border_1()
-                            .border_color(rgb(0xcccccc))
-                            .child(
-                                div()
-                                    .debug_selector(|| "trash-progress-fill".into())
-                                    .w(gpui::relative(fraction.clamp(0.0, 1.0)))
-                                    .h_full()
-                                    .bg(rgb(super::constants::EXPLORER_COPY_GREEN)),
-                            ),
-                    )
-                    .child(dialog_text(format!(
-                        "{} of {} items",
-                        progress.done, progress.total
-                    )))
-                    .child(
-                        div()
-                            .debug_selector(|| "trash-progress-name".into())
-                            .w_full()
-                            .h(px(DIALOG_LINE_HEIGHT))
-                            .flex_shrink_0()
-                            .truncate()
-                            .child(progress.name.clone()),
-                    );
-                let actions = div()
-                    .mt(px(DIALOG_GAP))
-                    .w_full()
-                    .flex()
-                    .justify_end()
-                    .child(
-                        dialog_button(
-                            "trash-progress-cancel",
-                            "Cancel",
-                            true,
-                            window.scale_factor(),
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if let DialogKind::Progress(_, cancel) = &this.kind {
-                                cancel.store(true, Ordering::Relaxed);
-                            }
-                            cx.stop_propagation();
-                        })),
-                    );
-                (body.into_any_element(), Some(actions.into_any_element()))
-            }
         };
         let cap =
             matches!(self.kind, DialogKind::Properties(_)).then_some(px(PROPERTIES_MAX_HEIGHT));
@@ -960,17 +898,11 @@ fn dialog_size(kind: &DialogKind, cx: &gpui::App) -> (f32, f32) {
                 cx,
             );
         }
-        DialogKind::Conflict(_) => {
+        DialogKind::Conflict => {
             text_height("The destination already contains items with the same names.")
                 + text_height("Choose how to restore conflicting items:")
                 + DIALOG_BUTTON_HEIGHT * 4.0
                 + DIALOG_GAP * 5.0
-        }
-        DialogKind::Progress(_, _) => {
-            DIALOG_LINE_HEIGHT * 3.0
-                + PROGRESS_BAR_HEIGHT
-                + DELETE_DIALOG_BUTTON_HEIGHT
-                + DIALOG_GAP * 4.0
         }
         DialogKind::Properties(items) => {
             let lines: Vec<_> = items.iter().flat_map(property_lines).collect();
@@ -1168,7 +1100,7 @@ mod tests {
                     completed: false,
                     serial: 0,
                     focused_choice: 0,
-                    poll: None,
+                    decision: None,
                 }
             });
             window.simulate_resize(size(px(width), px(height)));
@@ -1228,7 +1160,7 @@ mod tests {
         );
         assert!(heights[2] > heights[1], "wrapped prompt expands the dialog");
         assert_eq!(std::fs::read(payload).unwrap(), b"deleted");
-        cx.read_entity(&explorer, |view, _| assert!(view.trash_operation.is_none()));
+        cx.read_entity(&explorer, |view, _| assert!(view.transfer_count == 0));
     }
 
     #[test]
@@ -1399,20 +1331,8 @@ mod tests {
                     vec![],
                     crate::settings::DEFAULT_DATE_FORMAT,
                 )),
-                DialogKind::Conflict(RecoveryRequest {
-                    ids: vec![],
-                    directory: None,
-                }),
+                DialogKind::Conflict,
                 DialogKind::Properties(vec![]),
-                DialogKind::Progress(
-                    Arc::new(Mutex::new(Progress {
-                        done: 0,
-                        total: 1,
-                        name: "file.txt".into(),
-                        finished: false,
-                    })),
-                    Arc::new(AtomicBool::new(false)),
-                ),
             ];
             for kind in kinds {
                 let handle = view.update(app, |view, cx| {
@@ -1442,13 +1362,6 @@ mod tests {
         let mut long = item.clone();
         long.name = "long filename ".repeat(40).into();
         long.original_path = Some(temp.path().join("long directory ".repeat(40)));
-        let progress = Arc::new(Mutex::new(Progress {
-            done: 1,
-            total: 2,
-            name: "long filename ".repeat(100),
-            finished: false,
-        }));
-        let cancel = Arc::new(AtomicBool::new(false));
         let kinds = [
             (
                 DialogKind::Purge(PurgeConfirmation::from_item(
@@ -1458,28 +1371,17 @@ mod tests {
                 )),
                 "trash-cancel",
             ),
-            (
-                DialogKind::Conflict(RecoveryRequest {
-                    ids: vec![item.id.clone()],
-                    directory: None,
-                }),
-                "trash-cancel",
-            ),
+            (DialogKind::Conflict, "trash-cancel"),
             (DialogKind::Properties(vec![item]), "trash-properties-close"),
             (
                 DialogKind::Properties(vec![long; 3]),
                 "trash-properties-close",
-            ),
-            (
-                DialogKind::Progress(progress, cancel.clone()),
-                "trash-progress-cancel",
             ),
         ];
         for (kind, action) in kinds {
             let (width, height) = cx.update(|cx| dialog_size(&kind, cx));
             let is_purge = matches!(kind, DialogKind::Purge(_));
             let is_properties = matches!(kind, DialogKind::Properties(_));
-            let is_progress = matches!(kind, DialogKind::Progress(_, _));
             if is_properties {
                 assert!(height <= PROPERTIES_MAX_HEIGHT);
             }
@@ -1494,7 +1396,7 @@ mod tests {
                     completed: false,
                     serial: 0,
                     focused_choice: 0,
-                    poll: None,
+                    decision: None,
                 }
             });
             window.simulate_resize(size(px(width), px(height)));
@@ -1516,12 +1418,7 @@ mod tests {
                 assert_eq!(bounds.right(), px(width - 20.0));
                 assert!(bounds.bottom() <= px(height - 14.0));
             } else {
-                if is_progress {
-                    assert_eq!(bounds.size, size(px(84.0), px(28.0)));
-                    assert_eq!(bounds.right(), px(width - DIALOG_PADDING));
-                } else {
-                    assert_eq!(bounds.size.height, px(DIALOG_BUTTON_HEIGHT));
-                }
+                assert_eq!(bounds.size.height, px(DIALOG_BUTTON_HEIGHT));
                 assert!(
                     (bounds.bottom() - px(height - DIALOG_PADDING)).abs() <= px(1.0),
                     "{action}: button bottom {:?}, expected {}",
@@ -1529,29 +1426,7 @@ mod tests {
                     height - DIALOG_PADDING
                 );
             }
-            if is_progress {
-                let track = window.debug_bounds("trash-progress-track").unwrap();
-                let fill = window.debug_bounds("trash-progress-fill").unwrap();
-                assert!((fill.size.width * 2.0 - (track.size.width - px(2.0))).abs() <= px(1.0));
-                assert_eq!(
-                    window
-                        .debug_bounds("trash-progress-name")
-                        .unwrap()
-                        .size
-                        .height,
-                    px(DIALOG_LINE_HEIGHT)
-                );
-                window.read_entity(&dialog, |dialog, _| assert_eq!(dialog.focused_choice, 0));
-                assert!(!cancel.load(Ordering::Relaxed));
-                window.simulate_click(bounds.center(), gpui::Modifiers::default());
-                assert!(cancel.load(Ordering::Relaxed));
-                cancel.store(false, Ordering::Relaxed);
-                window.dispatch_action(super::super::dialog::DialogConfirm);
-                assert!(cancel.load(Ordering::Relaxed));
-                cancel.store(false, Ordering::Relaxed);
-                window.dispatch_action(super::super::dialog::DialogCancel);
-                assert!(cancel.load(Ordering::Relaxed));
-            } else {
+            {
                 // Close without starting a filesystem operation.
                 window.update(|window, app| {
                     dialog.update(app, |dialog, cx| dialog.close(window, cx))
@@ -1624,7 +1499,7 @@ mod tests {
             .unwrap();
         cx.read_entity(&view, |view, _| {
             assert!(view.active_dialog_window.is_none());
-            assert!(view.trash_operation.is_none());
+            assert!(view.transfer_count == 0);
         });
     }
     #[gpui::test]
@@ -1793,7 +1668,7 @@ mod tests {
                     paths
                 );
                 assert!(view.operation_notice.is_none());
-                assert!(view.trash_operation.is_none());
+                assert!(view.transfer_count == 0);
             })
         });
     }

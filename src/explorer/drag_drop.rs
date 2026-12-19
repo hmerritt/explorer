@@ -1249,11 +1249,6 @@ impl ExplorerView {
         if self.is_sidebar_group_view() {
             return;
         }
-        if self.pending_drop_task.is_some() || self.has_active_mutating_operation() {
-            self.set_error_notice("Another file operation is already running.".to_owned());
-            return;
-        }
-
         let resolved_destination = destination.resolve(&self.path);
         if let ExplorerDragPayload::Bin(ids) = &dragged.payload {
             if !modifiers.control
@@ -1316,28 +1311,16 @@ impl ExplorerView {
 
         let dragged = dragged.clone();
         let current_directory = self.path.clone();
-        let task = cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    prepare_internal_file_drop(
-                        &dragged,
-                        &destination,
-                        &current_directory,
-                        modifiers,
-                    )
-                })
-                .await;
-
-            let _ = this.update(cx, |explorer, cx| {
-                explorer.pending_drop_task = None;
-                if let Some(result) = result {
-                    explorer.handle_prepared_file_command_result_and_open_dialog(result, cx);
-                }
-                cx.notify();
-            });
-        });
-        self.pending_drop_task = Some(task);
+        self.queue_file_operation(
+            "Transferring",
+            dragged.paths.clone(),
+            resolved_destination,
+            move |_, _| {
+                prepare_internal_file_drop(&dragged, &destination, &current_directory, modifiers)
+                    .unwrap_or_else(|| Err("This drop target is no longer valid.".into()))
+            },
+            cx,
+        );
     }
 
     #[cfg(test)]
@@ -1433,7 +1416,6 @@ impl ExplorerView {
         if self.is_sidebar_group_view() || payload.paths().is_empty() {
             return;
         }
-        let busy = self.pending_drop_task.is_some() || self.has_active_mutating_operation();
         let directory = self.path.clone();
         #[cfg(target_os = "windows")]
         {
@@ -1445,7 +1427,7 @@ impl ExplorerView {
                 payload.paths(),
                 &destination.resolve(&directory),
                 source,
-                !busy,
+                !self.has_active_mutating_operation(),
             ) {
                 super::windows_shell::WinScpDropBridgeResult::Committed => {
                     window.complete_external_paths_drop(0);
@@ -1463,15 +1445,28 @@ impl ExplorerView {
             }
         }
 
-        if busy {
-            self.set_error_notice("Another file operation is already running.".to_owned());
-            #[cfg(target_os = "windows")]
-            window.complete_external_paths_drop(0);
-            cx.notify();
+        let paths = payload.paths().to_vec();
+        let target = destination.resolve(&directory);
+        if !super::remote_fs::is_remote(&target)
+            && !super::portable_devices::is_portable_path(&target)
+        {
+            self.queue_file_operation(
+                "Transferring",
+                paths,
+                target,
+                move |sources, _| match prepare_external_drop(
+                    sources.to_vec(),
+                    destination.clone(),
+                    directory.clone(),
+                    modifiers,
+                )? {
+                    ExternalDrop::Local(job) => Ok(job),
+                    _ => Err("The drop destination changed.".into()),
+                },
+                cx,
+            );
             return;
         }
-
-        let paths = payload.paths().to_vec();
         self.queue_external_drop(
             async move { prepare_external_drop(paths, destination, directory, modifiers) },
             cx,
@@ -1483,10 +1478,10 @@ impl ExplorerView {
         prepare: impl Future<Output = Result<ExternalDrop, String>> + Send + 'static,
         cx: &mut Context<Self>,
     ) {
-        self.pending_drop_task = Some(cx.spawn(async move |this, cx| {
+        let owner = cx.entity();
+        cx.spawn(async move |this, cx| {
             let result = cx.background_executor().spawn(prepare).await;
             let _ = this.update(cx, |view, cx| {
-                view.pending_drop_task = None;
                 match result {
                     Ok(ExternalDrop::NativeTransfer {
                         paths,
@@ -1502,14 +1497,16 @@ impl ExplorerView {
                     }) => {
                         view.start_portable_transfer(paths, destination, move_sources, cx);
                     }
-                    Ok(ExternalDrop::Local(prepared)) => {
-                        view.handle_prepared_file_command_result_and_open_dialog(Ok(prepared), cx);
+                    Ok(ExternalDrop::Local(_)) => {
+                        view.set_error_notice("The drop destination changed.")
                     }
                     Err(error) => view.set_error_notice(error),
                 }
                 cx.notify();
             });
-        }));
+            drop(owner);
+        })
+        .detach();
     }
 
     #[cfg(test)]
@@ -2152,7 +2149,7 @@ mod tests {
         release.send(()).unwrap();
         cx.run_until_parked();
         cx.read_entity(&view, |view, _| {
-            assert!(view.pending_drop_task.is_none());
+            assert_eq!(view.transfer_count, 0);
             assert!(view.operation_notice.is_some());
         });
         assert!(source.is_file());
@@ -3075,7 +3072,7 @@ mod tests {
                     Modifiers::default(),
                     cx,
                 );
-                assert!(view.pending_drop_task.is_some());
+                assert_eq!(view.transfer_count, 1);
                 assert!(source.exists());
             });
         });
@@ -3085,7 +3082,7 @@ mod tests {
         assert!(!source.exists());
         assert_eq!(fs::read(target.join("file.txt")).unwrap(), b"data");
         cx.read_entity(&view, |view, _| {
-            assert!(view.pending_drop_task.is_none());
+            assert_eq!(view.transfer_count, 0);
         });
     }
 

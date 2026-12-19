@@ -775,7 +775,7 @@ impl ExplorerView {
         cx: &mut Context<Self>,
     ) -> Div {
         let selected = !self.selection.selected_indices.is_empty();
-        let idle = !self.has_background_operation();
+        let idle = self.pending_trash_task.is_none();
         let entries = !self.all_entries.is_empty();
         div()
             .flex()

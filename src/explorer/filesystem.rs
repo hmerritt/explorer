@@ -3182,6 +3182,49 @@ pub(super) struct FileOperationJob {
 }
 
 impl FileOperationJob {
+    pub(super) fn resume_paths(&self) -> Vec<PathBuf> {
+        let mut paths = Vec::new();
+        for step in &self.steps {
+            match step {
+                FileOperationStep::CopyFile {
+                    source,
+                    destination,
+                    ..
+                }
+                | FileOperationStep::MoveFile {
+                    source,
+                    destination,
+                    ..
+                }
+                | FileOperationStep::CreateLink {
+                    source,
+                    destination,
+                    ..
+                } => {
+                    paths.push(source.clone());
+                    paths.push(destination.clone());
+                    if matches!(
+                        step,
+                        FileOperationStep::CopyFile {
+                            engine: CopyEngine::ResumableDelta,
+                            ..
+                        } | FileOperationStep::MoveFile {
+                            copy_engine: CopyEngine::ResumableDelta,
+                            ..
+                        }
+                    ) {
+                        paths.push(super::resumable_copy::partial_path_for(destination));
+                    }
+                }
+                FileOperationStep::CompressArchive(plan) => {
+                    paths.extend(plan.entries.iter().map(|e| e.source.clone()))
+                }
+                _ => {}
+            }
+        }
+        paths
+    }
+
     pub(super) fn set_copy_verify(&mut self, copy_verify: bool) {
         self.copy_verify = copy_verify;
     }
@@ -4198,6 +4241,7 @@ pub(super) fn execute_file_operation(
 }
 
 fn execute_copy_move_operation_with_progress(
+    worker: &super::transfers::Worker,
     job: FileOperationJob,
     conflict_choice: ConflictChoice,
     cancel: Arc<AtomicBool>,
@@ -4205,8 +4249,13 @@ fn execute_copy_move_operation_with_progress(
     on_progress: impl FnMut(FileOperationProgress),
 ) -> Result<FileOperationSummary, FileOperationError> {
     let cleanup_targets = resumable_copy_cleanup_targets(&job, conflict_choice);
-    let result =
-        execute_copy_move_operation_with_progress_impl(job, conflict_choice, cancel, on_progress);
+    let result = execute_copy_move_operation_with_progress_impl(
+        worker,
+        job,
+        conflict_choice,
+        cancel,
+        on_progress,
+    );
     if matches!(result, Err(FileOperationError::Cancelled)) && terminate.load(Ordering::Relaxed) {
         cleanup_resumable_copy_targets(&cleanup_targets);
     }
@@ -4214,6 +4263,7 @@ fn execute_copy_move_operation_with_progress(
 }
 
 fn execute_copy_move_operation_with_progress_impl(
+    worker: &super::transfers::Worker,
     job: FileOperationJob,
     conflict_choice: ConflictChoice,
     cancel: Arc<AtomicBool>,
@@ -4295,6 +4345,7 @@ fn execute_copy_move_operation_with_progress_impl(
         .collect::<Vec<_>>();
 
     let task_results = run_parallel_file_tasks(
+        worker,
         &file_tasks,
         job.kind,
         copy_options,
@@ -4330,6 +4381,9 @@ fn execute_copy_move_operation_with_progress_impl(
             progress.phase = FileOperationPhase::Linking;
             progress.current_item = Some(source.clone());
             on_progress(progress.clone());
+            if cancel.load(Ordering::Acquire) {
+                return Err(FileOperationError::Cancelled);
+            }
             create_link(source, destination)
                 .map_err(|error| operation_error("link", source, error))?;
             sync_parent_directory_best_effort(destination);
@@ -4352,6 +4406,9 @@ fn execute_copy_move_operation_with_progress_impl(
             progress.phase = FileOperationPhase::Removing;
             progress.current_item = Some(path.clone());
             on_progress(progress.clone());
+            if cancel.load(Ordering::Acquire) {
+                return Err(FileOperationError::Cancelled);
+            }
             remove_empty_directory(path).map_err(|error| operation_error("remove", path, error))?;
         }
     }
@@ -4360,6 +4417,7 @@ fn execute_copy_move_operation_with_progress_impl(
 }
 
 fn run_parallel_file_tasks(
+    worker: &super::transfers::Worker,
     tasks: &[ParallelFileTask],
     kind: FileOperationKind,
     copy_options: CopyOptions,
@@ -4395,7 +4453,9 @@ fn run_parallel_file_tasks(
                     .par_iter()
                     .enumerate()
                     .map(|(task_id, task)| {
+                        let lease = worker.sibling();
                         let result = run_parallel_file_task(
+                            &lease,
                             task_id,
                             task,
                             kind,
@@ -4414,6 +4474,7 @@ fn run_parallel_file_tasks(
         });
 
         loop {
+            worker.checkpoint();
             match result_rx.recv_timeout(Duration::from_millis(25)) {
                 Ok(result) => {
                     drain_parallel_file_task_events(
@@ -4533,6 +4594,9 @@ fn run_single_file_task(
                     copy_options,
                 )
                 .map_err(|error| operation_error("move", source, error))?;
+                if cancel.load(Ordering::Acquire) {
+                    return Err(FileOperationError::Cancelled);
+                }
                 remove_source(source).map_err(|error| operation_error("remove", source, error))?;
             } else {
                 progress.phase = if kind == FileOperationKind::Move {
@@ -4559,6 +4623,7 @@ fn run_single_file_task(
 }
 
 fn run_parallel_file_task(
+    worker: &super::transfers::Worker,
     task_id: usize,
     task: &ParallelFileTask,
     kind: FileOperationKind,
@@ -4618,6 +4683,9 @@ fn run_parallel_file_task(
     let mut last_phase = phase;
     let mut last_item = Some(source.clone());
     let mut publish_worker_progress = |progress: FileOperationProgress| {
+        if progress.phase != FileOperationPhase::Finalizing {
+            worker.checkpoint();
+        }
         if progress.phase != last_phase || progress.current_item != last_item {
             last_phase = progress.phase;
             last_item = progress.current_item.clone();
@@ -4688,6 +4756,9 @@ fn run_parallel_file_task(
                     copy_options,
                 )
                 .map_err(|error| operation_error("move", source, error))?;
+                if cancel.load(Ordering::Acquire) {
+                    return Err(FileOperationError::Cancelled);
+                }
                 remove_source(source).map_err(|error| operation_error("remove", source, error))?;
             } else {
                 move_source_file_with_progress(
@@ -5032,8 +5103,33 @@ pub(super) fn execute_file_operation_with_progress(
     conflict_choice: ConflictChoice,
     cancel: Arc<AtomicBool>,
     terminate: Arc<AtomicBool>,
-    mut on_progress: impl FnMut(FileOperationProgress),
+    on_progress: impl FnMut(FileOperationProgress),
 ) -> Result<FileOperationSummary, FileOperationError> {
+    execute_scheduled_operation(
+        job,
+        conflict_choice,
+        cancel,
+        terminate,
+        &super::transfers::Pause::default(),
+        on_progress,
+    )
+}
+
+pub(super) fn execute_scheduled_operation(
+    job: FileOperationJob,
+    conflict_choice: ConflictChoice,
+    cancel: Arc<AtomicBool>,
+    terminate: Arc<AtomicBool>,
+    pause: &super::transfers::Pause,
+    mut publish: impl FnMut(FileOperationProgress),
+) -> Result<FileOperationSummary, FileOperationError> {
+    let worker = pause.enter();
+    let mut on_progress = |progress: FileOperationProgress| {
+        if progress.cancellable && progress.phase != FileOperationPhase::Finalizing {
+            worker.checkpoint();
+        }
+        publish(progress);
+    };
     let mut changed_paths = Vec::new();
     for root in &job.roots {
         changed_paths.push(root.destination.clone());
@@ -5053,6 +5149,7 @@ pub(super) fn execute_file_operation_with_progress(
     }
     if job.kind != FileOperationKind::Extract {
         return execute_copy_move_operation_with_progress(
+            &worker,
             job,
             conflict_choice,
             cancel,
@@ -6305,6 +6402,12 @@ fn move_source_file_with_progress(
     copy_engine: CopyEngine,
     copy_options: CopyOptions,
 ) -> std::io::Result<()> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Interrupted,
+            "file operation cancelled",
+        ));
+    }
     match fs::rename(source, destination) {
         Ok(()) => {
             let file_size = fs::metadata(destination)
@@ -6327,6 +6430,12 @@ fn move_source_file_with_progress(
                 copy_engine,
                 copy_options,
             )?;
+            if cancel.load(Ordering::Acquire) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "file operation cancelled",
+                ));
+            }
             remove_source(source)
         }
         Err(error) => Err(error),
@@ -6381,6 +6490,12 @@ fn copy_source_file_with_progress_and_undo(
     engine: CopyEngine,
     options: CopyOptions,
 ) -> std::io::Result<(FileOperationCopyUndo, CopyUndoBackupGuard)> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Interrupted,
+            "file operation cancelled",
+        ));
+    }
     let destination_existed = destination.try_exists()?;
     let mut copy_undo = FileOperationCopyUndo::default();
     let mut backup_guard = CopyUndoBackupGuard::default();
@@ -6709,6 +6824,12 @@ pub(super) fn finalize_copied_file(
     options: CopyOptions,
 ) -> std::io::Result<()> {
     progress.begin_finalizing(on_progress);
+    if cancel.load(Ordering::Acquire) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Interrupted,
+            "file operation cancelled",
+        ));
+    }
     match time_copy_stage("destination_replace", destination, || {
         replace_destination_with_temp(temp, destination)
     }) {
@@ -7089,6 +7210,30 @@ fn native_volume_key(path: &Path) -> Option<String> {
     }
 
     let path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    windows_prefix_key(&path)
+}
+
+// Use the volume GUID or the backing UNC share for reservations. Drive letters
+// alone cannot distinguish nested mount points or recognize aliases.
+#[cfg(windows)]
+pub(super) fn transfer_volume_key(path: &Path) -> Option<String> {
+    #[cfg(test)]
+    if let Some(key) = test_path_volume_key(path) {
+        return key;
+    }
+    if super::portable_devices::is_portable_path(path) {
+        return super::portable_devices::volume_key(path);
+    }
+    let mut probe = path;
+    while matches!(probe.try_exists(), Ok(false)) {
+        probe = probe.parent()?;
+    }
+    let source = super::folder_views::volume::backing_path(probe)?;
+    windows_prefix_key(&source)
+}
+
+#[cfg(windows)]
+fn windows_prefix_key(path: &Path) -> Option<String> {
     let Component::Prefix(prefix) = path.components().next()? else {
         return None;
     };

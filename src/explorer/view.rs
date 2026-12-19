@@ -12,6 +12,8 @@ use std::{
 };
 
 #[cfg(test)]
+use super::filesystem::FileConflictBatch;
+#[cfg(test)]
 use std::cell::Cell;
 
 use futures::FutureExt;
@@ -25,7 +27,6 @@ use crate::explorer::sidebar::{
 };
 use crate::explorer::{
     address_bar::AddressBarState,
-    archive_diagnostics::ArchiveDiagnostics,
     clipboard::ClipboardDownload,
     codebase_summary::{
         CodebaseSummary, codebase_summary_for_repository, find_git_repository_root,
@@ -37,8 +38,8 @@ use crate::explorer::{
     explorer_fs::{ExplorerFs, ExplorerRefreshDriver},
     file_commands::FileOperationUndo,
     filesystem::{
-        EntryVisibility, FileConflictBatch, FileOperationProgress, RemoteDeleteProgress,
-        path_is_filesystem_root, path_is_remote_drive, path_is_wsl_unc_root,
+        EntryVisibility, RemoteDeleteProgress, path_is_filesystem_root, path_is_remote_drive,
+        path_is_wsl_unc_root,
     },
     folder_size::{FolderSizeCache, FolderSizeCalculation, calculate_folder_sizes},
     git_status::{
@@ -102,7 +103,6 @@ impl PartialEq<PathBuf> for NavigationLocation {
 pub struct ExplorerView {
     pub(super) path: PathBuf,
     pub(super) trash_view: Option<super::trash_ui::TrashViewState>,
-    pub(super) trash_operation: Option<super::trash_ui::TrashOperation>,
     pub(super) trash_preferences: Option<super::trash_ui::TrashPreferences>,
     pub(super) trash_dialog_serial: u64,
     pub(super) pane_visible: bool,
@@ -204,15 +204,13 @@ pub struct ExplorerView {
     pub(super) recursive_file_sort_override: Option<FileSortSettings>,
     pub(super) pending_permanent_delete: Option<PendingPermanentDelete>,
     pub(super) pending_trash: Option<PendingTrash>,
-    pub(super) pending_source_cleanup: usize,
     pub(super) pending_trash_task: Option<Task<()>>,
     pub(super) pending_deleted_paths: Vec<PathBuf>,
+    #[cfg(test)]
     pub(super) pending_file_conflict: Option<FileConflictBatch>,
     pub(super) external_drop_hover: super::drag_drop::ExternalDropHover,
     pub(super) pending_drop_task: Option<Task<()>>,
-    // Accepted MTP writes outlive a closed tab, unlike drag preparation.
-    pub(super) portable_write_task: Option<Task<()>>,
-    pub(super) active_file_operation: Option<FileOperationState>,
+    pub(super) transfer_count: usize,
     pub(super) active_remote_delete: Option<RemoteDeleteState>,
     pub(super) active_dialog_window: Option<AnyWindowHandle>,
     pub(super) dialog_placement: super::dialog_placement::DialogPlacement,
@@ -285,14 +283,6 @@ pub struct ExplorerView {
     pub(super) drop_predicate_evaluation_count: Cell<usize>,
     #[cfg(test)]
     pub(super) details_name_hit_measurement_count: Cell<usize>,
-}
-
-pub(super) struct FileOperationState {
-    pub(super) progress: FileOperationProgress,
-    pub(super) cancel: Arc<AtomicBool>,
-    pub(super) terminate: Arc<AtomicBool>,
-    pub(super) task: Option<Task<()>>,
-    pub(super) archive_diagnostics: Option<ArchiveDiagnostics>,
 }
 
 pub(super) struct RemoteDeleteState {
@@ -707,7 +697,6 @@ impl ExplorerView {
         Self {
             path: initial_path,
             trash_view: None,
-            trash_operation: None,
             trash_preferences: None,
             trash_dialog_serial: 0,
             pane_visible: true,
@@ -803,14 +792,13 @@ impl ExplorerView {
             recursive_file_sort_override: None,
             pending_permanent_delete: None,
             pending_trash: None,
-            pending_source_cleanup: 0,
             pending_trash_task: None,
             pending_deleted_paths: Vec::new(),
+            #[cfg(test)]
             pending_file_conflict: None,
             external_drop_hover: super::drag_drop::ExternalDropHover::default(),
             pending_drop_task: None,
-            portable_write_task: None,
-            active_file_operation: None,
+            transfer_count: 0,
             active_remote_delete: None,
             active_dialog_window: None,
             dialog_placement: Default::default(),
@@ -2629,12 +2617,9 @@ impl ExplorerView {
 
     pub(super) fn has_active_mutating_operation(&self) -> bool {
         self.undo_pending
-            || self.pending_source_cleanup > 0
             || self.pending_trash_task.is_some()
-            || self.portable_write_task.is_some()
             || self.rename_pending
-            || self.trash_operation.is_some()
-            || self.active_file_operation.is_some()
+            || self.transfer_count != 0
             || self.active_remote_delete.is_some()
     }
 
@@ -3028,7 +3013,6 @@ impl ExplorerView {
         self.clear_drop_indicator();
         self.pending_permanent_delete = None;
         self.pending_trash = None;
-        self.pending_file_conflict = None;
         self.pending_drop_task = None;
         self.archive_open_task = None;
         self.listing_task = None;

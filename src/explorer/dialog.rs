@@ -1,3 +1,5 @@
+use super::filesystem::ConflictChoice;
+use super::transfers::{Phase, Transfer};
 use crate::dialog_height::DialogHeight;
 use gpui::{
     AnyElement, AnyWindowHandle, App, ClickEvent, Context, Entity, FocusHandle, Focusable,
@@ -5,6 +7,7 @@ use gpui::{
     WeakEntity, Window, WindowBounds, WindowDecorations, WindowKind, WindowOptions, actions, div,
     prelude::*, px, rgb, size,
 };
+use std::rc::Rc;
 
 use std::{
     path::{Path, PathBuf},
@@ -101,7 +104,7 @@ pub(super) enum ExplorerDialogKind {
     PermanentDelete(PendingPermanentDelete),
     Trash(PendingTrash),
     FileConflict(FileConflictBatch),
-    FileOperation(FileOperationProgress),
+    FileOperation,
     RemoteDeleteOperation(RemoteDeleteProgress),
 }
 
@@ -117,9 +120,11 @@ pub(super) struct ExplorerDialog {
     folder_size_task: Option<Task<()>>,
     folder_size_cancel: Option<Arc<AtomicBool>>,
     file_operation_progress: Option<FileOperationProgress>,
+    transfer: Option<Rc<Transfer>>,
+    decision: Option<futures::channel::oneshot::Sender<ConflictChoice>>,
     remote_delete_progress: Option<RemoteDeleteProgress>,
     file_operation_speed: FileOperationSpeedTracker,
-    file_operation_task: Option<Task<()>>,
+    remote_delete_task: Option<Task<()>>,
     file_operation_terminate_tooltip: bool,
 }
 
@@ -221,8 +226,6 @@ impl ExplorerView {
             ExplorerDialogKind::PermanentDelete(pending)
         } else if let Some(pending) = self.pending_trash.clone() {
             ExplorerDialogKind::Trash(pending)
-        } else if let Some(conflicts) = self.pending_file_conflict.clone() {
-            ExplorerDialogKind::FileConflict(conflicts)
         } else {
             return;
         };
@@ -236,37 +239,6 @@ impl ExplorerView {
         ) {
             Ok(handle) => self.active_dialog_window = Some(handle),
             Err(error) => self.set_error_notice(format!("Failed to open dialog: {error}")),
-        }
-    }
-
-    pub(super) fn open_file_operation_window(&mut self, cx: &mut Context<Self>) {
-        if let Some(handle) = self.active_dialog_window {
-            if handle
-                .update(cx, |_, window, _| window.activate_window())
-                .is_ok()
-            {
-                return;
-            }
-            self.active_dialog_window = None;
-        }
-
-        let Some(progress) = self
-            .active_file_operation
-            .as_ref()
-            .map(|operation| operation.progress.clone())
-        else {
-            return;
-        };
-
-        match open_dialog_window(
-            ExplorerDialogKind::FileOperation(progress),
-            cx.entity(),
-            self.date_format.clone(),
-            self.dialog_placement,
-            cx,
-        ) {
-            Ok(handle) => self.active_dialog_window = Some(handle),
-            Err(error) => self.set_error_notice(format!("Failed to open progress dialog: {error}")),
         }
     }
 
@@ -313,7 +285,7 @@ impl ExplorerView {
             ExplorerDialogKind::PermanentDelete(_) => self.cancel_pending_permanent_delete(),
             ExplorerDialogKind::Trash(_) => self.cancel_pending_trash(),
             ExplorerDialogKind::FileConflict(_) => {}
-            ExplorerDialogKind::FileOperation(_) => self.cancel_active_file_operation(),
+            ExplorerDialogKind::FileOperation => {}
             ExplorerDialogKind::RemoteDeleteOperation(_) => self.cancel_active_remote_delete(),
         }
         self.clear_active_dialog_window();
@@ -328,10 +300,6 @@ impl ExplorerDialog {
         focus_handle: FocusHandle,
         cx: &mut Context<Self>,
     ) -> Self {
-        let file_operation_progress = match &kind {
-            ExplorerDialogKind::FileOperation(progress) => Some(progress.clone()),
-            _ => None,
-        };
         let remote_delete_progress = match &kind {
             ExplorerDialogKind::RemoteDeleteOperation(progress) => Some(progress.clone()),
             _ => None,
@@ -350,15 +318,17 @@ impl ExplorerDialog {
             folder_size_state: FolderSizeState::NotNeeded,
             folder_size_task: None,
             folder_size_cancel: None,
-            file_operation_progress,
+            file_operation_progress: None,
+            transfer: None,
+            decision: None,
             remote_delete_progress,
             file_operation_speed: FileOperationSpeedTracker::default(),
-            file_operation_task: None,
+            remote_delete_task: None,
             file_operation_terminate_tooltip: false,
         };
         dialog.update_file_operation_speed(Instant::now());
         dialog.start_folder_size_task(cx);
-        dialog.start_file_operation_progress_task(cx);
+        dialog.start_remote_delete_progress_task(cx);
         cx.observe_global::<SettingsState>(|this, cx| {
             this.font = crate::settings::current_app_font(cx);
             cx.notify();
@@ -452,6 +422,15 @@ impl ExplorerDialog {
     fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.completed = true;
         self.cancel_folder_size_task();
+        if let Some(job) = &self.transfer {
+            job.request_cancel(false, cx);
+            return;
+        }
+        if let Some(tx) = self.decision.take() {
+            let _ = tx.send(ConflictChoice::Skip);
+            window.remove_window();
+            return;
+        }
         let kind = self.kind.clone();
         let _ = self.explorer.update(cx, |explorer, cx| {
             match kind {
@@ -463,17 +442,7 @@ impl ExplorerDialog {
                     explorer.cancel_pending_trash();
                     explorer.clear_active_dialog_window();
                 }
-                ExplorerDialogKind::FileConflict(_) => {
-                    explorer.clear_active_dialog_window();
-                    explorer.resolve_pending_file_conflicts_and_open_progress(
-                        crate::explorer::filesystem::ConflictChoice::Skip,
-                        cx,
-                    )
-                }
-                ExplorerDialogKind::FileOperation(_) => {
-                    explorer.cancel_active_file_operation();
-                    explorer.clear_active_dialog_window();
-                }
+                ExplorerDialogKind::FileConflict(_) | ExplorerDialogKind::FileOperation => {}
                 ExplorerDialogKind::RemoteDeleteOperation(_) => {
                     explorer.cancel_active_remote_delete();
                     explorer.clear_active_dialog_window();
@@ -484,46 +453,24 @@ impl ExplorerDialog {
         window.remove_window();
     }
 
-    fn terminate_file_operation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn replace_conflicts(&mut self, window: &mut Window, _: &mut Context<Self>) {
         self.completed = true;
-        self.cancel_folder_size_task();
-        let _ = self.explorer.update(cx, |explorer, cx| {
-            explorer.terminate_active_file_operation();
-            explorer.clear_active_dialog_window();
-            cx.notify();
-        });
-        window.remove_window();
-    }
-
-    fn replace_conflicts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.completed = true;
-        let _ = self.explorer.update(cx, |explorer, cx| {
-            explorer.clear_active_dialog_window();
-            explorer.resolve_pending_file_conflicts_and_open_progress(
-                crate::explorer::filesystem::ConflictChoice::Replace,
-                cx,
-            );
-            cx.notify();
-        });
+        if let Some(tx) = self.decision.take() {
+            let _ = tx.send(ConflictChoice::Replace);
+        }
         window.remove_window();
     }
 
     fn release(&mut self, cx: &mut App) {
         self.cancel_folder_size_task();
+        if let Some(tx) = self.decision.take() {
+            let _ = tx.send(ConflictChoice::Skip);
+            return;
+        }
         let kind = self.kind.clone();
         let completed = self.completed;
-        let _ = self.explorer.update(cx, move |explorer, cx| {
-            match kind {
-                ExplorerDialogKind::FileConflict(_) if !completed => {
-                    explorer.clear_active_dialog_window();
-                    explorer.resolve_pending_file_conflicts_and_open_progress(
-                        crate::explorer::filesystem::ConflictChoice::Skip,
-                        cx,
-                    );
-                }
-                ExplorerDialogKind::FileConflict(_) => {}
-                kind => explorer.dialog_window_released(kind, completed),
-            }
+        let _ = self.explorer.update(cx, move |view, cx| {
+            view.dialog_window_released(kind, completed);
             cx.notify();
         });
     }
@@ -614,14 +561,10 @@ impl ExplorerDialog {
         }
     }
 
-    fn start_file_operation_progress_task(&mut self, cx: &mut Context<Self>) {
-        if !matches!(
-            self.kind,
-            ExplorerDialogKind::FileOperation(_) | ExplorerDialogKind::RemoteDeleteOperation(_)
-        ) {
+    fn start_remote_delete_progress_task(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.kind, ExplorerDialogKind::RemoteDeleteOperation(_)) {
             return;
         }
-
         let task = cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
@@ -631,18 +574,13 @@ impl ExplorerDialog {
                 let should_continue = this
                     .update(cx, |dialog, cx| {
                         if dialog.completed
-                            || !matches!(
-                                dialog.kind,
-                                ExplorerDialogKind::FileOperation(_)
-                                    | ExplorerDialogKind::RemoteDeleteOperation(_)
-                            )
+                            || !matches!(dialog.kind, ExplorerDialogKind::RemoteDeleteOperation(_))
                         {
                             return false;
                         }
-                        dialog.refresh_file_operation_progress(cx);
+                        dialog.refresh_remote_delete_progress(cx);
                         cx.notify();
-                        dialog.file_operation_progress.is_some()
-                            || dialog.remote_delete_progress.is_some()
+                        dialog.remote_delete_progress.is_some()
                     })
                     .unwrap_or(false);
 
@@ -651,20 +589,10 @@ impl ExplorerDialog {
                 }
             }
         });
-        self.file_operation_task = Some(task);
+        self.remote_delete_task = Some(task);
     }
 
-    fn refresh_file_operation_progress(&mut self, cx: &mut Context<Self>) {
-        self.file_operation_progress = self
-            .explorer
-            .read_with(cx, |explorer, _| {
-                explorer
-                    .active_file_operation
-                    .as_ref()
-                    .map(|operation| operation.progress.clone())
-            })
-            .ok()
-            .flatten();
+    fn refresh_remote_delete_progress(&mut self, cx: &mut Context<Self>) {
         self.remote_delete_progress = self
             .explorer
             .read_with(cx, |explorer, _| {
@@ -675,7 +603,6 @@ impl ExplorerDialog {
             })
             .ok()
             .flatten();
-        self.update_file_operation_speed(Instant::now());
     }
 
     fn update_file_operation_speed(&mut self, captured_at: Instant) {
@@ -699,7 +626,7 @@ impl Render for ExplorerDialog {
             }
             ExplorerDialogKind::Trash(pending) => self.render_trash(pending, window, cx),
             ExplorerDialogKind::FileConflict(conflicts) => self.render_file_conflict(conflicts, cx),
-            ExplorerDialogKind::FileOperation(_) => self.render_file_operation(window, cx),
+            ExplorerDialogKind::FileOperation => self.render_file_operation(window, cx),
             ExplorerDialogKind::RemoteDeleteOperation(_) => {
                 self.render_remote_delete_operation(window, cx)
             }
@@ -711,7 +638,18 @@ impl Render for ExplorerDialog {
             .on_action(cx.listener(Self::handle_confirm))
             .on_action(cx.listener(Self::handle_focus_primary))
             .on_action(cx.listener(Self::handle_focus_secondary))
-            .child(DialogHeight::new(window, cx, false, None).layout(body, actions))
+            .child(if self.transfer.is_some() {
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(body)
+                    .children(actions)
+                    .into_any_element()
+            } else {
+                DialogHeight::new(window, cx, false, None)
+                    .layout(body, actions)
+                    .into_any_element()
+            })
             .when(self.file_operation_terminate_tooltip, |this| {
                 this.child(
                     div()
@@ -893,26 +831,54 @@ impl ExplorerDialog {
         cx: &mut Context<Self>,
     ) -> (AnyElement, Option<AnyElement>) {
         let progress = self.file_operation_progress.clone();
+        let transfer = self.transfer.as_deref();
+        let phase = transfer.map_or(Phase::Running, |job| job.phase.get());
         let title = progress
             .as_ref()
-            .map(|progress| progress.kind.progress_title())
+            .map(|p| p.kind.progress_title())
+            .or_else(|| transfer.map(|t| t.title))
             .unwrap_or("Working");
-        let current_item = file_operation_current_item_label(progress.as_ref());
-        let item_label = progress
+        let mut item_label = progress
             .as_ref()
             .map(file_operation_item_label)
-            .unwrap_or_else(|| "Preparing".to_owned());
+            .unwrap_or_else(|| "Preparing…".to_owned());
+        let mut current_item = file_operation_current_item_label(progress.as_ref());
+        let mut fraction = None;
+        if let Some(job) = transfer {
+            if progress.as_ref().is_none_or(|p| p.current_item.is_none()) {
+                current_item = job.label.clone();
+            }
+            if let Some((done, total, name)) = &*job.items.lock().unwrap() {
+                if !name.is_empty() {
+                    current_item = name.clone();
+                }
+                item_label = format!("{done} of {total} items");
+                fraction = (*total > 0).then(|| *done as f32 / *total as f32);
+            }
+            item_label = match phase {
+                Phase::Waiting => "Queued".into(),
+                Phase::Conflict => "Waiting for your decision".into(),
+                Phase::Checking => "Checking files…".into(),
+                Phase::Pausing | Phase::Saving => "Pausing…".into(),
+                Phase::Paused => "Paused".into(),
+                _ => item_label,
+            };
+            if job.cancel.load(Ordering::Relaxed) {
+                item_label = "Cancelling…".into();
+            }
+        }
         let speed_label = self
             .file_operation_speed
             .current_rate()
+            .filter(|_| phase == Phase::Running)
             .map(format_transfer_rate);
-        let cancellable = progress
+        let cancellable = transfer
+            .is_none_or(|j| j.cancellable.get() && !j.cancel.load(Ordering::Relaxed))
+            && phase != Phase::Conflict
+            && progress.as_ref().is_none_or(|p| p.cancellable);
+        let show_terminate = progress
             .as_ref()
-            .is_none_or(|progress| progress.cancellable);
-        let show_terminate = progress.as_ref().is_some_and(|progress| {
-            progress.kind == FileOperationKind::Copy && progress.cancellable && !progress.items_only
-        });
-
+            .is_some_and(|p| p.kind == FileOperationKind::Copy && p.cancellable && !p.items_only);
         let body = div()
             .id("file-operation-progress")
             .flex()
@@ -927,9 +893,23 @@ impl ExplorerDialog {
                 div()
                     .mt(px(PROGRESS_DIALOG_CURRENT_ITEM_TOP_MARGIN))
                     .text_size(px(PROGRESS_DIALOG_TEXT_SIZE))
+                    .truncate()
                     .child(SharedString::from(current_item)),
             )
-            .child(render_file_operation_progress_bar(progress.as_ref()))
+            .child(if let Some(percent) = fraction {
+                render_determinate_progress_bar(percent)
+            } else if progress.is_none() && matches!(phase, Phase::Identifying | Phase::Running) {
+                let mut style = LinearProgressStyle::explorer_copy_green();
+                style.height = PROGRESS_DIALOG_BAR_HEIGHT;
+                div()
+                    .mt(px(PROGRESS_DIALOG_BAR_TOP_MARGIN))
+                    .w(px(PROGRESS_DIALOG_BAR_WIDTH))
+                    .h(px(PROGRESS_DIALOG_BAR_HEIGHT))
+                    .child(linear_indeterminate("transfer-preparing", style))
+                    .into_any_element()
+            } else {
+                render_file_operation_progress_bar(progress.as_ref())
+            })
             .child(
                 div()
                     .mt(px(PROGRESS_DIALOG_STATUS_TOP_MARGIN))
@@ -1034,6 +1014,32 @@ impl ExplorerDialog {
             .gap(px(DELETE_DIALOG_BUTTON_GAP))
             .mt(px(PROGRESS_DIALOG_BUTTONS_TOP_MARGIN));
 
+        if let Some(job) = &self.transfer
+            && job.pausable.get()
+            && matches!(
+                job.phase.get(),
+                Phase::Running | Phase::Paused | Phase::Pausing
+            )
+        {
+            let label = if job.phase.get() == Phase::Running {
+                "Pause"
+            } else {
+                "Resume"
+            };
+            buttons = buttons.child(
+                dialog_button("file-operation-pause", label, false, window.scale_factor())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(job) = &this.transfer {
+                            if job.phase.get() == Phase::Running {
+                                job.request_pause();
+                            } else {
+                                job.resume(cx);
+                            }
+                            cx.notify();
+                        }
+                    })),
+            );
+        }
         if show_terminate {
             buttons = buttons.child(
                 dialog_button(
@@ -1045,8 +1051,10 @@ impl ExplorerDialog {
                 .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                     this.set_file_operation_terminate_tooltip(*hovered, cx);
                 }))
-                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                    this.terminate_file_operation(window, cx);
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    if let Some(job) = &this.transfer {
+                        job.request_cancel(true, cx);
+                    }
                     cx.stop_propagation();
                 })),
             );
@@ -1060,7 +1068,11 @@ impl ExplorerDialog {
                     false,
                     window.scale_factor(),
                 )
-                .tooltip(explorer_tooltip("Cancel but progress is saved"))
+                .tooltip(explorer_tooltip(if show_terminate {
+                    "Cancel but progress is saved"
+                } else {
+                    "Cancel"
+                }))
                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                     this.cancel(window, cx);
                     cx.stop_propagation();
@@ -1068,6 +1080,141 @@ impl ExplorerDialog {
             )
             .into_any_element()
     }
+}
+
+pub(super) struct TransferWindow {
+    rows: Vec<(u64, Entity<ExplorerDialog>)>,
+    height: usize,
+}
+
+impl TransferWindow {
+    pub(super) fn open(
+        placement: super::dialog_placement::DialogPlacement,
+        cx: &mut App,
+    ) -> Result<gpui::WindowHandle<Self>, String> {
+        let mut options = dialog_window_options(
+            &ExplorerDialogKind::FileOperation,
+            "",
+            &crate::settings::current_app_font(cx),
+            cx,
+        );
+        placement.apply(&mut options);
+        cx.open_window(options, |window, cx| {
+            window.on_window_should_close(cx, |window, cx| {
+                if Transfer::jobs(cx).is_empty() {
+                    true
+                } else {
+                    window.minimize_window();
+                    false
+                }
+            });
+            cx.new(|cx| {
+                cx.spawn(async move |this, cx| {
+                    loop {
+                        cx.background_executor()
+                            .timer(PROGRESS_DIALOG_POLL_INTERVAL)
+                            .await;
+                        if this
+                            .update(cx, |list: &mut TransferWindow, cx| {
+                                Transfer::poll(cx);
+                                list.refresh(cx);
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                })
+                .detach();
+                let mut list = Self {
+                    rows: Vec::new(),
+                    height: 1,
+                };
+                list.refresh(cx);
+                list
+            })
+        })
+        .map_err(|e| e.to_string())
+    }
+
+    pub(super) fn refresh(&mut self, cx: &mut Context<Self>) {
+        let jobs = Transfer::jobs(cx);
+        self.rows.retain(|(id, _)| jobs.iter().any(|j| j.id == *id));
+        for job in jobs {
+            let row = if let Some((_, row)) = self.rows.iter().find(|(id, _)| *id == job.id) {
+                row.clone()
+            } else {
+                let row = cx.new(|cx| {
+                    let mut row = ExplorerDialog::new(
+                        ExplorerDialogKind::FileOperation,
+                        job.owner.downgrade(),
+                        String::new(),
+                        cx.focus_handle(),
+                        cx,
+                    );
+                    row.transfer = Some(job.clone());
+                    row
+                });
+                self.rows.push((job.id, row.clone()));
+                row
+            };
+            row.update(cx, |dialog, cx| {
+                dialog.file_operation_progress = job.progress.lock().unwrap().clone();
+                dialog.update_file_operation_speed(Instant::now());
+                cx.notify();
+            });
+        }
+        cx.notify();
+    }
+}
+
+impl Render for TransferWindow {
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let mut root = div()
+            .id("transfer-list")
+            .size_full()
+            .overflow_y_scroll()
+            .bg(rgb(0xffffff));
+        let height = progress_dialog_height();
+        let count = self.rows.len().clamp(1, 3);
+        if count != self.height {
+            self.height = count;
+            window.resize(size(px(PROGRESS_DIALOG_WIDTH), px(height * count as f32)));
+        }
+        for (id, row) in &self.rows {
+            root = root.child(
+                div()
+                    .id(("transfer", *id))
+                    .w_full()
+                    .h(px(height))
+                    .border_b_1()
+                    .border_color(rgb(0xe5e5e5))
+                    .child(row.clone()),
+            );
+        }
+        root
+    }
+}
+
+pub(super) fn ask_conflict(
+    view: &ExplorerView,
+    batch: FileConflictBatch,
+    cx: &mut Context<ExplorerView>,
+) -> Result<futures::channel::oneshot::Receiver<ConflictChoice>, String> {
+    let (tx, rx) = futures::channel::oneshot::channel();
+    let handle = open_dialog_window(
+        ExplorerDialogKind::FileConflict(batch),
+        cx.entity(),
+        view.date_format.clone(),
+        view.dialog_placement,
+        cx,
+    )?;
+    handle
+        .downcast::<ExplorerDialog>()
+        .unwrap()
+        .update(cx, |dialog, _, _| dialog.decision = Some(tx))
+        .map_err(|e| e.to_string())?;
+    Ok(rx)
 }
 
 fn open_dialog_window(
@@ -1140,7 +1287,7 @@ fn dialog_window_size(
             let height = file_conflict_dialog_height(&text.title, font, cx);
             (CONFLICT_DIALOG_WIDTH, height)
         }
-        ExplorerDialogKind::FileOperation(_) | ExplorerDialogKind::RemoteDeleteOperation(_) => {
+        ExplorerDialogKind::FileOperation | ExplorerDialogKind::RemoteDeleteOperation(_) => {
             (PROGRESS_DIALOG_WIDTH, progress_dialog_height())
         }
     }
@@ -1262,7 +1409,7 @@ impl ExplorerDialogKind {
             ExplorerDialogKind::PermanentDelete(_) => "Delete File",
             ExplorerDialogKind::Trash(_) => "Delete File",
             ExplorerDialogKind::FileConflict(_) => "Replace or Skip Files",
-            ExplorerDialogKind::FileOperation(_) => "File Operation",
+            ExplorerDialogKind::FileOperation => "File Operation",
             ExplorerDialogKind::RemoteDeleteOperation(_) => "Deleting",
         }
     }
@@ -1330,7 +1477,7 @@ fn default_dialog_choice(kind: &ExplorerDialogKind) -> Option<DialogChoice> {
         ExplorerDialogKind::PermanentDelete(_)
         | ExplorerDialogKind::Trash(_)
         | ExplorerDialogKind::FileConflict(_) => Some(DialogChoice::Primary),
-        ExplorerDialogKind::FileOperation(_) | ExplorerDialogKind::RemoteDeleteOperation(_) => None,
+        ExplorerDialogKind::FileOperation | ExplorerDialogKind::RemoteDeleteOperation(_) => None,
     }
 }
 
@@ -1351,7 +1498,7 @@ fn pointer_focused_dialog_choice(
             Some(requested_choice)
         }
         ExplorerDialogKind::FileConflict(_)
-        | ExplorerDialogKind::FileOperation(_)
+        | ExplorerDialogKind::FileOperation
         | ExplorerDialogKind::RemoteDeleteOperation(_) => current_choice,
     }
 }
@@ -2104,7 +2251,7 @@ mod tests {
             move_paths_to_directory,
         },
         test_support::TempDir,
-        view::{FileOperationState, RemoteDeleteState},
+        view::RemoteDeleteState,
     };
     use crate::settings::{ExplorerSettings, SettingsState};
     use gpui::{Entity, Modifiers, MouseButton, TestAppContext, VisualTestContext};
@@ -2402,7 +2549,7 @@ mod tests {
     #[test]
     fn progress_dialog_has_no_default_choice() {
         assert_eq!(
-            default_dialog_choice(&ExplorerDialogKind::FileOperation(test_progress())),
+            default_dialog_choice(&ExplorerDialogKind::FileOperation),
             None
         );
     }
@@ -2433,7 +2580,7 @@ mod tests {
             paths: vec![PathBuf::from("a.txt")],
         });
         let conflict = ExplorerDialogKind::FileConflict(single_conflict_batch());
-        let progress = ExplorerDialogKind::FileOperation(test_progress());
+        let progress = ExplorerDialogKind::FileOperation;
 
         for kind in [&delete, &trash] {
             assert_eq!(
@@ -2501,8 +2648,8 @@ mod tests {
     fn progress_dialog_enter_does_not_activate_cancel() {
         assert_eq!(
             dialog_activation(
-                &ExplorerDialogKind::FileOperation(test_progress()),
-                default_dialog_choice(&ExplorerDialogKind::FileOperation(test_progress()))
+                &ExplorerDialogKind::FileOperation,
+                default_dialog_choice(&ExplorerDialogKind::FileOperation)
             ),
             None
         );
@@ -3025,21 +3172,9 @@ mod tests {
 
     #[gpui::test]
     fn file_operation_dialog_cancel_signals_active_operation(cx: &mut TestAppContext) {
-        let cancel = Arc::new(AtomicBool::new(false));
-        let progress = test_progress();
-        let (explorer, dialog, cx) =
-            test_dialog_entity(cx, ExplorerDialogKind::FileOperation(progress.clone()));
-
+        let (explorer, dialog, cx) = test_progress_row(cx, test_progress());
+        let cancel = cx.read_entity(&dialog, |d, _| d.transfer.as_ref().unwrap().cancel.clone());
         cx.update(|window, app| {
-            explorer.update(app, |view, _| {
-                view.active_file_operation = Some(FileOperationState {
-                    progress,
-                    cancel: cancel.clone(),
-                    terminate: Arc::new(AtomicBool::new(false)),
-                    task: None,
-                    archive_diagnostics: None,
-                });
-            });
             dialog.update(app, |dialog, cx| {
                 dialog.handle_cancel(&DialogCancel, window, cx);
                 assert!(dialog.completed);
@@ -3054,8 +3189,7 @@ mod tests {
 
     #[gpui::test]
     fn file_operation_dialog_copy_shows_terminate_and_cancel(cx: &mut TestAppContext) {
-        let (_explorer, dialog, cx) =
-            test_dialog_entity(cx, ExplorerDialogKind::FileOperation(test_progress()));
+        let (_explorer, dialog, cx) = test_progress_row(cx, test_progress());
 
         let fitted = crate::dialog_height::settle_dialog_height(cx);
         dialog.update(cx, |dialog, cx| {
@@ -3068,16 +3202,13 @@ mod tests {
 
         assert!(cx.debug_bounds("file-operation-terminate").is_some());
         let cancel = cx.debug_bounds("file-operation-cancel").unwrap();
-        assert!(
-            (fitted.height - cancel.bottom() - px(SHELL_DIALOG_BOTTOM_PADDING)).abs() <= px(1.0)
-        );
+        assert!(cancel.bottom() <= fitted.height);
     }
 
     #[gpui::test]
     fn file_operation_dialog_non_copy_hides_terminate(cx: &mut TestAppContext) {
         let mut progress = test_progress_with_kind(FileOperationKind::Move);
-        let (_explorer, _dialog, cx) =
-            test_dialog_entity(cx, ExplorerDialogKind::FileOperation(progress.clone()));
+        let (_explorer, _dialog, cx) = test_progress_row(cx, progress.clone());
 
         cx.run_until_parked();
 
@@ -3086,8 +3217,7 @@ mod tests {
 
         progress.kind = FileOperationKind::Extract;
         progress.cancellable = true;
-        let (_explorer, _dialog, cx) =
-            test_dialog_entity(cx, ExplorerDialogKind::FileOperation(progress));
+        let (_explorer, _dialog, cx) = test_progress_row(cx, progress);
 
         cx.run_until_parked();
 
@@ -3096,23 +3226,10 @@ mod tests {
 
     #[gpui::test]
     fn clicking_file_operation_cancel_preserves_progress(cx: &mut TestAppContext) {
-        let cancel = Arc::new(AtomicBool::new(false));
-        let terminate = Arc::new(AtomicBool::new(false));
-        let progress = test_progress();
-        let (explorer, _dialog, cx) =
-            test_dialog_entity(cx, ExplorerDialogKind::FileOperation(progress.clone()));
-
-        cx.update(|_, app| {
-            explorer.update(app, |view, _| {
-                view.active_file_operation = Some(FileOperationState {
-                    progress,
-                    cancel: cancel.clone(),
-                    terminate: terminate.clone(),
-                    task: None,
-                    archive_diagnostics: None,
-                });
-            });
-        });
+        let (_explorer, dialog, cx) = test_progress_row(cx, test_progress());
+        let job = cx.read_entity(&dialog, |d, _| d.transfer.clone().unwrap());
+        let cancel = &job.cancel;
+        let terminate = &job.terminate;
         click_selector(cx, "file-operation-cancel");
 
         assert!(cancel.load(Ordering::Relaxed));
@@ -3121,23 +3238,10 @@ mod tests {
 
     #[gpui::test]
     fn clicking_file_operation_terminate_cancels_and_marks_cleanup(cx: &mut TestAppContext) {
-        let cancel = Arc::new(AtomicBool::new(false));
-        let terminate = Arc::new(AtomicBool::new(false));
-        let progress = test_progress();
-        let (explorer, _dialog, cx) =
-            test_dialog_entity(cx, ExplorerDialogKind::FileOperation(progress.clone()));
-
-        cx.update(|_, app| {
-            explorer.update(app, |view, _| {
-                view.active_file_operation = Some(FileOperationState {
-                    progress,
-                    cancel: cancel.clone(),
-                    terminate: terminate.clone(),
-                    task: None,
-                    archive_diagnostics: None,
-                });
-            });
-        });
+        let (_explorer, dialog, cx) = test_progress_row(cx, test_progress());
+        let job = cx.read_entity(&dialog, |d, _| d.transfer.clone().unwrap());
+        let cancel = &job.cancel;
+        let terminate = &job.terminate;
         click_selector(cx, "file-operation-terminate");
 
         assert!(cancel.load(Ordering::Relaxed));
@@ -3146,16 +3250,14 @@ mod tests {
 
     #[gpui::test]
     fn file_operation_cancel_button_shows_tooltip(cx: &mut TestAppContext) {
-        let (_explorer, _dialog, cx) =
-            test_dialog_entity(cx, ExplorerDialogKind::FileOperation(test_progress()));
+        let (_explorer, _dialog, cx) = test_progress_row(cx, test_progress());
 
         hover_selector_until_tooltip(cx, "file-operation-cancel");
     }
 
     #[gpui::test]
     fn file_operation_terminate_button_shows_tooltip(cx: &mut TestAppContext) {
-        let (_explorer, _dialog, cx) =
-            test_dialog_entity(cx, ExplorerDialogKind::FileOperation(test_progress()));
+        let (_explorer, _dialog, cx) = test_progress_row(cx, test_progress());
 
         hover_selector_until_tooltip(cx, "file-operation-terminate");
     }
@@ -3206,7 +3308,7 @@ mod tests {
                     paths: vec![PathBuf::from("missing.txt")],
                 }),
                 ExplorerDialogKind::FileConflict(single_conflict_batch()),
-                ExplorerDialogKind::FileOperation(test_progress()),
+                ExplorerDialogKind::FileOperation,
                 ExplorerDialogKind::RemoteDeleteOperation(RemoteDeleteProgress {
                     phase: RemoteDeletePhase::Preparing,
                     total_items: 1,
@@ -3247,16 +3349,23 @@ mod tests {
 
         cx.update(|_, app| {
             view.update(app, |view, cx| {
-                view.active_file_operation = Some(FileOperationState {
-                    progress: test_progress(),
-                    cancel: Arc::new(AtomicBool::new(false)),
-                    terminate: Arc::new(AtomicBool::new(false)),
-                    task: None,
-                    archive_diagnostics: None,
-                });
-                view.open_file_operation_window(cx);
-                assert!(view.active_dialog_window.is_some());
+                view.enqueue_transfer(
+                    "Copying",
+                    &[PathBuf::from("source")],
+                    None,
+                    cx,
+                    |_, _, _| {},
+                );
+                assert_eq!(Transfer::jobs(cx).len(), 1);
             });
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            assert!(
+                cx.windows()
+                    .iter()
+                    .any(|w| w.downcast::<TransferWindow>().is_some())
+            )
         });
     }
 
@@ -3355,6 +3464,38 @@ mod tests {
 
         assert!(view.pending_permanent_delete.is_some());
         assert!(view.active_dialog_window.is_none());
+    }
+
+    fn test_progress_row(
+        cx: &mut TestAppContext,
+        progress: FileOperationProgress,
+    ) -> (
+        Entity<ExplorerView>,
+        Entity<ExplorerDialog>,
+        &mut VisualTestContext,
+    ) {
+        let (view, dialog, cx) = test_dialog_entity(cx, ExplorerDialogKind::FileOperation);
+        cx.simulate_resize(size(
+            px(PROGRESS_DIALOG_WIDTH),
+            px(progress_dialog_height()),
+        ));
+        cx.update(|_, app| {
+            let job = view.update(app, |view, cx| {
+                view.enqueue_transfer(
+                    "Copying",
+                    &[PathBuf::from("source")],
+                    None,
+                    cx,
+                    |_, _, _| {},
+                )
+            });
+            dialog.update(app, |dialog, cx| {
+                dialog.transfer = Some(job);
+                dialog.file_operation_progress = Some(progress);
+                cx.notify();
+            });
+        });
+        (view, dialog, cx)
     }
 
     fn test_dialog_entity<'a>(

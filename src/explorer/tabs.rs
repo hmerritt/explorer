@@ -6311,7 +6311,7 @@ mod tests {
                 });
                 view.confirm_pending_trash(cx);
                 assert!(view.pending_trash.is_none());
-                assert!(view.pending_trash_task.is_some());
+                assert_eq!(view.transfer_count, 1);
                 assert_eq!(view.pending_deleted_paths, paths);
                 assert!(paths.iter().all(|path| path.exists()));
                 assert_eq!(selected_names(view), vec!["d.txt"]);
@@ -6334,7 +6334,7 @@ mod tests {
         assert!(temp.path().join("d.txt").exists());
         cx.read_entity(&view, |view, _| {
             assert_eq!(selected_names(view), vec!["d.txt"]);
-            assert!(view.pending_trash_task.is_none());
+            assert_eq!(view.transfer_count, 0);
             assert!(view.pending_deleted_paths.is_empty());
             assert!(!view.has_background_operation());
             assert_eq!(view.file_operation_undo_stack.len(), 1);

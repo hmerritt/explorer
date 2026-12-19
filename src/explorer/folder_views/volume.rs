@@ -127,6 +127,11 @@ pub(in crate::explorer) fn for_path(path: &Path) -> Option<Volume> {
 }
 
 #[cfg(windows)]
+pub(in crate::explorer) fn backing_path(path: &Path) -> Option<std::path::PathBuf> {
+    Some(for_path(path)?.source.0)
+}
+
+#[cfg(windows)]
 pub(in crate::explorer) fn for_path(path: &Path) -> Option<Volume> {
     use std::{
         ffi::OsString,
