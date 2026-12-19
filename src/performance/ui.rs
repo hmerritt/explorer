@@ -473,7 +473,6 @@ pub(super) fn prepare(request: &WorkerRequest, config: &Path) -> Result<(), Stri
     {
         settings.app.tray = false;
     }
-    settings.updater.enabled = false;
     settings.view.mode = if request.scenario.view == "large_icons" {
         crate::settings::FileViewMode::LargeIcons
     } else {
@@ -1298,7 +1297,6 @@ mod tests {
             parsed.app.start,
             program(&request).front().unwrap().expected.path
         );
-        assert!(!parsed.updater.enabled);
         assert!(!parsed.view.show_dotfiles);
         assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
     }

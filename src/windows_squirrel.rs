@@ -43,43 +43,30 @@ impl SquirrelEvent {
 
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) enum SquirrelStartup {
-    Continue {
-        args: Vec<OsString>,
-        first_run: bool,
-    },
+    Continue(Vec<OsString>),
     Exit,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct SquirrelInstallation {
-    pub(crate) root: PathBuf,
-    pub(crate) update_exe: PathBuf,
-    pub(crate) launcher: PathBuf,
+#[derive(Debug)]
+struct SquirrelInstallation {
+    root: PathBuf,
+    update_exe: PathBuf,
+    launcher: PathBuf,
 }
 
 pub(crate) fn handle_startup(args: Vec<OsString>) -> io::Result<SquirrelStartup> {
     let (event, filtered_args) = classify_startup_args(args)?;
-    let Some(event) = event else {
-        return Ok(SquirrelStartup::Continue {
-            args: filtered_args,
-            first_run: false,
-        });
-    };
-
     match event {
-        SquirrelEvent::FirstRun => Ok(SquirrelStartup::Continue {
-            args: filtered_args,
-            first_run: true,
-        }),
-        SquirrelEvent::Install | SquirrelEvent::Updated => {
+        None | Some(SquirrelEvent::FirstRun) => Ok(SquirrelStartup::Continue(filtered_args)),
+        Some(SquirrelEvent::Install | SquirrelEvent::Updated) => {
             install_integrations()?;
             Ok(SquirrelStartup::Exit)
         }
-        SquirrelEvent::Uninstall => {
+        Some(SquirrelEvent::Uninstall) => {
             uninstall_integrations()?;
             Ok(SquirrelStartup::Exit)
         }
-        SquirrelEvent::Obsolete => Ok(SquirrelStartup::Exit),
+        Some(SquirrelEvent::Obsolete) => Ok(SquirrelStartup::Exit),
     }
 }
 
@@ -147,13 +134,6 @@ fn installation_for_lifecycle(current_exe: &Path) -> io::Result<SquirrelInstalla
         update_exe: root.join(UPDATE_EXECUTABLE),
         launcher: root.join(PACKAGED_EXECUTABLE),
     })
-}
-
-pub(crate) fn validated_installation() -> io::Result<SquirrelInstallation> {
-    let current_exe = std::env::current_exe()?;
-    let local_app_data = std::env::var_os("LOCALAPPDATA")
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "LOCALAPPDATA is not available"))?;
-    validated_installation_from(&current_exe, Path::new(&local_app_data))
 }
 
 pub(crate) fn stable_launcher_for_current_exe(current_exe: &Path) -> Option<PathBuf> {
@@ -245,11 +225,7 @@ fn remove_shortcuts(update_exe: &Path) -> io::Result<()> {
     .map(|_| ())
 }
 
-pub(crate) fn run_update_variants(
-    update_exe: &Path,
-    args: &[&str],
-    timeout: Duration,
-) -> io::Result<Output> {
+fn run_update_variants(update_exe: &Path, args: &[&str], timeout: Duration) -> io::Result<Output> {
     let mut command = Command::new(crate::os_paths::native_path(update_exe));
     command
         .args(args)
@@ -297,14 +273,12 @@ mod tests {
             OsString::from("--squirrel-firstrun"),
             OsString::from(r"C:\Pictures\photo.png"),
         ];
-        let (event, filtered) = classify_startup_args(args).unwrap();
-        assert_eq!(event, Some(SquirrelEvent::FirstRun));
         assert_eq!(
-            filtered,
-            [
+            handle_startup(args).unwrap(),
+            SquirrelStartup::Continue(vec![
                 OsString::from("file-explorer.exe"),
                 OsString::from(r"C:\Pictures\photo.png")
-            ]
+            ])
         );
     }
 

@@ -1718,8 +1718,7 @@ pub(crate) fn run_benchmark(
     });
 }
 
-pub fn run(args: Vec<OsString>, first_run: bool) {
-    let _ = first_run;
+pub fn run(args: Vec<OsString>) {
     #[cfg(target_os = "linux")]
     configure_linux_display_backend();
 

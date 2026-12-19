@@ -20,8 +20,8 @@ covers 0, 1,000, and 10,000 entries, Details and Large Icons, tray enabled/disab
 and empty/primed application caches. The existing fixture generator is reused.
 On macOS and Linux, tray cases are omitted.
 
-Scenario settings disable the updater, hide hidden files and dotfiles, use the
-fixture as the start folder, and set the media-folder view to the selected view.
+Scenario settings hide hidden files and dotfiles, use the fixture as the start
+folder, and set the media-folder view to the selected view.
 The default single-instance behavior focuses an existing window. The complete
 generated `config/settings.json` remains beside each sample's worker output.
 Device monitoring and clipboard polling use the normal startup behavior.

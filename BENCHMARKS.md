@@ -227,8 +227,8 @@ video generation requires `ffmpeg` and `ffprobe` on `PATH`. There are no downloa
 
 Each UI worker uses a dedicated settings/cache/window-state directory inside its
 sample output. It does not route to a running Explorer instance. Fixed settings
-disable tray behavior, remote locations, updater activity, and device/clipboard
-polling; fonts, caches, rendering, loading, and Explorer handlers use production
+disable tray behavior, remote locations, and device/clipboard polling.
+Fonts, caches, rendering, loading, and Explorer handlers use production
 initialization. The requested window is 1024 Ã— 820 logical pixels; reports record
 the actual viewport and scale factor. Keep the display configuration stable.
 

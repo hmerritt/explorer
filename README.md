@@ -129,11 +129,6 @@ Minimal example:
     "app": {
         "start": "~/Downloads"
     },
-    "updater": {
-        "enabled": true,
-        "check_interval": "6h",
-        "feed_url": "https://github.com/hmerritt/explorer/releases/latest/download"
-    },
     "view": {
         "media_preview_size": 500,
         "mode": "details",

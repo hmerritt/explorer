@@ -308,7 +308,6 @@ fn write_settings(config: &Path, scenario: &Scenario, path: &Path) -> Result<(),
     {
         settings.app.tray = scenario.tray;
     }
-    settings.updater.enabled = false;
     settings.view.mode = if scenario.large_icons {
         crate::settings::FileViewMode::LargeIcons
     } else {

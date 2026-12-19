@@ -26,8 +26,6 @@ mod settings;
 mod startup_trace;
 #[cfg(any(target_os = "windows", test))]
 mod update_check;
-#[cfg(test)]
-mod updater;
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 mod window_chrome;
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
@@ -54,8 +52,7 @@ mod gpui_device_selection_regression;
 pub use settings::{
     AppSettings, ContextMenuSettings, CustomContextMenuItem, ExplorerSettings, FileColumnKind,
     FileColumnSettings, NewWindowBehaviour, SftpSettings, SidebarGroupKind, SidebarHiddenItem,
-    SidebarOrderItem, SidebarOrderSettings, SidebarSettings, TabSettings, UpdaterSettings,
-    ViewSettings,
+    SidebarOrderItem, SidebarOrderSettings, SidebarSettings, TabSettings, ViewSettings,
 };
 
 #[cfg(all(
@@ -81,19 +78,17 @@ pub fn run() {
     performance::startup::initialize();
     let args = std::env::args_os().collect::<Vec<_>>();
     #[cfg(target_os = "windows")]
-    let (args, first_run) = match {
+    let args = match {
         let _span = startup_trace::Span::new("installer_lifecycle");
         windows_squirrel::handle_startup(args)
     } {
-        Ok(windows_squirrel::SquirrelStartup::Continue { args, first_run }) => (args, first_run),
+        Ok(windows_squirrel::SquirrelStartup::Continue(args)) => args,
         Ok(windows_squirrel::SquirrelStartup::Exit) => return,
         Err(error) => {
             eprintln!("failed to handle Explorer installer lifecycle: {error}");
             std::process::exit(1);
         }
     };
-    #[cfg(not(target_os = "windows"))]
-    let (args, first_run) = (args, false);
 
     #[cfg(target_os = "windows")]
     match {
@@ -108,6 +103,6 @@ pub fn run() {
         }
     }
 
-    app::run(args, first_run);
+    app::run(args);
     startup_trace::flush();
 }
