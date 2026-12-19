@@ -61,6 +61,16 @@ impl FileEntry {
     }
 
     pub(super) fn from_path(path: PathBuf) -> Option<Self> {
+        if super::portable_devices::is_portable_path(&path) {
+            let item = super::portable_devices::metadata(&path)?;
+            return Some(Self::from_provider(
+                path,
+                item.name,
+                item.is_directory,
+                item.size,
+                item.modified,
+            ));
+        }
         let link_metadata = fs::symlink_metadata(&path).ok()?;
         Self::from_path_with_link_metadata(path, link_metadata)
     }

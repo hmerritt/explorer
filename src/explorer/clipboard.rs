@@ -1023,6 +1023,18 @@ fn scan_clipboard_filesystem_metadata(
         if cancel.load(Ordering::Relaxed) {
             return Err(ClipboardSummaryScanError::Cancelled);
         }
+        if super::portable_devices::is_portable_path(path) {
+            // Never walk a virtual folder as a native network share.
+            let item = super::portable_devices::metadata(path)
+                .ok_or(ClipboardSummaryScanError::Unavailable)?;
+            let size = item.size.ok_or(ClipboardSummaryScanError::Unavailable)?;
+            file_count += 1;
+            file_size = file_size.saturating_add(size);
+            if index >= CLIPBOARD_DETAIL_MAX_FILE_SOURCES {
+                omitted_source_counts.file_count += 1;
+            }
+            continue;
+        }
         let metadata =
             fs::symlink_metadata(path).map_err(|_| ClipboardSummaryScanError::Unavailable)?;
         if metadata.is_dir() {

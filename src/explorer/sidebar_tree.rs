@@ -298,9 +298,17 @@ impl ExplorerView {
         };
         let visibility = self.entry_visibility();
         let path = key.path.clone();
-        let listing = cx
-            .background_executor()
-            .spawn(async move { list_sidebar_folders(&path, visibility) });
+        let listing = cx.background_executor().spawn(async move {
+            if super::portable_devices::is_portable_path(&path) {
+                super::portable_devices::run_command(&path.clone(), move || {
+                    list_sidebar_folders(&path, visibility).map_err(|e| e.to_string())
+                })
+                .await
+                .map_err(io::Error::other)
+            } else {
+                list_sidebar_folders(&path, visibility)
+            }
+        });
         cx.spawn(async move |this, cx| {
             let items = listing.await;
             let _ = this.update(cx, |view, cx| {

@@ -439,18 +439,23 @@ impl ExplorerView {
                 let result = cx
                     .background_executor()
                     .spawn(async move {
-                        paths
-                            .into_iter()
-                            .map(|path| {
-                                if super::archive_fs::is_archive_path(&path) {
-                                    super::archive_fs::materialize_for_open(&path)
-                                } else if super::portable_devices::is_portable_path(&path) {
+                        let mut opened = Vec::with_capacity(paths.len());
+                        for path in paths {
+                            let local = if super::archive_fs::is_archive_path(&path) {
+                                super::archive_fs::materialize_for_open(&path)?
+                            } else if super::portable_devices::is_portable_path(&path) {
+                                super::portable_devices::run_command(&path.clone(), move || {
                                     super::portable_devices::materialize_for_open(&path)
-                                } else {
-                                    Ok(path)
-                                }
-                            })
-                            .collect::<io::Result<Vec<_>>>()
+                                        .map_err(|e| e.to_string())
+                                })
+                                .await
+                                .map_err(io::Error::other)?
+                            } else {
+                                path
+                            };
+                            opened.push(local);
+                        }
+                        Ok::<_, io::Error>(opened)
                     })
                     .await;
                 let _ = this.update_in(cx, |view, window, cx| {

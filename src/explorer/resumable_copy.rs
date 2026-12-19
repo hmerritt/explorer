@@ -1834,6 +1834,7 @@ mod tests {
             verified_bytes: 0,
             work_total_bytes: total_bytes,
             work_completed_bytes: 0,
+            items_only: false,
             total_files: 1,
             completed_files: 0,
             current_item: None,

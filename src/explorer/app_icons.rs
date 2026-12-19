@@ -1372,7 +1372,9 @@ fn native_icon_request_for_entry(
     entry: &FileEntry,
     size: NativeIconSize,
 ) -> Option<NativeIconRequest> {
-    if super::remote_fs::is_remote(&entry.path) {
+    if super::remote_fs::is_remote(&entry.path)
+        || super::portable_devices::is_portable_path(&entry.path)
+    {
         return remote_file_type_icon_request(entry, size);
     }
     #[cfg(target_os = "macos")]
@@ -1422,7 +1424,7 @@ fn remote_file_type_icon_request(
 }
 
 fn native_icon_request_for_path(path: &Path, size: NativeIconSize) -> Option<NativeIconRequest> {
-    if super::remote_fs::is_remote(path) {
+    if super::remote_fs::is_remote(path) || super::portable_devices::is_portable_path(path) {
         return None;
     }
     #[cfg(target_os = "macos")]

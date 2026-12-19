@@ -210,6 +210,8 @@ pub struct ExplorerView {
     pub(super) pending_file_conflict: Option<FileConflictBatch>,
     pub(super) external_drop_hover: super::drag_drop::ExternalDropHover,
     pub(super) pending_drop_task: Option<Task<()>>,
+    // Accepted MTP writes outlive a closed tab, unlike drag preparation.
+    pub(super) portable_write_task: Option<Task<()>>,
     pub(super) active_file_operation: Option<FileOperationState>,
     pub(super) active_remote_delete: Option<RemoteDeleteState>,
     pub(super) active_dialog_window: Option<AnyWindowHandle>,
@@ -497,7 +499,8 @@ struct DirectoryFacts {
     modified: Option<std::time::SystemTime>,
 }
 
-fn load_directory(
+async fn load_directory(
+    automatic: bool,
     path: &Path,
     request: DirectoryLoadRequest,
     sort: FileSortSettings,
@@ -505,7 +508,11 @@ fn load_directory(
     previous: Option<(u64, Arc<Vec<FileEntry>>)>,
 ) -> DirectoryLoadResult {
     let remote = path_is_remote_drive(path);
-    let mut entries = request.load_for_classified_path(remote);
+    let mut entries = if super::portable_devices::is_portable_path(path) {
+        super::portable_devices::list_for_view(path, automatic).await
+    } else {
+        request.load_for_classified_path(remote)
+    };
     let prepared = entries
         .as_mut()
         .ok()
@@ -802,6 +809,7 @@ impl ExplorerView {
             pending_file_conflict: None,
             external_drop_hover: super::drag_drop::ExternalDropHover::default(),
             pending_drop_task: None,
+            portable_write_task: None,
             active_file_operation: None,
             active_remote_delete: None,
             active_dialog_window: None,
@@ -1454,6 +1462,9 @@ impl ExplorerView {
             && self.listing_task.is_none())
         .then(|| (self.visible_entries_revision, self.all_entries.clone()));
         let folder_views_ready = self.folder_views_pending(cx);
+        let automatic = state.preserve_live_selection
+            && state.mode.preserve_context_menu
+            && state.select_after_load.is_empty();
         let task = cx.spawn(async move |this, cx| {
             let load_started = Instant::now();
             let result = cx
@@ -1461,7 +1472,7 @@ impl ExplorerView {
                 .spawn({
                     async move {
                         let _span = crate::startup_trace::Span::new("directory_load");
-                        load_directory(&load_path, request, sort, query, previous)
+                        load_directory(automatic, &load_path, request, sort, query, previous).await
                     }
                 })
                 .await;
@@ -1540,6 +1551,7 @@ impl ExplorerView {
         );
 
         self.hosted_window = Some(window.window_handle());
+        let focus = window.focused(cx);
         let sort = self.file_sort;
         let query = self.listing_query().to_owned();
         let folder_views_ready = self.folder_views_pending(cx);
@@ -1547,7 +1559,9 @@ impl ExplorerView {
             let load_started = Instant::now();
             let result = cx
                 .background_executor()
-                .spawn(async move { load_directory(&load_path, request, sort, query, None) })
+                .spawn(async move {
+                    load_directory(false, &load_path, request, sort, query, None).await
+                })
                 .await;
             crate::debug_options::log_nav_timing(
                 load_started.elapsed(),
@@ -1573,6 +1587,17 @@ impl ExplorerView {
                 if let Some(host) = host {
                     let _ = host.update(cx, |_, window, cx| {
                         let _ = this.update(cx, |explorer, cx| {
+                            let mut state = state;
+                            if super::portable_devices::is_portable_path(&state.path)
+                                && (!explorer.pane_visible
+                                    || focus != window.focused(cx)
+                                    || !window.is_window_active()
+                                    || explorer.active_rename.is_some())
+                            {
+                                state.rename_after_load = None;
+                                state.select_after_load.clear();
+                                state.preserve_live_selection = true;
+                            }
                             if explorer.apply_directory_load_result(state, result, Some(window), cx)
                             {
                                 cx.notify();
@@ -2606,6 +2631,7 @@ impl ExplorerView {
         self.undo_pending
             || self.pending_source_cleanup > 0
             || self.pending_trash_task.is_some()
+            || self.portable_write_task.is_some()
             || self.rename_pending
             || self.trash_operation.is_some()
             || self.active_file_operation.is_some()

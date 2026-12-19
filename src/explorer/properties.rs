@@ -5470,6 +5470,9 @@ fn single_folder_direct_git_repository_root(
         return None;
     }
     let path = target.paths.first()?.as_path();
+    if super::portable_devices::is_portable_path(path) {
+        return None;
+    }
     direct_git_repository_root(path).map(|_| path)
 }
 
@@ -5477,7 +5480,12 @@ fn single_file_path(target: &PropertyTarget, item_kind: PropertyItemKind) -> Opt
     if !matches!(item_kind, PropertyItemKind::SingleFile) {
         return None;
     }
-    target.paths.first().map(PathBuf::as_path)
+    // Native checksum and media readers require a real filesystem path.
+    target
+        .paths
+        .first()
+        .map(PathBuf::as_path)
+        .filter(|path| !super::portable_devices::is_portable_path(path))
 }
 
 #[derive(Clone, Debug)]
@@ -5516,6 +5524,9 @@ fn adjacent_property_sibling_path(
     current_path: &Path,
     direction: PropertyNavigationDirection,
 ) -> Option<PathBuf> {
+    if super::portable_devices::is_portable_path(current_path) {
+        return None;
+    }
     let current_name = current_path.file_name()?;
     let parent = current_path
         .parent()

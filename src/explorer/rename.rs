@@ -1336,6 +1336,10 @@ impl ExplorerView {
             let result = cx.background_executor().spawn(async move {
                 if super::remote_fs::is_remote(&old) {
                     super::remote_fs::rename(&old, &target_name)
+                } else if super::portable_devices::is_portable_path(&old) {
+                    super::portable_devices::run_command(&old.clone(), move || {
+                        super::portable_devices::rename(&old, &target_name)
+                    }).await
                 } else {
                     rename_path(&old, &target_path).map(|_| target_path)
                         .map_err(|error| format!("Could not rename \"{}\" to \"{target_name}\": {error}", old.file_name().unwrap_or_default().to_string_lossy()))
@@ -2107,7 +2111,9 @@ fn rename_path(original_path: &Path, target_path: &Path) -> io::Result<()> {
             .file_name()
             .and_then(|name| name.to_str())
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid file name"))?;
-        crate::explorer::portable_devices::rename(original_path, name).map_err(io::Error::other)
+        crate::explorer::portable_devices::rename(original_path, name)
+            .map(|_| ())
+            .map_err(io::Error::other)
     } else {
         rename_local_path(original_path, target_path)
     }
@@ -2806,6 +2812,55 @@ mod tests {
         assert!(temp.path().join("b.txt").exists());
         assert_eq!(selected_names(&view), vec!["b.txt"]);
         assert!(view.active_rename.is_none());
+    }
+
+    #[gpui::test]
+    fn portable_rename_and_delete_use_the_device_handle(cx: &mut gpui::TestAppContext) {
+        use crate::explorer::{
+            portable_devices::{
+                self,
+                tests::{hold_device, wait_for_phone, with_phone},
+            },
+            view::PendingPermanentDelete,
+        };
+        with_phone(|storage, backing| {
+            let original = portable_devices::create_folder(&storage, "Pictures").unwrap();
+            let (view, cx) = cx.add_window_view(move |window, cx| {
+                let focus = cx.focus_handle();
+                focus.focus(window);
+                ExplorerView::new_with_focus_handle_for_test(storage, focus)
+            });
+            let busy = hold_device(&original);
+            cx.update(|window, app| {
+                view.update(app, |view, cx| {
+                    assert!(view.start_rename_for_path(&original, window, cx));
+                    view.active_rename.as_mut().unwrap().content = "Photos".into();
+                    assert!(view.apply_active_rename_commit_with_context(cx));
+                })
+            });
+            cx.run_until_parked();
+            cx.read_entity(&view, |view, _| assert!(view.rename_pending));
+            drop(busy);
+            wait_for_phone(cx, &view);
+            let renamed = cx.read_entity(&view, |view, _| view.selected_paths()[0].clone());
+            assert_eq!(portable_devices::metadata(&renamed).unwrap().name, "Photos");
+            assert!(!portable_devices::exists(&original));
+            let busy = hold_device(&renamed);
+            cx.update(|_, app| {
+                view.update(app, |view, cx| {
+                    view.pending_permanent_delete = Some(PendingPermanentDelete {
+                        paths: vec![renamed.clone()],
+                    });
+                    view.confirm_pending_permanent_delete(cx);
+                })
+            });
+            cx.run_until_parked();
+            assert!(backing.join("Photos").is_dir());
+            drop(busy);
+            wait_for_phone(cx, &view);
+            assert!(!backing.join("Photos").exists());
+            assert!(!portable_devices::exists(&renamed));
+        });
     }
 
     #[gpui::test]

@@ -78,34 +78,11 @@ impl DirectoryWatcher {
         generation: u64,
         cx: &mut Context<ExplorerView>,
     ) -> Option<Self> {
+        let rx = super::portable_devices::subscribe(&path, cx.background_executor())?;
         let task = cx.spawn(async move |this, cx| {
-            loop {
-                let event_path = path.clone();
-                let result = cx
-                    .background_executor()
-                    .spawn(async move {
-                        crate::explorer::portable_devices::wait_for_object_event(&event_path)
-                    })
-                    .await;
-                let changed = match result {
-                    Ok(changed) => changed,
-                    Err(_) => break,
-                };
-                if !changed {
-                    continue;
-                }
-                if this
-                    .update(cx, |explorer, cx| {
-                        if watches_current_path(explorer, &path, generation) {
-                            explorer.reload_async_with_entry_metadata_resolution(cx);
-                            cx.notify();
-                        }
-                    })
-                    .is_err()
-                {
-                    break;
-                }
-            }
+            watch_events(&this, &path, generation, rx, cx).await;
+            // A listener can go away if the provider stops sending events.
+            poll_directory(&this, &path, generation, cx).await;
         });
         Some(Self {
             _stop: None,
@@ -145,7 +122,8 @@ async fn poll_directory(
         if this
             .update(cx, |explorer, cx| {
                 if watches_current_path(explorer, path, generation)
-                    && (!explorer.is_trash_view()
+                    && ((!explorer.is_trash_view()
+                        && !super::portable_devices::is_portable_path(path))
                         || (explorer.pane_visible
                             && !explorer.has_background_operation()
                             && explorer.directory_load_task.is_none()))
@@ -211,6 +189,28 @@ async fn watch_events(
                     }
                     _ = debounce => break 'debounce,
                 }
+            }
+        }
+
+        if super::portable_devices::is_portable_path(watched_path) {
+            // A notification often arrives before the command's own reload.
+            // Don't replace the in-flight selection or inline rename.
+            loop {
+                let Ok(Some(busy)) = this.update(cx, |view, _| {
+                    watches_current_path(view, watched_path, generation).then(|| {
+                        view.has_active_mutating_operation()
+                            || view.directory_load_task.is_some()
+                            || view.active_rename.is_some()
+                    })
+                }) else {
+                    return;
+                };
+                if !busy {
+                    break;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
             }
         }
 

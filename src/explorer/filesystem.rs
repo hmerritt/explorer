@@ -474,6 +474,9 @@ fn path_components_match(left: Component<'_>, right: Component<'_>) -> bool {
 }
 
 pub(super) fn path_is_remote_drive(path: &Path) -> bool {
+    if super::portable_devices::is_portable_path(path) {
+        return false;
+    }
     if super::remote_fs::is_remote(path) {
         return true;
     }
@@ -2762,6 +2765,7 @@ pub(super) fn extract_archive_entries_to_directory(
         verified_bytes: 0,
         work_total_bytes: archive_size,
         work_completed_bytes: 0,
+        items_only: false,
         total_files: entries.len(),
         completed_files: 0,
         current_item: None,
@@ -3034,6 +3038,8 @@ pub(super) struct FileOperationProgress {
     pub(super) verified_bytes: u64,
     pub(super) work_total_bytes: u64,
     pub(super) work_completed_bytes: u64,
+    // MTP transfers have no reliable total byte count without walking the phone.
+    pub(super) items_only: bool,
     pub(super) total_files: usize,
     pub(super) completed_files: usize,
     pub(super) current_item: Option<PathBuf>,
@@ -3089,6 +3095,10 @@ impl FileOperationProgress {
     pub(super) fn percent(&self) -> Option<f32> {
         if self.phase == FileOperationPhase::Finished {
             return Some(1.0);
+        }
+        if self.items_only {
+            return (self.total_files > 0)
+                .then(|| self.completed_files as f32 / self.total_files as f32);
         }
         (self.work_total_bytes > 0).then(|| {
             (self.work_completed_bytes as f64 / self.work_total_bytes as f64).clamp(0.0, 0.99)
@@ -3182,6 +3192,7 @@ impl FileOperationJob {
             verified_bytes: 0,
             work_total_bytes: self.stats.total_bytes,
             work_completed_bytes: 0,
+            items_only: false,
             total_files: self.stats.total_files,
             completed_files: 0,
             current_item: None,
@@ -4591,6 +4602,7 @@ fn run_parallel_file_task(
         verified_bytes: 0,
         work_total_bytes: 0,
         work_completed_bytes: 0,
+        items_only: false,
         total_files: 0,
         completed_files: 0,
         current_item: Some(source.clone()),
@@ -7059,8 +7071,15 @@ fn test_replace_destination_error(destination: &Path) -> Option<std::io::Error> 
         .then(|| std::io::Error::other("test replace destination failure"))
 }
 
-#[cfg(windows)]
 pub(super) fn path_volume_key(path: &Path) -> Option<String> {
+    if super::portable_devices::is_portable_path(path) {
+        return super::portable_devices::volume_key(path);
+    }
+    native_volume_key(path)
+}
+
+#[cfg(windows)]
+fn native_volume_key(path: &Path) -> Option<String> {
     #[cfg(test)]
     if let Some(key) = test_path_volume_key(path) {
         return key;
@@ -7087,7 +7106,7 @@ pub(super) fn path_volume_key(path: &Path) -> Option<String> {
 }
 
 #[cfg(unix)]
-pub(super) fn path_volume_key(path: &Path) -> Option<String> {
+fn native_volume_key(path: &Path) -> Option<String> {
     #[cfg(test)]
     if let Some(key) = test_path_volume_key(path) {
         return key;
@@ -7099,7 +7118,7 @@ pub(super) fn path_volume_key(path: &Path) -> Option<String> {
 }
 
 #[cfg(not(any(windows, unix)))]
-pub(super) fn path_volume_key(path: &Path) -> Option<String> {
+fn native_volume_key(path: &Path) -> Option<String> {
     #[cfg(test)]
     if let Some(key) = test_path_volume_key(path) {
         return key;
@@ -9175,6 +9194,7 @@ mod tests {
             verified_bytes: 0,
             work_total_bytes: metadata.len(),
             work_completed_bytes: metadata.len(),
+            items_only: false,
             total_files: 1,
             completed_files: 0,
             current_item: Some(source.clone()),
@@ -9216,6 +9236,7 @@ mod tests {
             verified_bytes: 0,
             work_total_bytes: metadata.len(),
             work_completed_bytes: metadata.len(),
+            items_only: false,
             total_files: 1,
             completed_files: 0,
             current_item: Some(source.clone()),

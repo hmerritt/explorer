@@ -4,15 +4,20 @@ use std::{
     path::{Path, PathBuf},
     pin::Pin,
     sync::{
-        Mutex, OnceLock,
-        atomic::{AtomicU64, Ordering},
+        Arc, Condvar, Mutex, MutexGuard, OnceLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::SystemTime,
 };
 
 use bytes::Bytes;
 use chrono::{TimeZone, Utc};
-use futures::{Stream, executor::block_on, stream};
+use futures::{
+    Stream,
+    channel::{mpsc, oneshot},
+    executor::block_on,
+    stream,
+};
 use mtp_rs::mtp::{
     ByteRange, Capabilities, MtpDevice, MtpDeviceInfo, NewObjectInfo, ObjectHandle, StorageId,
 };
@@ -111,8 +116,91 @@ struct PortableDeviceState {
     generation: u64,
     discovered: HashMap<u64, MtpDeviceInfo>,
     sessions: HashMap<u64, DeviceSession>,
+    queues: HashMap<u64, Arc<DeviceQueue>>,
+    workers: HashMap<(u64, Priority), std::sync::mpsc::Sender<DeviceJob>>,
+    events: HashMap<u64, EventListener>,
     nodes: HashMap<PathBuf, PortableNode>,
     errors: HashMap<u64, String>,
+}
+
+// WPD serializes requests after submission. Arbitrate before submitting, and
+// release the turn at each object boundary, never across a recursive copy.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+enum Priority {
+    Interactive,
+    Transfer,
+    Background,
+}
+
+#[derive(Default)]
+struct Pending {
+    busy: bool,
+    waiting: [usize; 3],
+    consecutive_interactive: usize,
+}
+
+#[derive(Default)]
+struct DeviceQueue {
+    pending: Mutex<Pending>,
+    ready: Condvar,
+}
+
+struct Turn(Arc<DeviceQueue>);
+
+impl DeviceQueue {
+    fn acquire(self: &Arc<Self>, priority: Priority) -> Turn {
+        const MAX_INTERACTIVE_BURST: usize = 8;
+        let index = priority as usize;
+        let transfer = Priority::Transfer as usize;
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        pending.waiting[index] += 1;
+        loop {
+            // Even continuous navigation must occasionally let a copy advance.
+            let next = if pending.consecutive_interactive >= MAX_INTERACTIVE_BURST
+                && pending.waiting[transfer] > 0
+            {
+                transfer
+            } else {
+                pending.waiting.iter().position(|n| *n > 0).unwrap()
+            };
+            if !pending.busy && next == index {
+                break;
+            }
+            pending = self.ready.wait(pending).unwrap_or_else(|e| e.into_inner());
+        }
+        pending.busy = true;
+        pending.waiting[index] -= 1;
+        pending.consecutive_interactive =
+            if priority == Priority::Interactive && pending.waiting[transfer] > 0 {
+                pending.consecutive_interactive + 1
+            } else {
+                0
+            };
+        Turn(self.clone())
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        self.0
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .busy = false;
+        self.0.ready.notify_all();
+    }
+}
+
+struct EventListener {
+    _stop: oneshot::Sender<()>,
+    subscribers: Vec<mpsc::Sender<Vec<PathBuf>>>,
+}
+
+fn state_lock() -> MutexGuard<'static, PortableDeviceState> {
+    service()
+        .state
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
 }
 
 fn service() -> &'static PortableDeviceService {
@@ -121,13 +209,12 @@ fn service() -> &'static PortableDeviceService {
 }
 
 #[cfg(target_os = "windows")]
-pub(super) fn virtual_root() -> PathBuf {
-    PathBuf::from(r"\\explorer.portable\devices")
-}
-
+const VIRTUAL_ROOT: &str = r"\\explorer.portable\devices";
 #[cfg(not(target_os = "windows"))]
+const VIRTUAL_ROOT: &str = "/__explorer_portable__/devices";
+
 pub(super) fn virtual_root() -> PathBuf {
-    PathBuf::from("/__explorer_portable__/devices")
+    PathBuf::from(VIRTUAL_ROOT)
 }
 
 fn device_root(location_id: u64) -> PathBuf {
@@ -180,7 +267,7 @@ fn device_label(info: &MtpDeviceInfo) -> String {
 }
 
 pub(super) fn is_portable_path(path: &Path) -> bool {
-    path.starts_with(virtual_root())
+    path.starts_with(VIRTUAL_ROOT)
 }
 
 pub(super) fn portable_device_roots() -> Vec<PortableDeviceRoot> {
@@ -203,13 +290,34 @@ fn apply_device_discovery(devices: Vec<MtpDeviceInfo>) -> Vec<PortableDeviceRoot
         .state
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    let present = devices.iter().map(stable_device_id).collect::<HashSet<_>>();
-    state.discovered.retain(|id, _| present.contains(id));
-    state.sessions.retain(|id, _| present.contains(id));
-    state.errors.retain(|id, _| present.contains(id));
-    state
-        .nodes
-        .retain(|_, node| present.contains(&node.device_location_id));
+    let present: HashMap<_, _> = devices
+        .iter()
+        .map(|d| (stable_device_id(d), d.location_id))
+        .collect();
+    let removed: HashSet<_> = state
+        .discovered
+        .iter()
+        .filter(|(id, info)| present.get(id) != Some(&info.location_id))
+        .map(|(&id, _)| id)
+        .collect();
+    // Dropping the last WPD handle can join a COM thread. Never do that
+    // while UI metadata lookups are waiting for this lock.
+    let mut retired = Vec::new();
+    for id in &removed {
+        state.discovered.remove(id);
+        state.queues.remove(id);
+        state.workers.retain(|(device, _), _| device != id);
+        state.events.remove(id);
+        state.errors.remove(id);
+        if let Some(session) = state.sessions.remove(id) {
+            retired.push(session);
+        }
+    }
+    if !removed.is_empty() {
+        state
+            .nodes
+            .retain(|_, node| !removed.contains(&node.device_location_id));
+    }
 
     for device in devices {
         let device_id = stable_device_id(&device);
@@ -241,6 +349,8 @@ fn apply_device_discovery(devices: Vec<MtpDeviceInfo>) -> Vec<PortableDeviceRoot
             unavailable_reason: state.errors.get(device_id).cloned(),
         })
         .collect::<Vec<_>>();
+    drop(state);
+    drop(retired);
     roots.sort_by(|left, right| {
         left.label
             .to_ascii_lowercase()
@@ -251,13 +361,10 @@ fn apply_device_discovery(devices: Vec<MtpDeviceInfo>) -> Vec<PortableDeviceRoot
 }
 
 fn node(path: &Path) -> Option<PortableNode> {
-    service()
-        .state
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .nodes
-        .get(path)
-        .cloned()
+    if !is_portable_path(path) {
+        return None;
+    }
+    state_lock().nodes.get(path).cloned()
 }
 
 fn device_open_target(serial_number: Option<&str>, location_id: u64) -> DeviceOpenTarget {
@@ -277,13 +384,57 @@ fn device_open_target(serial_number: Option<&str>, location_id: u64) -> DeviceOp
     }
 }
 
-fn device_session(device_id: u64) -> Result<DeviceSession, String> {
+fn device_request(
+    current: &PortableNode,
+    priority: Priority,
+) -> Result<(DeviceSession, Turn), String> {
+    let device_id = current.device_location_id;
+    let queue = {
+        let mut state = state_lock();
+        if !state.discovered.contains_key(&device_id) {
+            return Err("This portable device is no longer connected.".into());
+        }
+        state.queues.entry(device_id).or_default().clone()
+    };
+    let turn = queue.acquire(priority);
+    let session = device_session(device_id, &queue)?;
+    validate_node_session(current, &session)?;
+    Ok((session, turn))
+}
+
+fn check_connection(
+    state: &PortableDeviceState,
+    device_id: u64,
+    queue: &Arc<DeviceQueue>,
+) -> Result<(), String> {
+    if state
+        .queues
+        .get(&device_id)
+        .is_some_and(|q| Arc::ptr_eq(q, queue))
+    {
+        Ok(())
+    } else {
+        Err("The portable device was disconnected. Reopen it from Drives.".into())
+    }
+}
+
+fn current_state(
+    device_id: u64,
+    turn: &Turn,
+) -> Result<MutexGuard<'static, PortableDeviceState>, String> {
+    let state = state_lock();
+    check_connection(&state, device_id, &turn.0)?;
+    Ok(state)
+}
+
+fn device_session(device_id: u64, queue: &Arc<DeviceQueue>) -> Result<DeviceSession, String> {
     let device_info;
     {
         let state = service()
             .state
             .lock()
             .unwrap_or_else(|error| error.into_inner());
+        check_connection(&state, device_id, queue)?;
         if let Some(session) = state.sessions.get(&device_id) {
             return Ok(session.clone());
         }
@@ -308,6 +459,7 @@ fn device_session(device_id: u64) -> Result<DeviceSession, String> {
         .state
         .lock()
         .unwrap_or_else(|error| error.into_inner());
+    check_connection(&state, device_id, queue)?;
     match opened {
         Ok(device) => {
             state.generation = state.generation.wrapping_add(1).max(1);
@@ -336,21 +488,141 @@ fn validate_node_session(node: &PortableNode, session: &DeviceSession) -> Result
     Ok(())
 }
 
+type DeviceJob = Box<dyn FnOnce() + Send>;
+
+// Bound blocking work to one worker per active class on each device.
+// A transfer or a background refresh must never sit ahead of navigation
+// in the same FIFO. DeviceQueue chooses between them at each MTP call.
+fn worker_for(
+    path: &Path,
+    priority: Priority,
+) -> Result<std::sync::mpsc::Sender<DeviceJob>, String> {
+    let mut state = state_lock();
+    let id = state
+        .nodes
+        .get(path)
+        .ok_or("Portable device is no longer connected.")?
+        .device_location_id;
+    if let Some(worker) = state.workers.get(&(id, priority)) {
+        return Ok(worker.clone());
+    }
+    let (tx, rx) = std::sync::mpsc::channel::<DeviceJob>();
+    std::thread::Builder::new()
+        .name(format!("mtp-{priority:?}"))
+        .spawn(move || {
+            for job in rx {
+                job();
+            }
+        })
+        .map_err(|err| err.to_string())?;
+    state.workers.insert((id, priority), tx.clone());
+    Ok(tx)
+}
+
+pub(super) async fn run_command<T: Send + 'static>(
+    path: &Path,
+    action: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    run_work(path, Priority::Interactive, action).await
+}
+
+pub(super) async fn transfer_item(
+    source: PathBuf,
+    destination: PathBuf,
+    move_source: bool,
+    cancel: Arc<AtomicBool>,
+) -> Result<PathBuf, String> {
+    let device = if is_portable_path(&source) {
+        &source
+    } else {
+        &destination
+    }
+    .clone();
+    run_work(&device, Priority::Transfer, move || {
+        copy_item(&source, &destination, move_source, &cancel, &mut Vec::new())
+    })
+    .await
+}
+
+// Every thumbnail must send a completion, even when a phone disappears
+// between dispatch and execution. A missing node will fail without device I/O.
+pub(super) fn dispatch_thumbnail(path: &Path, job: impl FnOnce() + Send + 'static) {
+    match worker_for(path, Priority::Background) {
+        Ok(worker) => {
+            if let Err(error) = worker.send(Box::new(job)) {
+                (error.0)();
+            }
+        }
+        Err(_) => job(),
+    }
+}
+
+async fn run_work<T: Send + 'static>(
+    path: &Path,
+    priority: Priority,
+    action: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    let worker = worker_for(path, priority)?;
+    let (tx, rx) = oneshot::channel();
+    worker
+        .send(Box::new(move || {
+            if !tx.is_canceled() {
+                let _ = tx.send(action());
+            }
+        }))
+        .map_err(|_| "Portable device worker stopped.")?;
+    rx.await.map_err(|_| "Portable device worker stopped.")?
+}
+
+pub(super) async fn list_for_view(path: &Path, automatic: bool) -> io::Result<Vec<FileEntry>> {
+    struct CancelOnDrop(mtp_rs::CancelToken);
+    impl Drop for CancelOnDrop {
+        fn drop(&mut self) {
+            self.0.cancel();
+        }
+    }
+    let cancel = CancelOnDrop(mtp_rs::CancelToken::new());
+    let token = cancel.0.clone();
+    let directory = path.to_owned();
+    let priority = if automatic {
+        Priority::Background
+    } else {
+        Priority::Interactive
+    };
+    run_work(path, priority, move || {
+        list_objects(&directory, priority, Some(&token)).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(io::Error::other)
+}
+
 pub(super) fn list_dir(path: &Path) -> io::Result<Vec<FileEntry>> {
+    list_with_priority(path, Priority::Interactive)
+}
+
+fn list_with_priority(path: &Path, priority: Priority) -> io::Result<Vec<FileEntry>> {
+    list_objects(path, priority, None)
+}
+
+fn list_objects(
+    path: &Path,
+    priority: Priority,
+    cancel: Option<&mtp_rs::CancelToken>,
+) -> io::Result<Vec<FileEntry>> {
     let current = node(path)
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "portable location not found"))?;
-    let session = device_session(current.device_location_id).map_err(io::Error::other)?;
-    validate_node_session(&current, &session).map_err(io::Error::other)?;
+    let (session, turn) = device_request(&current, priority).map_err(io::Error::other)?;
 
+    if cancel.is_some_and(mtp_rs::CancelToken::is_cancelled) {
+        return Err(io::Error::from(io::ErrorKind::Interrupted));
+    }
     if current.storage_id.is_none() {
         let storages = block_on(session.device.storages())
             .map_err(|error| io::Error::other(guidance_for_error(&error)))?;
         let device_caps = session.device.capabilities();
         let mut entries = Vec::with_capacity(storages.len());
-        let mut state = service()
-            .state
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let mut state =
+            current_state(current.device_location_id, &turn).map_err(io::Error::other)?;
         for storage in storages {
             let info = storage.info();
             let name = if info.description.trim().is_empty() {
@@ -386,22 +658,19 @@ pub(super) fn list_dir(path: &Path) -> io::Result<Vec<FileEntry>> {
     let storage_id = current.storage_id.expect("checked above");
     let storage = block_on(session.device.storage(storage_id))
         .map_err(|error| io::Error::other(guidance_for_error(&error)))?;
-    let objects = block_on(storage.list_objects(current.object_handle))
+    let objects = block_on(storage.list_objects_with_cancel(current.object_handle, cancel))
         .map_err(|error| io::Error::other(guidance_for_error(&error)))?;
     let device_caps = session.device.capabilities();
     let writable = storage.info().is_writable;
     let mut entries = Vec::with_capacity(objects.len());
-    let mut state = service()
-        .state
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
+    let mut nodes = Vec::with_capacity(128);
     for object in objects {
         let child_path = object_path(path, object.handle, &object.filename);
         let mut labels = current.labels.clone();
         labels.push(object.filename.clone());
         let is_directory = object.is_folder();
         let modified = object.modified.and_then(mtp_datetime_to_system_time);
-        state.nodes.insert(
+        nodes.push((
             child_path.clone(),
             PortableNode {
                 device_location_id: current.device_location_id,
@@ -414,7 +683,13 @@ pub(super) fn list_dir(path: &Path) -> io::Result<Vec<FileEntry>> {
                 modified,
                 capabilities: LocationCapabilities::from_mtp(*device_caps, writable),
             },
-        );
+        ));
+        if nodes.len() == 128 {
+            current_state(current.device_location_id, &turn)
+                .map_err(io::Error::other)?
+                .nodes
+                .extend(nodes.drain(..));
+        }
         entries.push(FileEntry::from_provider(
             child_path,
             object.filename,
@@ -423,6 +698,10 @@ pub(super) fn list_dir(path: &Path) -> io::Result<Vec<FileEntry>> {
             modified,
         ));
     }
+    current_state(current.device_location_id, &turn)
+        .map_err(io::Error::other)?
+        .nodes
+        .extend(nodes);
     Ok(entries)
 }
 
@@ -437,6 +716,14 @@ fn mtp_datetime_to_system_time(value: mtp_rs::mtp::DateTime) -> Option<SystemTim
     )
     .single()
     .map(Into::into)
+}
+
+pub(super) fn volume_key(path: &Path) -> Option<String> {
+    let item = node(path)?;
+    Some(format!(
+        "mtp:{}:{}:{}",
+        item.device_location_id, item.generation, item.storage_id?.0
+    ))
 }
 
 pub(super) fn exists(path: &Path) -> bool {
@@ -504,22 +791,6 @@ pub(super) fn breadcrumb_segments(path: &Path) -> Option<Vec<(String, PathBuf)>>
 
 pub(super) fn path_for_display_address(address: &str) -> Option<PathBuf> {
     let normalized = address.replace('/', r"\");
-    let cached = service()
-        .state
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .nodes
-        .iter()
-        .find_map(|(path, node)| {
-            node.labels
-                .join(r"\")
-                .eq_ignore_ascii_case(&normalized)
-                .then(|| path.clone())
-        });
-    if cached.is_some() {
-        return cached;
-    }
-
     let components = normalized
         .split('\\')
         .filter(|component| !component.is_empty())
@@ -527,11 +798,19 @@ pub(super) fn path_for_display_address(address: &str) -> Option<PathBuf> {
     if components.len() < 2 || !components[0].eq_ignore_ascii_case("This PC") {
         return None;
     }
-    let roots = portable_device_roots();
-    let mut current = roots
-        .into_iter()
-        .find(|root| root.label.eq_ignore_ascii_case(components[1]))?
-        .path;
+    // Avoid formatting every cached path under the lock shared with rendering.
+    // Walk current listings so a rename cannot resolve to a stale object.
+    let known = state_lock().discovered.iter().find_map(|(&id, info)| {
+        device_label(info)
+            .eq_ignore_ascii_case(components[1])
+            .then(|| device_root(id))
+    });
+    let mut current = known.or_else(|| {
+        portable_device_roots()
+            .into_iter()
+            .find(|root| root.label.eq_ignore_ascii_case(components[1]))
+            .map(|root| root.path)
+    })?;
     for component in components.into_iter().skip(2) {
         current = list_dir(&current)
             .ok()?
@@ -543,6 +822,14 @@ pub(super) fn path_for_display_address(address: &str) -> Option<PathBuf> {
 }
 
 pub(super) fn create_folder(parent: &Path, name: &str) -> Result<PathBuf, String> {
+    create_folder_with_priority(parent, name, Priority::Interactive)
+}
+
+fn create_folder_with_priority(
+    parent: &Path,
+    name: &str,
+    priority: Priority,
+) -> Result<PathBuf, String> {
     let current = node(parent).ok_or_else(|| "Portable location not found.".to_owned())?;
     let storage_id = current
         .storage_id
@@ -550,8 +837,7 @@ pub(super) fn create_folder(parent: &Path, name: &str) -> Result<PathBuf, String
     if !current.capabilities.can_create_folder {
         return Err("This device does not support creating folders here.".to_owned());
     }
-    let session = device_session(current.device_location_id)?;
-    validate_node_session(&current, &session)?;
+    let (session, turn) = device_request(&current, priority)?;
     let storage =
         block_on(session.device.storage(storage_id)).map_err(|error| guidance_for_error(&error))?;
     let handle = block_on(storage.create_folder(current.object_handle, name))
@@ -559,10 +845,7 @@ pub(super) fn create_folder(parent: &Path, name: &str) -> Result<PathBuf, String
     let path = object_path(parent, handle, name);
     let mut labels = current.labels;
     labels.push(name.to_owned());
-    service()
-        .state
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
+    current_state(current.device_location_id, &turn)?
         .nodes
         .insert(
             path.clone(),
@@ -604,7 +887,7 @@ fn upload_local_file(parent: &Path, name: &str, source: &Path) -> Result<PathBuf
             Err(error) => Some((Err(error), file)),
         }
     });
-    upload_stream(parent, name, size, Box::pin(input))
+    upload_with_priority(parent, name, size, Box::pin(input), Priority::Transfer)
 }
 
 fn upload_stream(
@@ -613,6 +896,16 @@ fn upload_stream(
     size: u64,
     input: Pin<Box<dyn Stream<Item = Result<Bytes, io::Error>> + Send>>,
 ) -> Result<PathBuf, String> {
+    upload_with_priority(parent, name, size, input, Priority::Interactive)
+}
+
+fn upload_with_priority(
+    parent: &Path,
+    name: &str,
+    size: u64,
+    input: Pin<Box<dyn Stream<Item = Result<Bytes, io::Error>> + Send>>,
+    priority: Priority,
+) -> Result<PathBuf, String> {
     let current = node(parent).ok_or_else(|| "Portable location not found.".to_owned())?;
     let storage_id = current
         .storage_id
@@ -620,8 +913,7 @@ fn upload_stream(
     if !current.capabilities.can_upload {
         return Err("This device does not support writing files here.".to_owned());
     }
-    let session = device_session(current.device_location_id)?;
-    validate_node_session(&current, &session)?;
+    let (session, turn) = device_request(&current, priority)?;
     let storage =
         block_on(session.device.storage(storage_id)).map_err(|error| guidance_for_error(&error))?;
     let handle = match block_on(storage.upload(
@@ -651,10 +943,7 @@ fn upload_stream(
     let path = object_path(parent, handle, name);
     let mut labels = current.labels.clone();
     labels.push(name.to_owned());
-    service()
-        .state
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
+    current_state(current.device_location_id, &turn)?
         .nodes
         .insert(
             path.clone(),
@@ -673,7 +962,7 @@ fn upload_stream(
     Ok(path)
 }
 
-pub(super) fn rename(path: &Path, new_name: &str) -> Result<(), String> {
+pub(super) fn rename(path: &Path, new_name: &str) -> Result<PathBuf, String> {
     let current = node(path).ok_or_else(|| "Portable location not found.".to_owned())?;
     if !current.capabilities.can_rename {
         return Err("This device does not support renaming this item.".to_owned());
@@ -684,11 +973,19 @@ pub(super) fn rename(path: &Path, new_name: &str) -> Result<(), String> {
     let handle = current
         .object_handle
         .ok_or_else(|| "This item cannot be renamed.".to_owned())?;
-    let session = device_session(current.device_location_id)?;
-    validate_node_session(&current, &session)?;
+    let (session, turn) = device_request(&current, Priority::Interactive)?;
     let storage =
         block_on(session.device.storage(storage_id)).map_err(|error| guidance_for_error(&error))?;
-    block_on(storage.rename(handle, new_name)).map_err(|error| guidance_for_error(&error))
+    let parent = path.parent().ok_or("Missing portable parent.")?;
+    block_on(storage.rename(handle, new_name)).map_err(|error| guidance_for_error(&error))?;
+    let renamed = object_path(parent, handle, new_name);
+    let mut state = current_state(current.device_location_id, &turn)?;
+    let mut updated = current;
+    updated.labels.pop();
+    updated.labels.push(new_name.to_owned());
+    state.nodes.remove(path);
+    state.nodes.insert(renamed.clone(), updated);
+    Ok(renamed)
 }
 
 pub(super) fn delete(path: &Path) -> Result<(), String> {
@@ -702,15 +999,11 @@ pub(super) fn delete(path: &Path) -> Result<(), String> {
     let handle = current
         .object_handle
         .ok_or_else(|| "This item cannot be deleted.".to_owned())?;
-    let session = device_session(current.device_location_id)?;
-    validate_node_session(&current, &session)?;
+    let (session, turn) = device_request(&current, Priority::Interactive)?;
     let storage =
         block_on(session.device.storage(storage_id)).map_err(|error| guidance_for_error(&error))?;
     block_on(storage.delete(handle)).map_err(|error| guidance_for_error(&error))?;
-    service()
-        .state
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
+    current_state(current.device_location_id, &turn)?
         .nodes
         .remove(path);
     Ok(())
@@ -725,14 +1018,13 @@ pub(super) fn download(path: &Path) -> Result<Vec<u8>, String> {
     let handle = current
         .object_handle
         .ok_or_else(|| "Choose a file to open.".to_owned())?;
-    let session = device_session(current.device_location_id)?;
-    validate_node_session(&current, &session)?;
+    let (session, _turn) = device_request(&current, Priority::Interactive)?;
     let storage =
         block_on(session.device.storage(storage_id)).map_err(|error| guidance_for_error(&error))?;
     block_on(storage.download_to_vec(handle)).map_err(|error| guidance_for_error(&error))
 }
 
-fn download_to_path(path: &Path, target: &Path) -> Result<(), String> {
+fn download_to_path(path: &Path, target: &Path, priority: Priority) -> Result<(), String> {
     let current = node(path).ok_or_else(|| "Portable location not found.".to_owned())?;
     let storage_id = current
         .storage_id
@@ -740,24 +1032,48 @@ fn download_to_path(path: &Path, target: &Path) -> Result<(), String> {
     let handle = current
         .object_handle
         .ok_or_else(|| "Choose a file to copy.".to_owned())?;
-    let session = device_session(current.device_location_id)?;
-    validate_node_session(&current, &session)?;
+    let (session, mut turn) = device_request(&current, priority)?;
     let storage =
         block_on(session.device.storage(storage_id)).map_err(|error| guidance_for_error(&error))?;
-    let mut output = std::fs::File::create(target)
+    let mut output = std::fs::File::create_new(target)
         .map_err(|error| format!("Could not create {}: {error}", target.display()))?;
     let result = block_on(async {
-        let mut download = storage
-            .download(handle, ByteRange::Full)
-            .await
-            .map_err(|error| guidance_for_error(&error))?;
-        let expected = download.size();
-        while let Some(chunk) = download.next_chunk().await {
-            let chunk = chunk.map_err(|error| guidance_for_error(&error))?;
+        let mut write = |data: &[u8]| {
             output
-                .write_all(&chunk)
-                .map_err(|error| format!("Could not write {}: {error}", target.display()))?;
-        }
+                .write_all(data)
+                .map_err(|e| format!("Could not write {}: {e}", target.display()))
+        };
+        // Forward-only WPD streams may re-read the entire prefix on each seek.
+        // Use bounded reads only for providers with native partial reads.
+        let expected = if !cfg!(windows)
+            && current.capabilities.supports_partial_download
+            && current.size.is_some_and(|size| size > 8 * 1024 * 1024)
+        {
+            let mut download = storage
+                .download_windowed_default(handle)
+                .await
+                .map_err(|error| guidance_for_error(&error))?;
+            while let Some(chunk) = download.next_window().await {
+                write(&chunk.map_err(|error| guidance_for_error(&error))?)?;
+                if download.offset() < download.size() {
+                    let queue = turn.0.clone();
+                    drop(turn);
+                    turn = queue.acquire(priority);
+                    check_connection(&state_lock(), current.device_location_id, &turn.0)?;
+                }
+            }
+            download.size()
+        } else {
+            let mut download = storage
+                .download(handle, ByteRange::Full)
+                .await
+                .map_err(|error| guidance_for_error(&error))?;
+            while let Some(chunk) = download.next_chunk().await {
+                write(&chunk.map_err(|error| guidance_for_error(&error))?)?;
+            }
+            download.size()
+        };
+        check_connection(&state_lock(), current.device_location_id, &turn.0)?;
         output
             .flush()
             .map_err(|error| format!("Could not write {}: {error}", target.display()))?;
@@ -771,6 +1087,7 @@ fn download_to_path(path: &Path, target: &Path) -> Result<(), String> {
         }
         Ok::<(), String>(())
     });
+    drop(output);
     if let Err(error) = result {
         let _ = std::fs::remove_file(target);
         return Err(error);
@@ -778,71 +1095,91 @@ fn download_to_path(path: &Path, target: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Performs a transfer when either endpoint is a portable location. A `None`
-/// result means the existing native-filesystem pipeline should handle it.
-pub(super) fn transfer_paths(
-    sources: &[PathBuf],
-    destination: &Path,
-    move_sources: bool,
-) -> Option<Result<Vec<PathBuf>, String>> {
-    let uses_portable =
-        is_portable_path(destination) || sources.iter().any(|source| is_portable_path(source));
-    if !uses_portable {
-        return None;
-    }
-    Some((|| {
-        if sources.is_empty() {
-            return Err("No items were selected.".to_owned());
-        }
-        if !is_dir(destination) && is_portable_path(destination) {
-            return Err("The portable-device destination is not a folder.".to_owned());
-        }
-        let mut completed = Vec::new();
-        for source in sources {
-            let copied = copy_item(source, destination, move_sources)?;
-            completed.push(copied);
-        }
-        Ok(completed)
-    })())
+// Local move cleanup must never recursively delete a file that appeared
+// during the copy. Record only the items actually copied, in postorder.
+struct CopiedItem {
+    path: PathBuf,
+    directory: bool,
+    size: u64,
+    modified: Option<SystemTime>,
 }
 
-fn copy_item(source: &Path, destination: &Path, move_source: bool) -> Result<PathBuf, String> {
+fn copy_item(
+    source: &Path,
+    destination: &Path,
+    move_source: bool,
+    cancel: &AtomicBool,
+    copied_items: &mut Vec<CopiedItem>,
+) -> Result<PathBuf, String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Transfer cancelled.".into());
+    }
+    if destination.starts_with(source) {
+        return Err("Cannot copy a folder into itself.".into());
+    }
     let name = item_name(source)?;
+    if name.contains(['/', '\\'])
+        || !matches!(
+            Path::new(&name).components().next(),
+            Some(std::path::Component::Normal(_))
+        )
+    {
+        return Err("Invalid item name from device.".into());
+    }
     if destination_child(destination, &name)?.is_some() {
         return Err(format!(
             "An item named {name} already exists in the destination."
         ));
     }
 
-    if let Some(result) = native_portable_transfer(source, destination, move_source) {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Transfer cancelled.".into());
+    }
+    if let Some(result) = native_portable_transfer(source, destination, move_source, cancel) {
         return result;
     }
 
-    let source_is_dir = if is_portable_path(source) {
-        is_dir(source)
+    let local = if is_portable_path(source) {
+        None
     } else {
-        source.is_dir()
+        let meta = std::fs::symlink_metadata(source)
+            .map_err(|error| format!("Could not inspect {}: {error}", source.display()))?;
+        if !meta.is_file() && !meta.is_dir() {
+            return Err(format!(
+                "Cannot transfer link or special item {}.",
+                source.display()
+            ));
+        }
+        Some(meta)
     };
+    let source_is_dir = local
+        .as_ref()
+        .map_or_else(|| is_dir(source), std::fs::Metadata::is_dir);
     let copied = if source_is_dir {
         let folder = create_destination_folder(destination, &name)?;
         let children = if is_portable_path(source) {
-            list_dir(source).map_err(|error| error.to_string())?
+            list_with_priority(source, Priority::Transfer).map_err(|error| error.to_string())?
         } else {
             std::fs::read_dir(source)
                 .map_err(|error| format!("Could not read {}: {error}", source.display()))?
-                .filter_map(Result::ok)
-                .filter_map(|entry| FileEntry::from_path(entry.path()))
-                .collect()
+                .map(|entry| {
+                    let path = entry
+                        .map_err(|e| format!("Could not enumerate {}: {e}", source.display()))?
+                        .path();
+                    FileEntry::from_path(path.clone())
+                        .ok_or_else(|| format!("Could not inspect {}.", path.display()))
+                })
+                .collect::<Result<Vec<_>, String>>()?
         };
         for child in children {
-            copy_item(&child.path, &folder, false)?;
+            copy_item(&child.path, &folder, false, cancel, copied_items)?;
         }
         folder
     } else if is_portable_path(destination) {
         if is_portable_path(source) {
             let temporary = transfer_temporary_path(&name);
-            let result = download_to_path(source, &temporary)
-                .and_then(|_| upload_local_file(destination, &name, &temporary));
+            download_to_path(source, &temporary, Priority::Transfer)?;
+            let result = upload_local_file(destination, &name, &temporary);
             let _ = std::fs::remove_file(&temporary);
             result?
         } else {
@@ -851,16 +1188,32 @@ fn copy_item(source: &Path, destination: &Path, move_source: bool) -> Result<Pat
     } else {
         let target = destination.join(&name);
         if is_portable_path(source) {
-            download_to_path(source, &target)?;
+            download_to_path(source, &target, Priority::Transfer)?;
         } else {
-            std::fs::copy(source, &target)
-                .map_err(|error| format!("Could not copy {}: {error}", source.display()))?;
+            let mut input = std::fs::File::open(source).map_err(|e| e.to_string())?;
+            let mut output = std::fs::File::create_new(&target).map_err(|e| e.to_string())?;
+            io::copy(&mut input, &mut output).map_err(|e| e.to_string())?;
         }
         target
     };
 
+    if let Some(meta) = local {
+        copied_items.push(CopiedItem {
+            path: source.to_owned(),
+            directory: meta.is_dir(),
+            size: meta.len(),
+            modified: meta.modified().ok(),
+        });
+    }
     if move_source {
-        delete_transfer_source(source)?;
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Transfer cancelled. The copy completed and the source was kept.".into());
+        }
+        if is_portable_path(source) {
+            delete(source)?;
+        } else {
+            remove_copied_items(copied_items)?;
+        }
     }
     Ok(copied)
 }
@@ -879,7 +1232,7 @@ fn item_name(path: &Path) -> Result<String, String> {
 
 fn destination_child(destination: &Path, name: &str) -> Result<Option<PathBuf>, String> {
     if is_portable_path(destination) {
-        return list_dir(destination)
+        return list_with_priority(destination, Priority::Transfer)
             .map_err(|error| error.to_string())
             .map(|entries| {
                 entries
@@ -894,7 +1247,7 @@ fn destination_child(destination: &Path, name: &str) -> Result<Option<PathBuf>, 
 
 fn create_destination_folder(destination: &Path, name: &str) -> Result<PathBuf, String> {
     if is_portable_path(destination) {
-        create_folder(destination, name)
+        create_folder_with_priority(destination, name, Priority::Transfer)
     } else {
         let path = destination.join(name);
         std::fs::create_dir(&path)
@@ -903,22 +1256,35 @@ fn create_destination_folder(destination: &Path, name: &str) -> Result<PathBuf, 
     }
 }
 
-fn delete_transfer_source(source: &Path) -> Result<(), String> {
-    if is_portable_path(source) {
-        delete(source)
-    } else if source.is_dir() {
-        std::fs::remove_dir_all(source)
-            .map_err(|error| format!("Could not delete {}: {error}", source.display()))
-    } else {
-        std::fs::remove_file(source)
-            .map_err(|error| format!("Could not delete {}: {error}", source.display()))
+fn remove_copied_items(items: &[CopiedItem]) -> Result<(), String> {
+    for item in items {
+        let meta = std::fs::symlink_metadata(&item.path).map_err(|e| e.to_string())?;
+        if meta.is_dir() != item.directory
+            || meta.modified().ok() != item.modified
+            || (!item.directory && (!meta.is_file() || meta.len() != item.size))
+        {
+            return Err(format!(
+                "{} changed during transfer. The source was kept.",
+                item.path.display()
+            ));
+        }
     }
+    for item in items {
+        let result = if item.directory {
+            std::fs::remove_dir(&item.path)
+        } else {
+            std::fs::remove_file(&item.path)
+        };
+        result.map_err(|e| format!("Copied but could not remove {}: {e}", item.path.display()))?;
+    }
+    Ok(())
 }
 
 fn native_portable_transfer(
     source: &Path,
     destination: &Path,
     move_source: bool,
+    cancel: &AtomicBool,
 ) -> Option<Result<PathBuf, String>> {
     let source_node = node(source)?;
     let destination_node = node(destination)?;
@@ -944,11 +1310,13 @@ fn native_portable_transfer(
             .object_handle
             .ok_or_else(|| "Source object was not found.".to_owned())?;
         let destination_parent = destination_node.object_handle.unwrap_or(ObjectHandle::ROOT);
-        let session = device_session(source_node.device_location_id)?;
-        validate_node_session(&source_node, &session)?;
+        let (session, turn) = device_request(&source_node, Priority::Transfer)?;
         validate_node_session(&destination_node, &session)?;
         let storage = block_on(session.device.storage(source_storage_id))
             .map_err(|error| guidance_for_error(&error))?;
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Transfer cancelled.".into());
+        }
         let handle = if move_source {
             block_on(storage.move_object(
                 source_handle,
@@ -973,10 +1341,7 @@ fn native_portable_transfer(
         copied.object_handle = Some(handle);
         copied.labels = destination_node.labels.clone();
         copied.labels.push(name);
-        let mut state = service()
-            .state
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let mut state = current_state(source_node.device_location_id, &turn)?;
         if move_source {
             state.nodes.remove(source);
         }
@@ -1012,10 +1377,11 @@ pub(super) fn materialize_for_open(path: &Path) -> io::Result<PathBuf> {
         .unwrap_or_else(|| std::env::temp_dir().join("explorer-portable-open"));
     std::fs::create_dir_all(&cache)?;
     let target = cache.join(format!(
-        "{:016x}-{safe_name}",
+        "{}-{:016x}-{safe_name}",
+        std::process::id(),
         VERSION.fetch_add(1, Ordering::Relaxed)
     ));
-    download_to_path(path, &target).map_err(io::Error::other)?;
+    download_to_path(path, &target, Priority::Interactive).map_err(io::Error::other)?;
     Ok(target)
 }
 
@@ -1038,7 +1404,7 @@ pub(super) fn cleanup_open_cache() {
     }
 }
 
-pub(super) fn thumbnail(path: &Path) -> Result<Vec<u8>, String> {
+pub(super) fn thumbnail(path: &Path, cancel: &AtomicBool) -> Result<Vec<u8>, String> {
     let current = node(path).ok_or_else(|| "Portable location not found.".to_owned())?;
     if !current.capabilities.supports_thumbnails {
         return Err("This device does not provide thumbnails.".to_owned());
@@ -1049,20 +1415,87 @@ pub(super) fn thumbnail(path: &Path) -> Result<Vec<u8>, String> {
     let handle = current
         .object_handle
         .ok_or_else(|| "Item not found.".to_owned())?;
-    let session = device_session(current.device_location_id)?;
-    validate_node_session(&current, &session)?;
+    let (session, _turn) = device_request(&current, Priority::Background)?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err("cancelled".into());
+    }
     let storage =
         block_on(session.device.storage(storage_id)).map_err(|error| guidance_for_error(&error))?;
     block_on(storage.thumbnail(handle)).map_err(|error| guidance_for_error(&error))
 }
 
-pub(super) fn wait_for_object_event(path: &Path) -> Result<bool, String> {
+// There is one event stream per MTP session. Views subscribe to change
+// notifications without occupying a worker or taking a device request turn.
+pub(super) fn subscribe(
+    path: &Path,
+    executor: &gpui::BackgroundExecutor,
+) -> Option<mpsc::Receiver<Vec<PathBuf>>> {
+    let (tx, rx) = mpsc::channel(0);
+    let mut state = state_lock();
+    let current = state.nodes.get(path)?;
+    let id = current.device_location_id;
+    let session = state.sessions.get(&id)?.clone();
+    validate_node_session(current, &session).ok()?;
+    if let Some(events) = state.events.get_mut(&id) {
+        events.subscribers.retain(|s| !s.is_closed());
+        events.subscribers.push(tx);
+        return Some(rx);
+    }
+    let (stop, stopped) = oneshot::channel();
+    state.events.insert(
+        id,
+        EventListener {
+            _stop: stop,
+            subscribers: vec![tx],
+        },
+    );
+    drop(state);
+    let timer = executor.clone();
+    executor
+        .spawn(async move {
+            use futures::FutureExt;
+            let stopped = stopped.fuse();
+            futures::pin_mut!(stopped);
+            loop {
+                let event = futures::select_biased! {
+                    _ = stopped => return,
+                    next = session.device.next_event().fuse() => next,
+                };
+                if matches!(event, Err(mtp_rs::Error::Timeout)) {
+                    timer.timer(std::time::Duration::from_millis(100)).await;
+                    continue;
+                }
+                let mut state = state_lock();
+                if state.sessions.get(&id).map(|s| s.generation) != Some(session.generation) {
+                    return;
+                }
+                if event.is_err() {
+                    state.events.remove(&id);
+                    return;
+                }
+                let Some(events) = state.events.get_mut(&id) else {
+                    return;
+                };
+                events
+                    .subscribers
+                    .retain_mut(|s| match s.try_send(Vec::new()) {
+                        Ok(()) => true,
+                        Err(error) => error.is_full(),
+                    });
+            }
+        })
+        .detach();
+    Some(rx)
+}
+
+#[cfg(test)]
+fn wait_for_object_event(path: &Path) -> Result<bool, String> {
     let current = node(path).ok_or_else(|| "Portable location not found.".to_owned())?;
     if !current.capabilities.supports_events {
         return Err("This device does not provide object events.".to_owned());
     }
-    let session = device_session(current.device_location_id)?;
-    validate_node_session(&current, &session)?;
+    let (session, turn) = device_request(&current, Priority::Interactive)?;
+    drop(turn);
     match block_on(session.device.next_event()) {
         Ok(_) => Ok(true),
         Err(mtp_rs::Error::Timeout) => Ok(false),
@@ -1103,7 +1536,7 @@ pub(super) fn guidance_for_error(error: &mtp_rs::Error) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use mtp_rs::transport::virtual_device::config::{VirtualDeviceConfig, VirtualStorageConfig};
     use mtp_rs::{register_virtual_device, unregister_virtual_device};
@@ -1152,6 +1585,234 @@ mod tests {
             watch_backing_dirs: false,
             ..Default::default()
         }
+    }
+
+    pub(in crate::explorer) fn with_phone(test: impl FnOnce(PathBuf, &Path)) {
+        let _guard = virtual_test_lock();
+        reset_service();
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let config = virtual_config("explorer-ui", first.path(), second.path(), true);
+        let info = register_virtual_device(&config);
+        struct Cleanup(u64);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                unregister_virtual_device(self.0);
+                reset_service();
+            }
+        }
+        let _cleanup = Cleanup(info.location_id);
+        discover_virtual_roots(Some(&info));
+        let storage = list_dir(&device_root(stable_device_id(&info))).unwrap()[0]
+            .path
+            .clone();
+        test(storage, first.path());
+    }
+
+    pub(in crate::explorer) fn hold_device(path: &Path) -> impl Drop {
+        let id = node(path).unwrap().device_location_id;
+        let queue = state_lock().queues[&id].clone();
+        queue.acquire(Priority::Transfer)
+    }
+
+    pub(in crate::explorer) fn wait_for_phone(
+        cx: &mut gpui::VisualTestContext,
+        phone: &gpui::Entity<crate::explorer::ExplorerView>,
+    ) {
+        use gpui::AppContext as _;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            cx.run_until_parked();
+            if !cx.read_entity(phone, |view, _| {
+                view.has_active_mutating_operation() || view.directory_load_task.is_some()
+            }) {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "MTP command did not complete"
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn interactive_work_precedes_transfer_and_thumbnail_on_one_device() {
+        let queue = Arc::new(DeviceQueue::default());
+        let busy = queue.acquire(Priority::Transfer);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut threads = Vec::new();
+        for priority in [
+            Priority::Background,
+            Priority::Transfer,
+            Priority::Interactive,
+        ] {
+            let queue = queue.clone();
+            let tx = tx.clone();
+            threads.push(std::thread::spawn(move || {
+                let _turn = queue.acquire(priority);
+                tx.send(priority as usize).unwrap();
+            }));
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while queue.pending.lock().unwrap().waiting != [1, 1, 1] {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        let _other = Arc::new(DeviceQueue::default()).acquire(Priority::Interactive);
+        drop(busy);
+        for expected in [
+            Priority::Interactive,
+            Priority::Transfer,
+            Priority::Background,
+        ] {
+            assert_eq!(
+                rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+                expected as usize
+            );
+        }
+        for thread in threads {
+            thread.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn portable_move_preserves_source_on_failure_and_existing_local_targets() {
+        with_phone(|storage, backing| {
+            let parent = storage.parent().unwrap();
+            let readonly = list_dir(parent).unwrap()[1].path.clone();
+            let local = tempfile::tempdir().unwrap();
+            let file = local.path().join("a.txt");
+            std::fs::write(&file, b"original").unwrap();
+            let remote = write_file(&storage, "a.txt", b"remote").unwrap();
+            assert!(download_to_path(&remote, &file, Priority::Transfer).is_err());
+            assert_eq!(std::fs::read(&file).unwrap(), b"original");
+            let dir = local.path().join("folder");
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join("payload"), b"keep").unwrap();
+            let cancel = Arc::new(AtomicBool::new(false));
+            assert!(
+                block_on(transfer_item(
+                    dir.clone(),
+                    readonly.clone(),
+                    true,
+                    cancel.clone()
+                ))
+                .is_err()
+            );
+            cancel.store(true, Ordering::Relaxed);
+            assert!(block_on(transfer_item(dir.clone(), storage.clone(), true, cancel)).is_err());
+            assert!(!backing.join("folder").exists());
+            assert_eq!(std::fs::read(dir.join("payload")).unwrap(), b"keep");
+            assert_eq!(std::fs::read(backing.join("a.txt")).unwrap(), b"remote");
+            assert_ne!(volume_key(&storage), volume_key(&readonly));
+            assert_eq!(volume_key(&storage), volume_key(&remote));
+        });
+    }
+
+    #[test]
+    fn portable_large_listing_and_local_folder_move_keep_all_items() {
+        with_phone(|storage, backing| {
+            let src = tempfile::tempdir().unwrap();
+            let folder = src.path().join("album");
+            std::fs::create_dir(&folder).unwrap();
+            std::fs::write(folder.join("first"), b"first").unwrap();
+            std::fs::write(folder.join("last"), b"last").unwrap();
+            block_on(transfer_item(
+                folder.clone(),
+                storage.clone(),
+                true,
+                Arc::new(AtomicBool::new(false)),
+            ))
+            .unwrap();
+            assert!(!folder.exists());
+            assert_eq!(std::fs::read(backing.join("album/last")).unwrap(), b"last");
+            for i in 0..260 {
+                std::fs::write(backing.join(format!("item{i}")), b"x").unwrap();
+            }
+            let listing = block_on(list_for_view(&storage, false)).unwrap();
+            assert_eq!(listing.len(), 261);
+            assert!(
+                listing
+                    .iter()
+                    .all(|entry| metadata(&entry.path).is_some_and(|item| item.name == entry.name))
+            );
+        });
+    }
+
+    #[test]
+    fn portable_navigation_on_a_second_device_does_not_wait_for_the_first() {
+        let _guard = virtual_test_lock();
+        reset_service();
+        let roots: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
+        let first = register_virtual_device(&virtual_config(
+            "explorer-first",
+            roots[0].path(),
+            roots[1].path(),
+            false,
+        ));
+        let second = register_virtual_device(&virtual_config(
+            "explorer-second",
+            roots[2].path(),
+            roots[3].path(),
+            false,
+        ));
+        apply_device_discovery(vec![first.clone(), second.clone()]);
+        let storage = list_dir(&device_root(stable_device_id(&first))).unwrap()[0]
+            .path
+            .clone();
+        let busy = hold_device(&storage);
+        let root = device_root(stable_device_id(&second));
+        let (send, recv) = std::sync::mpsc::channel();
+        let job = std::thread::spawn(move || {
+            let _ = send.send(block_on(list_for_view(&root, false)));
+        });
+        let result = recv.recv_timeout(Duration::from_secs(5));
+        drop(busy);
+        job.join().unwrap();
+        unregister_virtual_device(first.location_id);
+        unregister_virtual_device(second.location_id);
+        reset_service();
+        assert_eq!(result.unwrap().unwrap().len(), 2);
+    }
+
+    #[gpui::test]
+    fn portable_views_share_notifications_and_release_the_listener_on_disconnect(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let executor = cx.update(|app| app.background_executor().clone());
+        with_phone(|storage, _| {
+            let mut first = subscribe(&storage, &executor).unwrap();
+            let mut second = subscribe(&storage, &executor).unwrap();
+            assert_eq!(state_lock().events.len(), 1);
+            create_folder(&storage, "Camera").unwrap();
+            create_folder(&storage, "Download").unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                cx.run_until_parked();
+                if first.try_recv().is_ok() {
+                    break;
+                }
+                assert!(std::time::Instant::now() < deadline);
+                cx.executor().advance_clock(Duration::from_millis(100));
+                std::thread::yield_now();
+            }
+            assert!(second.try_recv().is_ok());
+            apply_device_discovery(Vec::new());
+            cx.run_until_parked();
+            assert!(state_lock().events.is_empty());
+        });
+    }
+
+    #[test]
+    fn late_results_cannot_publish_after_disconnect() {
+        with_phone(|storage, _| {
+            let item = node(&storage).unwrap();
+            let (_session, turn) = device_request(&item, Priority::Interactive).unwrap();
+            apply_device_discovery(vec![]);
+            assert!(current_state(item.device_location_id, &turn).is_err());
+            assert!(!exists(&storage));
+        });
     }
 
     #[test]
@@ -1273,22 +1934,26 @@ mod tests {
             "the surfaced partial handle should be deleted after a failed upload"
         );
 
-        let copied = transfer_paths(std::slice::from_ref(&uploaded), &sd_card, false)
-            .expect("portable transfer")
-            .expect("copy between storages");
-        assert_eq!(copied.len(), 1);
+        let cancel = Arc::new(AtomicBool::new(false));
+        block_on(transfer_item(
+            uploaded.clone(),
+            sd_card.clone(),
+            false,
+            cancel.clone(),
+        ))
+        .expect("copy between storages");
         assert_eq!(
             std::fs::read(second.path().join("upload.bin")).unwrap(),
             b"payload"
         );
 
         let local_destination = tempfile::tempdir().expect("local destination");
-        transfer_paths(
-            std::slice::from_ref(&uploaded),
-            local_destination.path(),
+        block_on(transfer_item(
+            uploaded.clone(),
+            local_destination.path().to_path_buf(),
             false,
-        )
-        .expect("portable transfer")
+            cancel,
+        ))
         .expect("copy out");
         assert_eq!(
             std::fs::read(local_destination.path().join("upload.bin")).unwrap(),

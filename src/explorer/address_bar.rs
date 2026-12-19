@@ -1234,6 +1234,11 @@ fn resolve_address_input_with_env(
 }
 
 fn resolve_local_address_path(candidate: PathBuf) -> Result<PathBuf, String> {
+    if super::portable_devices::is_portable_path(&candidate) {
+        return super::portable_devices::is_dir(&candidate)
+            .then_some(candidate)
+            .ok_or_else(|| "This portable folder is no longer available.".to_owned());
+    }
     let candidate_exists = candidate.exists();
     if candidate.is_file() && crate::explorer::filesystem::archive_path_is_supported(&candidate) {
         return crate::explorer::archive_fs::mount(&candidate);

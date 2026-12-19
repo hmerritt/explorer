@@ -168,6 +168,14 @@ impl ExplorerView {
         {
             return;
         }
+        if super::portable_devices::is_portable_path(&self.path) {
+            self.paste_materialized_file(
+                move |parent| create_new_item_in_directory(parent, kind),
+                window,
+                cx,
+            );
+            return;
+        }
         if super::remote_fs::is_remote(&self.path) {
             let path = self.path.clone();
             cx.spawn(async move |this, cx| {
@@ -565,39 +573,93 @@ impl ExplorerView {
             self.set_error_notice("Another file operation is already running.".to_owned());
             return;
         }
-        let sources_for_cleanup = sources.clone();
-        let task = cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    crate::explorer::portable_devices::transfer_paths(
-                        &sources,
-                        &destination,
-                        move_sources,
-                    )
-                    .unwrap_or_else(|| Err("Portable transfer was not required.".to_owned()))
-                })
-                .await;
-            let _ = this.update(cx, |explorer, cx| {
-                explorer.pending_drop_task = None;
-                match result {
-                    Ok(_paths) => {
-                        explorer.clear_operation_notice();
-                        if move_sources {
-                            explorer.remove_cut_paths(&sources_for_cleanup);
+        use super::filesystem::{FileOperationPhase, FileOperationProgress};
+
+        let origin = self.path.clone();
+        let revision = self.clipboard_target_revision;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let total = sources.len();
+        let progress = FileOperationProgress {
+            kind: if move_sources {
+                FileOperationKind::Move
+            } else {
+                FileOperationKind::Copy
+            },
+            phase: if move_sources {
+                FileOperationPhase::Moving
+            } else {
+                FileOperationPhase::Copying
+            },
+            items_only: true,
+            total_files: total,
+            current_item: sources.first().cloned(),
+            completed_files: 0,
+            total_bytes: 0,
+            copied_bytes: 0,
+            verified_bytes: 0,
+            work_total_bytes: 0,
+            work_completed_bytes: 0,
+            cancellable: true,
+        };
+        let task = cx.spawn({
+            let cancel = cancel.clone();
+            async move |this, cx| {
+                let mut completed = Vec::new();
+                let mut failure = None;
+                for source in sources {
+                    let _ = this.update(cx, |view, cx| {
+                        if let Some(op) = &mut view.active_file_operation {
+                            op.progress.current_item = Some(source.clone());
+                            op.progress.completed_files = completed.len();
+                            cx.notify();
                         }
-                        explorer.reload_with_entry_metadata_resolution(cx);
-                        explorer.emit_filesystem_changed(cx);
-                    }
-                    Err(error) => {
-                        explorer.set_error_notice(error);
-                        explorer.reload_with_entry_metadata_resolution(cx);
+                    });
+                    let result = super::portable_devices::transfer_item(
+                        source.clone(),
+                        destination.clone(),
+                        move_sources,
+                        cancel.clone(),
+                    )
+                    .await;
+                    match result {
+                        Ok(_) => completed.push(source),
+                        Err(error) => {
+                            failure = Some(format!(
+                                "Transfer stopped after {} of {total} items. {error}",
+                                completed.len()
+                            ));
+                            break;
+                        }
                     }
                 }
-                cx.notify();
-            });
+                let _ = this.update(cx, |view, cx| {
+                    if let Some(handle) = view.active_dialog_window.take() {
+                        let _ = handle.update(cx, |_, window, _| window.remove_window());
+                    }
+                    view.active_file_operation = None;
+                    if move_sources {
+                        view.remove_cut_paths(&completed);
+                    }
+                    if view.path == origin && view.clipboard_target_revision == revision {
+                        view.reload_async_with_entry_metadata_resolution(cx);
+                    }
+                    if let Some(error) = failure {
+                        view.set_error_notice(error);
+                    }
+                    view.emit_filesystem_changed(cx);
+                    cx.notify();
+                });
+            }
         });
-        self.pending_drop_task = Some(task);
+        self.active_file_operation = Some(FileOperationState {
+            progress,
+            cancel,
+            terminate: Arc::new(AtomicBool::new(false)),
+            task: Some(task),
+            archive_diagnostics: None,
+        });
+        self.clear_operation_notice();
+        self.open_file_operation_window(cx);
     }
 
     fn paste_clipboard_image(&mut self, image: Image, window: &mut Window, cx: &mut Context<Self>) {
@@ -643,6 +705,63 @@ impl ExplorerView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if super::portable_devices::is_portable_path(&self.path) {
+            if self.has_active_mutating_operation() || self.pending_drop_task.is_some() {
+                self.set_error_notice("Another file operation is already running.");
+                return;
+            }
+            let directory = self.path.clone();
+            let revision = self.clipboard_target_revision;
+            let focus = window.focused(cx);
+            let selection = self.selected_paths();
+            self.hosted_window = Some(window.window_handle());
+            self.portable_write_task = Some(cx.spawn(async move |this, cx| {
+                let result = super::portable_devices::run_command(&directory.clone(), move || {
+                    write(&directory)
+                })
+                .await;
+                let _ = cx.update(|cx| {
+                    let mut pending = Some(result);
+                    let host = this.upgrade().and_then(|view| view.read(cx).hosted_window);
+                    if let Some(host) = host {
+                        let _ = host.update(cx, |_, window, cx| {
+                            if !window.is_window_active() || window.focused(cx) != focus {
+                                return;
+                            }
+                            let _ = this.update(cx, |view, cx| {
+                                if view.clipboard_target_revision == revision
+                                    && view.pane_visible
+                                    && view.selected_paths() == selection
+                                    && view.active_rename.is_none()
+                                {
+                                    view.portable_write_task = None;
+                                    view.finish_materialized_paste(
+                                        pending.take().unwrap(),
+                                        window,
+                                        cx,
+                                    );
+                                    cx.notify();
+                                }
+                            });
+                        });
+                    }
+                    if let Some(result) = pending {
+                        let _ = this.update(cx, |view, cx| {
+                            view.portable_write_task = None;
+                            if view.clipboard_target_revision == revision {
+                                view.reload_async_with_entry_metadata_resolution(cx);
+                            }
+                            if let Err(error) = result {
+                                view.set_error_notice(error);
+                            }
+                            view.emit_filesystem_changed(cx);
+                            cx.notify();
+                        });
+                    }
+                });
+            }));
+            return;
+        }
         if cfg!(test) {
             let result = write(&self.path);
             self.finish_materialized_paste(result, window, cx);
@@ -897,13 +1016,22 @@ impl ExplorerView {
         cx.notify();
 
         let task = cx.spawn(async move |this, cx| {
-            let (paths, result) = cx
-                .background_executor()
-                .spawn(async move {
-                    let result = operation(&paths);
-                    (paths, result)
-                })
-                .await;
+            let (paths, result) = if let Some(device) = paths
+                .iter()
+                .find(|path| super::portable_devices::is_portable_path(path))
+            {
+                let targets = paths.clone();
+                let result =
+                    super::portable_devices::run_command(device, move || operation(&targets)).await;
+                (paths, result)
+            } else {
+                cx.background_executor()
+                    .spawn(async move {
+                        let result = operation(&paths);
+                        (paths, result)
+                    })
+                    .await
+            };
 
             let _ = this.update(cx, move |explorer, cx| {
                 explorer.complete_trash_operation(
@@ -1913,6 +2041,14 @@ fn create_new_item_in_directory_with_cancel(
     kind: NewItemKind,
     cancel: &AtomicBool,
 ) -> Result<PathBuf, String> {
+    if super::portable_devices::is_portable_path(parent) {
+        return create_portable_item(
+            parent,
+            |i| new_item_name(kind.base_name(), i),
+            matches!(kind, NewItemKind::File).then_some(&[][..]),
+            cancel,
+        );
+    }
     let explorer_fs = ExplorerFs::new();
 
     let mut index = 1usize;
@@ -1954,6 +2090,35 @@ fn create_new_item_in_directory_with_cancel(
     }
 }
 
+// MTP paths include an object handle. A guessed parent/name cannot be
+// used for collision checks or selecting the created item after reload.
+fn create_portable_item(
+    parent: &Path,
+    name_at: impl Fn(usize) -> String,
+    bytes: Option<&[u8]>,
+    cancel: &AtomicBool,
+) -> Result<PathBuf, String> {
+    let names = super::portable_devices::list_dir(parent)
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .map(|entry| entry.name.to_ascii_lowercase())
+        .collect::<std::collections::HashSet<_>>();
+    let mut index = 1;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("cancelled".to_owned());
+        }
+        let name = name_at(index);
+        if !names.contains(&name.to_ascii_lowercase()) {
+            return match bytes {
+                Some(data) => super::portable_devices::write_file(parent, &name, data),
+                None => super::portable_devices::create_folder(parent, &name),
+            };
+        }
+        index = next_new_item_index(index, &name)?;
+    }
+}
+
 fn create_clipboard_image_file_in_directory(
     parent: &Path,
     image: &Image,
@@ -1968,6 +2133,14 @@ fn create_clipboard_materialization_in_directory(
 ) -> Result<PathBuf, String> {
     let explorer_fs = ExplorerFs::new();
     let cancel = AtomicBool::new(false);
+    if super::portable_devices::is_portable_path(parent) {
+        return create_portable_item(
+            parent,
+            |i| clipboard_materialization_file_name(materialization.file_name, i),
+            Some(&materialization.contents),
+            &cancel,
+        );
+    }
     let mut index = 1usize;
     loop {
         let name = clipboard_materialization_file_name(materialization.file_name, index);
@@ -2011,6 +2184,14 @@ fn create_clipboard_image_file_payload_in_directory_with_cancel(
     bytes: &[u8],
     cancel: &AtomicBool,
 ) -> Result<PathBuf, String> {
+    if super::portable_devices::is_portable_path(parent) {
+        return create_portable_item(
+            parent,
+            |i| clipboard_image_file_name(extension, i),
+            Some(bytes),
+            cancel,
+        );
+    }
     let explorer_fs = ExplorerFs::new();
     let mut index = 1usize;
 
@@ -2210,6 +2391,29 @@ mod tests {
             FileOperationOutcome::Conflicts(conflicts) => conflicts,
             FileOperationOutcome::Finished(_) => panic!("expected file conflicts"),
         }
+    }
+
+    #[gpui::test]
+    fn portable_transfer_cancel_keeps_the_source_and_finishes_tracking(cx: &mut TestAppContext) {
+        use crate::explorer::portable_devices::tests::{hold_device, wait_for_phone, with_phone};
+        with_phone(|storage, backing| {
+            let temp = TempDir::new();
+            let source = temp.path().join("keep.txt");
+            fs::write(&source, b"keep").unwrap();
+            let (view, cx) = test_view_entity_at_path(cx, temp.path().to_owned());
+            let busy = hold_device(&storage);
+            cx.update(|_, app| {
+                view.update(app, |view, cx| {
+                    view.start_portable_transfer(vec![source.clone()], storage.clone(), true, cx);
+                    assert!(view.has_background_operation());
+                    view.cancel_active_file_operation();
+                })
+            });
+            drop(busy);
+            wait_for_phone(cx, &view);
+            assert_eq!(fs::read(source).unwrap(), b"keep");
+            assert!(!backing.join("keep.txt").exists());
+        });
     }
 
     #[test]
@@ -3500,6 +3704,7 @@ mod tests {
             verified_bytes: 0,
             work_total_bytes: 1,
             work_completed_bytes: 0,
+            items_only: false,
             total_files: 1,
             completed_files: 0,
             current_item: None,

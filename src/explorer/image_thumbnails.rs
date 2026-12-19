@@ -1029,6 +1029,8 @@ fn dispatch_thumbnail_jobs(
             cache.active.get(&job.request.key),
             Some(ThumbnailSlot::LocalImage)
         );
+        let portable = super::portable_devices::is_portable_path(&job.request.path)
+            .then(|| job.request.path.clone());
         let run = move || {
             let thumbnail = std::panic::catch_unwind(|| {
                 load_or_create_thumbnail_with_timings(
@@ -1041,7 +1043,11 @@ fn dispatch_thumbnail_jobs(
             .unwrap_or_else(|_| ImageThumbnailLoadResult::empty(ImageThumbnailLoadOutcome::Failed));
             let _ = sender.unbounded_send((job, request_started, thumbnail));
         };
-        if grid_image {
+        if let Some(path) = portable {
+            executor
+                .spawn(async move { super::portable_devices::dispatch_thumbnail(&path, run) })
+                .detach();
+        } else if grid_image {
             // install() inside the decoder runs inline on this same pool.
             super::thumbnail_io::pool().spawn_fifo(run);
         } else {
@@ -1281,7 +1287,7 @@ fn load_or_create_thumbnail_with_timings(
         }
         let started = enabled.then(Instant::now);
         let result = if super::portable_devices::is_portable_path(&request.path) {
-            load_portable_thumbnail_rgba(&request.path, request.size)
+            load_portable_thumbnail_rgba(&request.path, request.size, cancel)
         } else {
             match request.kind {
                 ImageThumbnailKind::Image => {
@@ -1373,15 +1379,20 @@ pub(crate) fn load_properties_thumbnail(
     .map(|image| image.image)
 }
 
-fn load_portable_thumbnail_rgba(path: &Path, size: u32) -> Result<image::RgbaImage, String> {
-    let bytes = crate::explorer::portable_devices::thumbnail(path)?;
+fn load_portable_thumbnail_rgba(
+    path: &Path,
+    size: u32,
+    cancel: &AtomicBool,
+) -> Result<image::RgbaImage, String> {
+    let bytes = crate::explorer::portable_devices::thumbnail(path, cancel)?;
     let image = image::load_from_memory(&bytes)
         .map_err(|error| format!("Could not decode the device thumbnail: {error}"))?;
     Ok(image.thumbnail(size, size).to_rgba8())
 }
 
 fn animated_source_for_request(request: &ImageThumbnailRequest) -> Option<AnimatedImageSource> {
-    if request.kind != ImageThumbnailKind::Image
+    if super::portable_devices::is_portable_path(&request.path)
+        || request.kind != ImageThumbnailKind::Image
         || request.usage != ImageThumbnailUsage::HoverPreview
     {
         return None;
@@ -1711,7 +1722,11 @@ fn hover_image_preview_request_for_entry(
     source_policy: ThumbnailSourcePolicy,
     size: u32,
 ) -> Option<ImageThumbnailRequest> {
-    let kind = if entry_may_have_hover_image_preview(entry) {
+    let kind = if super::portable_devices::is_portable_path(&entry.path)
+        && entry_may_have_hover_video_preview(entry)
+    {
+        ImageThumbnailKind::Video
+    } else if entry_may_have_hover_image_preview(entry) {
         ImageThumbnailKind::Image
     } else if entry_may_have_hover_pdf_preview(entry) {
         ImageThumbnailKind::Pdf

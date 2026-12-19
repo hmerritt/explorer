@@ -2102,7 +2102,8 @@ fn folder_context_menu_items_with_custom_and_times(
     date_format: &str,
     custom_items: &[CustomContextMenuItem],
 ) -> Vec<ContextMenuItem> {
-    let path_is_transfer_path = crate::explorer::archive_fs::is_archive_path(path);
+    let path_is_transfer_path = crate::explorer::archive_fs::is_archive_path(path)
+        || super::portable_devices::is_portable_path(path);
     let mut items = folder_context_menu_items_from_times_with_format(
         path,
         can_paste,
@@ -2146,7 +2147,8 @@ fn folder_context_menu_items_from_times_with_format(
     date_format: &str,
 ) -> Vec<ContextMenuItem> {
     let path_is_archive = crate::explorer::archive_fs::is_archive_path(path);
-    let path_is_transfer_path = path_is_archive;
+    let path_is_transfer_path =
+        path_is_archive || crate::explorer::portable_devices::is_portable_path(path);
     let portable_capabilities = crate::explorer::portable_devices::capabilities(path);
     let is_portable = crate::explorer::portable_devices::is_portable_path(path);
 

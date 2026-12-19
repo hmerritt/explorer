@@ -117,6 +117,15 @@ pub(super) enum HoverPreviewKind {
 }
 
 pub(super) fn hover_preview_kind(entry: &FileEntry) -> Option<HoverPreviewKind> {
+    if super::portable_devices::is_portable_path(&entry.path) {
+        // A provider thumbnail can be displayed without passing a virtual
+        // network path to a local player or text reader.
+        return (entry_may_have_hover_video_preview(entry)
+            || entry_may_have_hover_image_preview(entry)
+            || entry_may_have_hover_pdf_preview(entry)
+            || entry_may_have_hover_epub_preview(entry))
+        .then_some(HoverPreviewKind::Image);
+    }
     if entry_may_have_hover_video_preview(entry) {
         return Some(HoverPreviewKind::Video);
     }

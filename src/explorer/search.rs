@@ -204,7 +204,9 @@ impl ExplorerView {
     }
 
     pub(super) fn recursive_search_is_enabled(&self) -> bool {
-        self.search.recursive_enabled && !self.is_trash_view()
+        self.search.recursive_enabled
+            && !self.is_trash_view()
+            && !super::portable_devices::is_portable_path(&self.path)
     }
 
     pub(super) fn recursive_search_is_working(&self) -> bool {

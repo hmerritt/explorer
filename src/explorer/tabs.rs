@@ -6114,6 +6114,86 @@ mod tests {
     }
 
     #[gpui::test]
+    fn portable_create_selects_the_real_object_and_starts_inline_rename(cx: &mut TestAppContext) {
+        use crate::explorer::portable_devices::{
+            self,
+            tests::{wait_for_phone, with_phone},
+        };
+        cx.set_global(SettingsState::for_test(ExplorerSettings::default()));
+        with_phone(|storage, backing| {
+            portable_devices::create_folder(&storage, "New folder").unwrap();
+            let (tabs, cx) = test_tabs_at_path(cx, storage);
+            let view = observe_active_test_view(&tabs, cx);
+            cx.update(|window, _| window.activate_window());
+            cx.run_until_parked();
+            cx.dispatch_action(CreateNewFolder);
+            wait_for_phone(cx, &view);
+            assert!(backing.join("New folder (2)").is_dir());
+            cx.read_entity(&view, |view, _| {
+                let selected = view.selected_paths();
+                assert_eq!(selected.len(), 1);
+                let path = &selected[0];
+                let entry = view
+                    .entries
+                    .iter()
+                    .find(|entry| &entry.path == path)
+                    .unwrap();
+                assert_eq!(entry.display_name(), "New folder (2)");
+                assert!(portable_devices::is_dir(path));
+                assert!(view.rename_is_active_for_path(path));
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn stalled_portable_create_keeps_local_tab_interactive(cx: &mut TestAppContext) {
+        use crate::explorer::portable_devices::tests::{hold_device, with_phone};
+        cx.set_global(SettingsState::for_test(ExplorerSettings::default()));
+        with_phone(|storage, backing| {
+            let (tabs, cx) = test_tabs_at_path(cx, storage.clone());
+            let phone = observe_active_test_view(&tabs, cx);
+            let temp = TempDir::new();
+            fs::write(temp.path().join("local.txt"), b"local").unwrap();
+            let local_id = cx.update(|window, app| {
+                window.activate_window();
+                tabs.update(app, |tabs, cx| {
+                    tabs.add_background_tab(temp.path().to_path_buf(), window, cx);
+                    tabs.tabs.last().unwrap().id
+                })
+            });
+            cx.run_until_parked();
+            let busy = hold_device(&storage);
+            cx.dispatch_action(CreateNewFolder);
+            cx.run_until_parked();
+            cx.read_entity(&phone, |view, _| {
+                assert!(view.has_active_mutating_operation())
+            });
+            cx.update(|window, app| {
+                tabs.update(app, |tabs, cx| {
+                    tabs.activate_tab(local_id, window, cx);
+                    cx.notify();
+                })
+            });
+            cx.run_until_parked();
+            cx.dispatch_action(MoveDown);
+            cx.run_until_parked();
+            let local = active_test_view(&tabs, cx);
+            cx.read_entity(&local, |view, _| {
+                assert_eq!(selected_names(view), vec!["local.txt"])
+            });
+            assert!(!backing.join("New folder").exists());
+            drop(busy);
+            crate::explorer::portable_devices::tests::wait_for_phone(cx, &phone);
+            assert!(backing.join("New folder").is_dir());
+            cx.read_entity(&phone, |view, _| assert!(view.active_rename.is_none()));
+            assert_active_tab_focused(&tabs, cx);
+            cx.read_entity(&local, |view, _| {
+                assert_eq!(selected_names(view), vec!["local.txt"])
+            });
+        });
+    }
+
+    #[gpui::test]
     fn observed_new_folder_starts_focused_rename_and_refreshes_peer_tab(cx: &mut TestAppContext) {
         cx.set_global(SettingsState::for_test(ExplorerSettings::default()));
         let (temp, tabs, cx) = test_tabs_with_files(cx, &[]);

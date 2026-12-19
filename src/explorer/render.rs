@@ -6956,7 +6956,11 @@ fn context_menu_icon_element(
             .map(|kind| directory_kind_icon_sized(kind, CONTEXT_MENU_ICON_SIZE))
             .unwrap_or_else(|| folder_icon_sized(CONTEXT_MENU_ICON_SIZE).into_any_element()),
         ContextMenuIcon::FolderKindForPath { path, kind } => {
-            if matches!(kind, Some(DirectoryKind::DriveWsl)) {
+            if matches!(kind, Some(DirectoryKind::Drive))
+                && super::portable_devices::is_portable_path(&path)
+            {
+                portable_device_icon_sized(CONTEXT_MENU_ICON_SIZE).into_any_element()
+            } else if matches!(kind, Some(DirectoryKind::DriveWsl)) {
                 drive_wsl_icon_sized_for_path(&path, CONTEXT_MENU_ICON_SIZE)
             } else if matches!(kind, Some(DirectoryKind::Drive)) && drive_root_is_ejectable(&path) {
                 drive_disc_icon_sized_for_path(&path, CONTEXT_MENU_ICON_SIZE)

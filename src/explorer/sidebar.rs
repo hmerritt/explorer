@@ -121,13 +121,21 @@ impl SidebarCatalog {
         })
         .detach();
         cx.spawn(async move |cx| {
-            let events = cx
-                .background_executor()
-                .spawn(async { mtp_rs::mtp::watch_devices() })
-                .await;
-            let Ok(mut events) = events else { return };
+            let (mut tx, mut rx) = futures::channel::mpsc::channel(0);
+            let _watch = cx.background_executor().spawn(async move {
+                use futures::StreamExt as _;
+                let Ok(mut events) = mtp_rs::mtp::watch_devices() else {
+                    return;
+                };
+                // Polling this stream can enumerate USB devices synchronously.
+                while events.next().await.is_some() {
+                    if tx.try_send(()).is_err_and(|err| err.is_disconnected()) {
+                        break;
+                    }
+                }
+            });
             use futures::StreamExt as _;
-            while events.next().await.is_some() {
+            while rx.next().await.is_some() {
                 if cx
                     .update(|cx| Self::refresh_part(Discovery::Devices, cx))
                     .is_err()

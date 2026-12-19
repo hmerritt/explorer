@@ -910,7 +910,7 @@ impl ExplorerDialog {
             .as_ref()
             .is_none_or(|progress| progress.cancellable);
         let show_terminate = progress.as_ref().is_some_and(|progress| {
-            progress.kind == FileOperationKind::Copy && progress.cancellable
+            progress.kind == FileOperationKind::Copy && progress.cancellable && !progress.items_only
         });
 
         let body = div()
@@ -1648,7 +1648,10 @@ fn render_determinate_progress_bar(percent: f32) -> AnyElement {
 fn file_operation_progress_bar_mode(
     progress: Option<&FileOperationProgress>,
 ) -> FileOperationProgressBarMode {
-    if progress.is_some_and(|progress| progress.phase == FileOperationPhase::Resuming) {
+    if progress.is_some_and(|progress| {
+        progress.phase == FileOperationPhase::Resuming
+            || (progress.items_only && progress.completed_files == 0)
+    }) {
         FileOperationProgressBarMode::Indeterminate
     } else {
         FileOperationProgressBarMode::Determinate
@@ -1730,6 +1733,9 @@ fn transfer_rate_between_samples(
 }
 
 fn file_operation_transfer_bytes(progress: &FileOperationProgress) -> Option<u64> {
+    if progress.items_only {
+        return None;
+    }
     match progress.phase {
         FileOperationPhase::Copying
         | FileOperationPhase::Compressing
@@ -1783,6 +1789,12 @@ fn file_operation_item_label(progress: &FileOperationProgress) -> String {
         return action.to_owned();
     }
 
+    if progress.items_only {
+        return format!(
+            "{action} {} of {} items",
+            progress.completed_files, progress.total_files
+        );
+    }
     let completed_bytes = if progress.phase == FileOperationPhase::Verifying {
         progress.verified_bytes
     } else {
@@ -1943,6 +1955,9 @@ fn permanent_delete_folder_size_path(kind: &ExplorerDialogKind) -> Option<PathBu
     let [path] = pending.paths.as_slice() else {
         return None;
     };
+    if super::portable_devices::is_portable_path(path) {
+        return None;
+    }
     let entry = FileEntry::from_path(path.clone())?;
     entry.is_directory_like().then(|| path.clone())
 }
@@ -1958,6 +1973,7 @@ struct PermanentDeleteFileDetail {
 fn permanent_delete_file_detail(path: &Path, date_format: &str) -> PermanentDeleteFileDetail {
     if let Some(entry) = FileEntry::from_path(path.to_path_buf()) {
         let is_folder = entry.is_directory_like();
+        let calculate_size = is_folder && !super::portable_devices::is_portable_path(path);
         return PermanentDeleteFileDetail {
             item_name: entry.display_name().to_owned(),
             item_kind: if is_folder {
@@ -1965,7 +1981,7 @@ fn permanent_delete_file_detail(path: &Path, date_format: &str) -> PermanentDele
             } else {
                 PermanentDeleteItemKind::File
             },
-            size_label: if is_folder {
+            size_label: if calculate_size {
                 "Size: calculating...".to_owned()
             } else {
                 format!("Size: {}", format_size(entry.size))
@@ -1974,7 +1990,7 @@ fn permanent_delete_file_detail(path: &Path, date_format: &str) -> PermanentDele
                 "Date Modified: {}",
                 format_timestamp(entry.modified, date_format)
             ),
-            folder_size_path: is_folder.then(|| path.to_path_buf()),
+            folder_size_path: calculate_size.then(|| path.to_path_buf()),
         };
     }
 
@@ -2035,6 +2051,9 @@ fn delete_dialog_item_kind(path: &Path) -> Option<PermanentDeleteItemKind> {
 }
 
 fn path_display_name(path: &Path) -> String {
+    if let Some(item) = super::portable_devices::metadata(path) {
+        return item.name;
+    }
     if let Some(name) = super::remote_fs::display_name(path) {
         return name;
     }
@@ -2142,6 +2161,25 @@ mod tests {
                 format_timestamp(modified, "%d %B %Y")
             ))
         );
+    }
+
+    #[test]
+    fn portable_delete_details_use_cached_folder_name_and_skip_native_size_walk() {
+        use crate::explorer::portable_devices::{create_folder, tests::with_phone};
+        with_phone(|storage, _| {
+            let folder = create_folder(&storage, "Pictures").unwrap();
+            let pending = PendingPermanentDelete {
+                paths: vec![folder],
+            };
+            let text = permanent_delete_dialog_text(&pending);
+            assert_eq!(text.item_name.as_deref(), Some("Pictures"));
+            assert_eq!(text.item_kind, Some(PermanentDeleteItemKind::Folder));
+            assert_ne!(text.size_label.as_deref(), Some("Size: calculating..."));
+            assert!(
+                permanent_delete_folder_size_path(&ExplorerDialogKind::PermanentDelete(pending))
+                    .is_none()
+            );
+        });
     }
 
     #[test]
@@ -3355,6 +3393,7 @@ mod tests {
             verified_bytes: 0,
             work_total_bytes: 1,
             work_completed_bytes: 0,
+            items_only: false,
             total_files: 1,
             completed_files: 0,
             current_item: None,
