@@ -349,6 +349,7 @@ impl ExplorerView {
             && !self.has_active_text_input()
             && self.context_menu.is_none()
             && self.open_utility_menu.is_none()
+            && !self.search.index_menu_open
             && self.scrollbar_drag.is_none()
             && self.horizontal_scrollbar_drag.is_none()
             && self.sidebar_resize_drag.is_none()
@@ -361,6 +362,12 @@ impl ExplorerView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.search.index_menu_open {
+            self.search.index_menu_open = false;
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         let stopped_drag = cx.stop_active_drag(window);
         let stopped_mouse_selection_drag = self.cancel_mouse_selection_drag();
         let cleared_drop_indicator = self.clear_drop_indicator();

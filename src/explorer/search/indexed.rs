@@ -27,6 +27,18 @@ pub(super) struct IndexedResults {
     loading: bool,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::explorer) enum IndexNotice {
+    Exclusions,
+    Incomplete,
+}
+
+pub(in crate::explorer) struct IndexSummary {
+    pub total: Option<usize>,
+    pub loading: bool,
+    pub notice: Option<IndexNotice>,
+}
+
 impl IndexedResults {
     fn satisfied(&self, demand: Demand) -> bool {
         let Some(ids) = &self.ids else { return false };
@@ -67,21 +79,23 @@ impl ExplorerView {
         }
     }
 
-    pub(in crate::explorer) fn stale_index_search(&self) -> bool {
-        self.search.indexed.as_ref().is_some_and(|r| r.source.stale)
-    }
-
-    pub(in crate::explorer) fn index_summary(&self) -> Option<(Option<usize>, bool, bool)> {
+    pub(in crate::explorer) fn index_summary(&self) -> Option<IndexSummary> {
         let results = self.search.indexed.as_ref()?;
         let total = results
             .ids
             .as_ref()
             .map(|ids| ids.len().saturating_sub(results.next) + results.start + self.entries.len());
-        Some((
+        Some(IndexSummary {
             total,
-            results.source.stale || results.source.filtered,
-            results.loading,
-        ))
+            loading: results.loading,
+            notice: if results.source.stale {
+                Some(IndexNotice::Incomplete)
+            } else if results.source.filtered {
+                Some(IndexNotice::Exclusions)
+            } else {
+                None
+            },
+        })
     }
 
     pub(in crate::explorer) fn search_live(&mut self, cx: &mut Context<Self>) {

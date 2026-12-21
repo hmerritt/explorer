@@ -52,11 +52,12 @@ use crate::explorer::{
 };
 
 mod indexed;
-pub(super) use indexed::Demand;
+pub(super) use indexed::{Demand, IndexNotice};
 const MIN_RECURSIVE_SEARCH_QUERY_CHARS: usize = 2;
 
 pub(super) struct SearchState {
     indexed: Option<indexed::IndexedResults>,
+    pub(super) index_menu_open: bool,
     force_live: bool,
     text: EditableTextState,
     pub(super) focus_handle: Option<FocusHandle>,
@@ -82,6 +83,7 @@ impl Default for SearchState {
     fn default() -> Self {
         Self {
             indexed: None,
+            index_menu_open: false,
             force_live: false,
             text: EditableTextState::with_selection(String::new(), 0..0),
             focus_handle: None,
@@ -1006,6 +1008,7 @@ impl ExplorerView {
 
     fn cancel_recursive_search(&mut self) {
         self.search.indexed = None;
+        self.search.index_menu_open = false;
         if let Some(cancel) = self.search.recursive_cancel.take() {
             cancel.store(true, Ordering::Relaxed);
             crate::debug_options::log_recursive_search_marker(

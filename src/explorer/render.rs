@@ -109,7 +109,7 @@ use crate::explorer::{
     scrollbar::{
         ScrollbarArrow, scrollbar_arrow_button, scrollbar_corner, scrollbar_header_spacer,
     },
-    search::search_text_element,
+    search::{IndexNotice, search_text_element},
     selection::SelectionModifiers,
     sidebar::{
         SidebarDragIdentity, SidebarItem, SidebarItemKind, sidebar_hidden_item, sidebar_order_item,
@@ -4146,14 +4146,115 @@ impl ExplorerView {
         )
     }
 
+    fn render_index_status(&self, notice: IndexNotice, cx: &mut Context<Self>) -> Div {
+        let open = self.search.index_menu_open;
+        let trigger = div()
+            .id("index-status")
+            .debug_selector(|| "index-status".into())
+            .flex()
+            .items_center()
+            .h(px(20.0))
+            .px(px(4.0))
+            .gap(px(6.0))
+            .rounded(px(4.0))
+            .cursor_default()
+            .hover(|style| style.bg(rgb(NAV_BUTTON_HOVER_BG)))
+            .when(open, |button| button.bg(rgb(NAV_BUTTON_HOVER_BG)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.close_context_menu();
+                    this.open_utility_menu = None;
+                    if this.commit_active_rename_before_interaction(window, cx) {
+                        this.focus_explorer(window);
+                        // Outside dismissal runs in capture, before this same press reaches the button.
+                        this.search.index_menu_open = !open;
+                    }
+                    cx.notify();
+                }),
+            )
+            .child("Indexed")
+            .child(
+                div()
+                    .font(nav_icon_font())
+                    .text_size(px(8.0))
+                    .child(if open {
+                        "\u{E70E}"
+                    } else {
+                        UTILITY_ICON_CHEVRON_DOWN
+                    }),
+            );
+
+        let status = div().relative().flex().flex_shrink_0().child(trigger);
+        if !open {
+            return status;
+        }
+        let message = match notice {
+            IndexNotice::Incomplete => "Results may be incomplete",
+            IndexNotice::Exclusions => {
+                "Indexing rules may exclude some files and folders from these results."
+            }
+        };
+        let menu = utility_dropdown()
+            .debug_selector(|| "index-status-menu".into())
+            .w(px(250.0))
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.search.index_menu_open = false;
+                cx.notify();
+            }))
+            .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .px(px(14.0))
+                    .py(px(6.0))
+                    .text_size(px(13.0))
+                    .line_height(px(18.0))
+                    .text_color(rgb(STATUS_BAR_TEXT_COLOR))
+                    .child(message),
+            )
+            .child(utility_menu_separator())
+            .when(notice == IndexNotice::Incomplete, |menu| {
+                menu.child(utility_menu_row(
+                    "index-refresh",
+                    Some(utility_menu_glyph_icon(NavIcon::Refresh.glyph())),
+                    "Refresh index",
+                    cx.listener(|view, _: &ClickEvent, _, cx| {
+                        view.search.index_menu_open = false;
+                        super::search_index::refresh(cx, &view.path);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                ))
+            })
+            .child(utility_menu_row(
+                "search-live",
+                Some(utility_menu_glyph_icon("\u{E721}")),
+                "Search live",
+                cx.listener(|view, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    view.search_live(cx);
+                }),
+            ));
+        status.child(deferred(
+            gpui::anchored()
+                .anchor(gpui::Corner::BottomLeft)
+                .offset(gpui::point(px(0.0), px(-6.0)))
+                .snap_to_window_with_margin(px(4.0))
+                .child(menu),
+        ))
+    }
+
     fn render_status_bar(&self, cx: &mut Context<Self>) -> AnyElement {
         let mut summary = folder_status_summary(&self.entries, &self.selection.selected_indices);
-        if let Some((total, _, loading)) = self.index_summary() {
-            summary.total_items = match total {
-                Some(n) if loading => format!("{} · Loading…", count_label(n, "item", "items")),
-                Some(n) => count_label(n, "item", "items"),
-                None => format!("{} · Searching…", summary.total_items),
-            };
+        let index = self.index_summary();
+        if let Some(index) = &index
+            && let Some(total) = index.total
+        {
+            summary.total_items = count_label(total, "item", "items");
+            if index.loading {
+                summary.total_items.push_str(" · Loading…");
+            }
         }
         let codebase_summary = self
             .codebase_summary
@@ -4184,6 +4285,10 @@ impl ExplorerView {
                     .flex_shrink_0()
                     .child(SharedString::from(summary.total_items)),
             )
+            .when_some(index.and_then(|index| index.notice), |bar, notice| {
+                bar.child(status_bar_separator().mr(px(4.0)))
+                    .child(self.render_index_status(notice, cx))
+            })
             .when_some(summary.selection_info, |this, selection_info| {
                 this.child(status_bar_separator()).child(
                     div()
@@ -4647,60 +4752,27 @@ impl ExplorerView {
                     }
                 }
                 .id("explorer-scroll")
+                .debug_selector(|| "explorer-scroll".into())
                 .flex_1()
                 .w_full()
                 .overflow_hidden(),
             )
-            .when(
-                self.index_summary()
-                    .is_some_and(|(_, incomplete, _)| incomplete),
-                |d| {
-                    d.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .px_3()
-                            .py_1()
-                            .text_size(px(13.))
-                            .bg(rgb(0xfff4ce))
-                            .child(if self.stale_index_search() {
-                                "Results may be incomplete"
-                            } else {
-                                "Index exclusions applied"
-                            })
-                            .when(self.stale_index_search(), |bar| {
-                                bar.child(
-                                    div()
-                                        .id("index-refresh")
-                                        .text_color(rgb(0x0067b8))
-                                        .child("Refresh index")
-                                        .on_click(cx.listener(|view, _: &ClickEvent, _, cx| {
-                                            super::search_index::refresh(cx, &view.path)
-                                        })),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .id("search-live")
-                                    .text_color(rgb(0x0067b8))
-                                    .child("Search live")
-                                    .on_click(cx.listener(|view, _: &ClickEvent, _, cx| {
-                                        view.search_live(cx)
-                                    })),
-                            ),
-                    )
-                },
-            )
             .when_some(self.operation_notice.as_ref(), |this, notice| {
                 this.child(render_operation_notice(notice))
             })
-            .when(self.recursive_search_is_working(), |this| {
-                this.child(linear_indeterminate(
-                    "recursive-search-linear-progress",
-                    LinearProgressStyle::explorer_copy_green(),
-                ))
-            })
+            // The first page can be visible while the index is still finding matches.
+            .when(
+                self.recursive_search_is_working()
+                    || self
+                        .index_summary()
+                        .is_some_and(|index| index.total.is_none()),
+                |this| {
+                    this.child(linear_indeterminate(
+                        "recursive-search-linear-progress",
+                        LinearProgressStyle::explorer_copy_green(),
+                    ))
+                },
+            )
             .when(!self.shared_chrome_hosted, |this| {
                 this.child(self.render_transfers(cx))
                     .child(self.render_status_bar(cx))

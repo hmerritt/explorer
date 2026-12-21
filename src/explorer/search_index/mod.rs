@@ -8,6 +8,8 @@ mod options;
 mod reconcile;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(super) use tests::install_test_index;
 
 use super::{
     filesystem,

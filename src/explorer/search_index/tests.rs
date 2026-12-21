@@ -1,6 +1,7 @@
 use super::filesystem::EntryVisibility;
 use super::*;
 use crate::explorer::recursive_search::{RecursiveSearchProgress, recursive_search_entries};
+use crate::explorer::search::IndexNotice;
 
 pub(super) fn fixture() -> (tempfile::TempDir, Source, Arc<Monitor>) {
     let temp = tempfile::tempdir().unwrap();
@@ -64,6 +65,173 @@ fn paths(s: &Source, q: &str) -> Vec<PathBuf> {
         .unwrap();
     assert_eq!(ids.len(), paths.len());
     paths
+}
+
+pub(in crate::explorer) fn install_test_index(
+    cx: &mut gpui::TestAppContext,
+) -> (tempfile::TempDir, PathBuf) {
+    let (temp, source, _monitor) = fixture();
+    cx.set_global(SearchIndexService {
+        state: Snapshot {
+            cache: source.database.parent().unwrap().to_owned(),
+            locations: vec![Location {
+                record: source.record,
+                status: Status::Ready,
+                sink: None,
+                count: 0,
+                bytes: 0,
+            }],
+            ..Default::default()
+        },
+        sender: None,
+        window: None,
+    });
+    (temp, source.root)
+}
+
+#[gpui::test]
+fn index_exclusions_menu_works_with_no_matches_and_reruns_the_query(cx: &mut gpui::TestAppContext) {
+    use crate::explorer::test_support::test_view_entity_at_path;
+    use gpui::{AppContext, Modifiers, point, px, size};
+
+    cx.update(|app| app.bind_keys(crate::app::platform_key_bindings()));
+    let (_temp, root) = install_test_index(cx);
+    fs::write(root.join("skip/only-live.txt"), b"").unwrap();
+    let (view, cx) = test_view_entity_at_path(cx, root.clone());
+    cx.simulate_resize(size(px(320.), px(360.)));
+    cx.update(|window, app| {
+        view.update(app, |v, cx| {
+            v.start_search_edit(window, cx);
+            v.search.recursive_enabled = true;
+            v.search.content = "only-live".into();
+            v.refresh_search_after_external_change(cx);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    let pending_trigger = cx.debug_bounds("index-status").unwrap();
+    let progress = cx.debug_bounds("recursive-search-linear-progress").unwrap();
+    assert_eq!(
+        progress.bottom(),
+        cx.debug_bounds("explorer-status-bar").unwrap().top()
+    );
+    cx.executor().advance_clock(Duration::from_millis(31));
+    cx.run_until_parked();
+    cx.read_entity(&view, |v, _| {
+        assert_eq!(v.index_summary().unwrap().total, Some(0))
+    });
+    let bar = cx.debug_bounds("explorer-status-bar").unwrap();
+    let results = cx.debug_bounds("explorer-scroll").unwrap();
+    let trigger = cx.debug_bounds("index-status").unwrap();
+    // The count stays at zero, with no extra status text while the query runs.
+    assert_eq!(pending_trigger.left(), trigger.left());
+    assert!(trigger.right() <= bar.right());
+    assert_eq!(results.bottom(), bar.top());
+    assert!(cx.debug_bounds("index-refresh").is_none());
+    assert!(cx.debug_bounds("search-live").is_none());
+
+    // GPUI retains old debug bounds across frames. Check dismissal on the view.
+    let toggle = |cx: &mut gpui::VisualTestContext, open| {
+        cx.simulate_click(trigger.center(), Modifiers::default());
+        cx.run_until_parked();
+        cx.read_entity(&view, |v, _| assert_eq!(v.search.index_menu_open, open));
+    };
+    toggle(cx, true);
+    let menu = cx.debug_bounds("index-status-menu").unwrap();
+    assert!(
+        menu.bottom() <= bar.top() && menu.left() >= px(0.) && menu.right() <= px(320.),
+        "{menu:?} {bar:?}"
+    );
+    assert_eq!(cx.debug_bounds("explorer-status-bar"), Some(bar));
+    assert_eq!(cx.debug_bounds("explorer-scroll"), Some(results));
+    cx.simulate_keystrokes("escape");
+    cx.read_entity(&view, |v, _| {
+        assert!(!v.search.index_menu_open);
+        assert_eq!(v.search_query(), "only-live");
+    });
+
+    toggle(cx, true);
+    toggle(cx, false);
+    toggle(cx, true);
+    cx.simulate_click(
+        point(bar.left() + px(8.), bar.center().y),
+        Modifiers::default(),
+    );
+    cx.run_until_parked();
+    cx.read_entity(&view, |v, _| assert!(!v.search.index_menu_open));
+    toggle(cx, true);
+    let live = cx.debug_bounds("search-live").unwrap();
+    cx.simulate_click(live.center(), Modifiers::default());
+    cx.run_until_parked();
+    cx.read_entity(&view, |v, _| {
+        assert!(!v.search.index_menu_open);
+        assert!(v.index_summary().is_none());
+    });
+    cx.executor().advance_clock(Duration::from_millis(201));
+    cx.run_until_parked();
+    cx.read_entity(&view, |v, _| {
+        assert_eq!(v.search_query(), "only-live");
+        assert_eq!(v.entries.len(), 1);
+        assert_eq!(v.entries[0].path, root.join("skip/only-live.txt"));
+    });
+}
+
+#[gpui::test]
+fn incomplete_index_actions_are_only_in_the_indexed_menu(cx: &mut gpui::TestAppContext) {
+    use crate::explorer::test_support::test_view_entity_at_path;
+    use gpui::{AppContext, Modifiers};
+
+    let (_temp, root) = install_test_index(cx);
+    let (tx, rx) = mpsc::channel();
+    cx.update(|app| app.global_mut::<SearchIndexService>().sender = Some(tx));
+    let (view, cx) = test_view_entity_at_path(cx, root.clone());
+    for (status, skipped, filtered) in [
+        (Status::Ready, 0, false),
+        (Status::Stale, 0, false),
+        (Status::Restoring, 0, true),
+        (Status::Ready, 1, true),
+    ] {
+        let incomplete = status != Status::Ready || skipped > 0;
+        cx.update_entity(&view, |v, cx| {
+            let location = &mut cx.global_mut::<SearchIndexService>().state.locations[0];
+            location.status = status;
+            location.record.skipped = skipped;
+            location.record.rules.excluded = if filtered {
+                vec![NativePath(root.join("skip"))]
+            } else {
+                vec![]
+            };
+            v.search.recursive_enabled = true;
+            v.search.content = "needle".into();
+            v.refresh_search_after_external_change(cx);
+            assert_eq!(
+                v.index_summary().unwrap().notice,
+                incomplete.then_some(IndexNotice::Incomplete)
+            );
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(31));
+        cx.run_until_parked();
+        let results = cx.debug_bounds("explorer-scroll").unwrap();
+        assert_eq!(
+            results.bottom(),
+            cx.debug_bounds("explorer-status-bar").unwrap().top()
+        );
+        if !incomplete {
+            assert!(cx.debug_bounds("index-status").is_none());
+            continue;
+        }
+        let trigger = cx.debug_bounds("index-status").unwrap();
+        cx.simulate_click(trigger.center(), Modifiers::default());
+        let menu = cx.debug_bounds("index-status-menu").unwrap();
+        let refresh = cx.debug_bounds("index-refresh").unwrap();
+        let live = cx.debug_bounds("search-live").unwrap();
+        assert!(menu.contains(&refresh.center()) && menu.contains(&live.center()));
+        cx.simulate_click(refresh.center(), Modifiers::default());
+        assert!(matches!(rx.try_recv(), Ok(Command::Build(path, _)) if path == root));
+        cx.read_entity(&view, |v, _| assert!(!v.search.index_menu_open));
+    }
 }
 
 #[test]
@@ -202,7 +370,10 @@ fn indexed_view_pages_and_selects_all(cx: &mut gpui::TestAppContext) {
     cx.run_until_parked();
     cx.update(|_, app| {
         view.update(app, |v, cx| {
-            assert_eq!(v.index_summary(), Some((Some(1200), true, false)));
+            let index = v.index_summary().unwrap();
+            assert_eq!(index.total, Some(1200));
+            assert_eq!(index.notice, Some(IndexNotice::Exclusions));
+            assert!(!index.loading);
             assert_eq!(v.entries.len(), PAGE);
             assert!(v.request_index_rows(Demand::More, cx));
         })
@@ -216,7 +387,7 @@ fn indexed_view_pages_and_selects_all(cx: &mut gpui::TestAppContext) {
     cx.update(|_, app| {
         view.update(app, |v, cx| {
             assert_eq!(v.selected_paths().len(), 1);
-            assert_eq!(v.index_summary().unwrap().0, Some(1200));
+            assert_eq!(v.index_summary().unwrap().total, Some(1200));
             assert!(v.request_index_rows(Demand::SelectAll, cx));
         })
     });

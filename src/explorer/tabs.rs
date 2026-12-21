@@ -2855,6 +2855,7 @@ impl Render for ExplorerTabs {
                         self.tab_context_menu.is_some() || self.split_resize_drag.is_some();
                     if view.pane_active != active {
                         view.pane_active = active;
+                        view.search.index_menu_open = false;
                         cx.notify();
                     }
                 });
@@ -8404,6 +8405,59 @@ mod tests {
             })
         });
         cx.read_entity(&left_view, |view, _| assert_eq!(view.path(), destination));
+    }
+
+    #[gpui::test]
+    fn index_status_menu_follows_the_active_pane(cx: &mut TestAppContext) {
+        cx.set_global(SettingsState::for_test(ExplorerSettings::default()));
+        let (_temp, root) = crate::explorer::search_index::install_test_index(cx);
+        let (tabs, cx) = test_tabs_at_path(cx, root.join("a"));
+        cx.update(|window, app| {
+            tabs.update(app, |tabs, cx| {
+                tabs.add_background_tab(root, window, cx);
+                assert!(tabs.split_tab_into_pane(
+                    tabs.tabs[1].id,
+                    tabs.active_tab,
+                    tabs.tabs[0].active_pane,
+                    SplitDirection::Right,
+                    window,
+                    cx,
+                ));
+                tabs.active_tab()
+                    .unwrap()
+                    .active_view()
+                    .update(cx, |view, cx| {
+                        view.search.recursive_enabled = true;
+                        view.search.content = "needle".into();
+                        view.refresh_search_after_external_change(cx);
+                        cx.notify();
+                    });
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+        click_selector(cx, "index-status");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("index-status-menu").is_some());
+
+        for (direction, visible) in [(SplitDirection::Left, false), (SplitDirection::Right, true)] {
+            cx.update(|window, app| {
+                tabs.update(app, |tabs, cx| {
+                    assert!(tabs.focus_adjacent_pane(direction, window, cx));
+                    cx.notify();
+                });
+            });
+            cx.run_until_parked();
+            let active = active_test_view(&tabs, cx);
+            cx.read_entity(&active, |view, _| {
+                assert_eq!(
+                    view.index_summary()
+                        .is_some_and(|index| index.notice.is_some()),
+                    visible
+                );
+                assert!(!view.search.index_menu_open);
+            });
+        }
     }
 
     #[gpui::test]
