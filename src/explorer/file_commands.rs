@@ -602,39 +602,40 @@ impl ExplorerView {
         move_sources: bool,
         cx: &mut Context<Self>,
     ) {
-        use super::filesystem::{FileOperationPhase, FileOperationProgress};
+        use super::portable_devices::CopyPlan;
 
         let origin = self.path.clone();
         let revision = self.clipboard_target_revision;
         let cancel = job.cancel.clone();
         let total = sources.len();
-        let progress = FileOperationProgress {
-            kind: if move_sources {
-                FileOperationKind::Move
-            } else {
-                FileOperationKind::Copy
-            },
-            phase: if move_sources {
-                FileOperationPhase::Moving
-            } else {
-                FileOperationPhase::Copying
-            },
-            items_only: true,
-            total_files: total,
-            current_item: sources.first().cloned(),
-            completed_files: 0,
-            total_bytes: 0,
-            copied_bytes: 0,
-            verified_bytes: 0,
-            work_total_bytes: 0,
-            work_completed_bytes: 0,
-            cancellable: true,
-        };
-        *job.progress.lock().unwrap() = Some(progress);
-        job.pausable.set(true);
         cx.spawn(async move |this, cx| {
             let mut completed = Vec::new();
             let mut failure = None;
+            // The transfer window shows Preparing… until the first snapshot.
+            let state = job.progress.clone();
+            let mut plan = match CopyPlan::prepare(
+                &sources,
+                &destination,
+                move_sources,
+                cancel.clone(),
+                move |p| {
+                    *state.lock().unwrap() = Some(p.clone());
+                },
+            )
+            .await
+            {
+                Ok(plan) => plan,
+                Err(error) => {
+                    let _ = this.update(cx, |view, cx| {
+                        job.finish(view, cx);
+                        if !cancel.load(Ordering::Acquire) {
+                            view.set_error_notice(error);
+                        }
+                    });
+                    return;
+                }
+            };
+            job.pausable.set(true);
             for source in sources {
                 let worker = loop {
                     if let Some(worker) = job.pause.try_enter() {
@@ -647,7 +648,9 @@ impl ExplorerView {
                 if cancel.load(Ordering::Acquire) {
                     break;
                 }
-                if let Some(p) = job.progress.lock().unwrap().as_mut() {
+                if plan.is_none()
+                    && let Some(p) = job.progress.lock().unwrap().as_mut()
+                {
                     p.current_item = Some(source.clone());
                     p.completed_files = completed.len();
                 }
@@ -656,6 +659,7 @@ impl ExplorerView {
                     destination.clone(),
                     move_sources,
                     cancel.clone(),
+                    &mut plan,
                 )
                 .await;
                 drop(worker);
@@ -669,6 +673,11 @@ impl ExplorerView {
                         break;
                     }
                 }
+            }
+            if completed.len() == total
+                && let Some(plan) = plan.as_mut()
+            {
+                plan.finish();
             }
             let _ = this.update(cx, |view, cx| {
                 job.finish(view, cx);

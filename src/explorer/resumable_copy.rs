@@ -1731,7 +1731,9 @@ fn sync_parent_directory(_: &Path) {}
 mod tests {
     use super::*;
     use crate::explorer::{
-        filesystem::{FileOperationKind, FileOperationProgress, set_test_path_volume_key},
+        filesystem::{
+            FileOperationKind, FileOperationProgress, FileProgressMode, set_test_path_volume_key,
+        },
         test_support::TempDir,
     };
     use filetime::FileTime;
@@ -1745,7 +1747,7 @@ mod tests {
             verified_bytes: 0,
             work_total_bytes: total_bytes,
             work_completed_bytes: 0,
-            items_only: false,
+            mode: FileProgressMode::Bytes,
             total_files: 1,
             completed_files: 0,
             current_item: None,

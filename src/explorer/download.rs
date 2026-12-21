@@ -95,7 +95,7 @@ impl DownloadSpeedTracker {
         *self = Self::default();
     }
 
-    fn record(&mut self, captured_at: Instant, bytes: u64) {
+    pub(super) fn record(&mut self, captured_at: Instant, bytes: u64) {
         if let Some(&(last_time, last_bytes)) = self.samples.back() {
             if captured_at < last_time {
                 return;
@@ -126,7 +126,7 @@ impl DownloadSpeedTracker {
         }
     }
 
-    fn speed(&self, now: Instant) -> Option<f64> {
+    pub(super) fn speed(&self, now: Instant) -> Option<f64> {
         let &(first_time, _) = self.samples.front()?;
         let &(last_time, last_bytes) = self.samples.back()?;
         if !self.has_progress

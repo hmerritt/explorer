@@ -25,7 +25,11 @@ use xxhash_rust::xxh3::xxh3_64;
 
 use crate::explorer::entry::FileEntry;
 
+mod copy;
+pub(super) use copy::CopyPlan;
+
 const PORTABLE_OPEN_CACHE_DIRECTORY: &str = "portable-open-v1";
+const TRANSFER_BLOCK_SIZE: usize = 256 * 1024;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(super) struct LocationCapabilities {
@@ -526,22 +530,37 @@ pub(super) async fn run_command<T: Send + 'static>(
     run_work(path, Priority::Interactive, action).await
 }
 
+fn transfer_device<'a>(source: &'a Path, destination: &'a Path) -> &'a Path {
+    if is_portable_path(source) {
+        source
+    } else {
+        destination
+    }
+}
+
 pub(super) async fn transfer_item(
     source: PathBuf,
     destination: PathBuf,
     move_source: bool,
     cancel: Arc<AtomicBool>,
+    plan: &mut Option<CopyPlan>,
 ) -> Result<PathBuf, String> {
-    let device = if is_portable_path(&source) {
-        &source
-    } else {
-        &destination
-    }
-    .clone();
-    run_work(&device, Priority::Transfer, move || {
-        copy_item(&source, &destination, move_source, &cancel, &mut Vec::new())
+    let device = transfer_device(&source, &destination).to_owned();
+    let mut active = plan.take();
+    let (path, updated) = run_work(&device, Priority::Transfer, move || {
+        let path = copy_item(
+            &source,
+            &destination,
+            move_source,
+            &cancel,
+            &mut Vec::new(),
+            active.as_mut(),
+        )?;
+        Ok((path, active))
     })
-    .await
+    .await?;
+    *plan = updated;
+    Ok(path)
 }
 
 // Every thumbnail must send a completion, even when a phone disappears
@@ -870,14 +889,20 @@ pub(super) fn write_file(parent: &Path, name: &str, bytes: &[u8]) -> Result<Path
     upload_stream(parent, name, bytes.len() as u64, Box::pin(input))
 }
 
-fn upload_local_file(parent: &Path, name: &str, source: &Path) -> Result<PathBuf, String> {
-    let size = std::fs::metadata(source)
-        .map_err(|error| format!("Could not read {}: {error}", source.display()))?
-        .len();
+fn upload_local_file(
+    parent: &Path,
+    name: &str,
+    source: &Path,
+    mut plan: Option<&mut CopyPlan>,
+) -> Result<PathBuf, String> {
     let file = std::fs::File::open(source)
         .map_err(|error| format!("Could not open {}: {error}", source.display()))?;
+    let size = file.metadata().map_err(|error| error.to_string())?.len();
+    if let Some(plan) = plan.as_deref_mut() {
+        plan.upload_size(size);
+    }
     let input = stream::unfold(file, |mut file| async move {
-        let mut buffer = vec![0; 256 * 1024];
+        let mut buffer = vec![0; TRANSFER_BLOCK_SIZE];
         match file.read(&mut buffer) {
             Ok(0) => None,
             Ok(read) => {
@@ -887,7 +912,14 @@ fn upload_local_file(parent: &Path, name: &str, source: &Path) -> Result<PathBuf
             Err(error) => Some((Err(error), file)),
         }
     });
-    upload_with_priority(parent, name, size, Box::pin(input), Priority::Transfer)
+    upload_with_priority(
+        parent,
+        name,
+        size,
+        Box::pin(input),
+        Priority::Transfer,
+        plan,
+    )
 }
 
 fn upload_stream(
@@ -896,7 +928,7 @@ fn upload_stream(
     size: u64,
     input: Pin<Box<dyn Stream<Item = Result<Bytes, io::Error>> + Send>>,
 ) -> Result<PathBuf, String> {
-    upload_with_priority(parent, name, size, input, Priority::Interactive)
+    upload_with_priority(parent, name, size, input, Priority::Interactive, None)
 }
 
 fn upload_with_priority(
@@ -905,6 +937,7 @@ fn upload_with_priority(
     size: u64,
     input: Pin<Box<dyn Stream<Item = Result<Bytes, io::Error>> + Send>>,
     priority: Priority,
+    plan: Option<&mut CopyPlan>,
 ) -> Result<PathBuf, String> {
     let current = node(parent).ok_or_else(|| "Portable location not found.".to_owned())?;
     let storage_id = current
@@ -916,11 +949,21 @@ fn upload_with_priority(
     let (session, turn) = device_request(&current, priority)?;
     let storage =
         block_on(session.device.storage(storage_id)).map_err(|error| guidance_for_error(&error))?;
-    let handle = match block_on(storage.upload(
-        current.object_handle,
-        NewObjectInfo::file(name, size),
-        input,
-    )) {
+    let info = NewObjectInfo::file(name, size);
+    let result = if let Some(plan) = plan {
+        block_on(
+            storage.upload_with_progress(current.object_handle, info, input, |progress| {
+                if plan.cancelled() {
+                    return std::ops::ControlFlow::Break(());
+                }
+                plan.transferred(progress.bytes_transferred);
+                std::ops::ControlFlow::Continue(())
+            }),
+        )
+    } else {
+        block_on(storage.upload(current.object_handle, info, input))
+    };
+    let handle = match result {
         Ok(handle) => handle,
         Err(error) => {
             let message = guidance_for_error(&error.source);
@@ -1024,7 +1067,12 @@ pub(super) fn download(path: &Path) -> Result<Vec<u8>, String> {
     block_on(storage.download_to_vec(handle)).map_err(|error| guidance_for_error(&error))
 }
 
-fn download_to_path(path: &Path, target: &Path, priority: Priority) -> Result<(), String> {
+fn download_to_path(
+    path: &Path,
+    target: &Path,
+    priority: Priority,
+    mut plan: Option<&mut CopyPlan>,
+) -> Result<(), String> {
     let current = node(path).ok_or_else(|| "Portable location not found.".to_owned())?;
     let storage_id = current
         .storage_id
@@ -1038,23 +1086,45 @@ fn download_to_path(path: &Path, target: &Path, priority: Priority) -> Result<()
     let mut output = std::fs::File::create_new(target)
         .map_err(|error| format!("Could not create {}: {error}", target.display()))?;
     let result = block_on(async {
-        let mut write = |data: &[u8]| {
-            output
-                .write_all(data)
-                .map_err(|e| format!("Could not write {}: {e}", target.display()))
+        let mut written = 0;
+        let mut write = |data: &[u8], mut plan: Option<&mut CopyPlan>| -> Result<(), String> {
+            // A provider can hand us a whole read window (or file) at once.
+            // Bound local writes so cancellation and progress follow actual I/O.
+            for block in data.chunks(TRANSFER_BLOCK_SIZE) {
+                if plan.as_ref().is_some_and(|plan| plan.cancelled()) {
+                    return Err("Transfer cancelled.".into());
+                }
+                output
+                    .write_all(block)
+                    .map_err(|e| format!("Could not write {}: {e}", target.display()))?;
+                written += block.len() as u64;
+                if let Some(plan) = plan.as_deref_mut() {
+                    plan.transferred(written);
+                }
+            }
+            Ok(())
         };
         // Forward-only WPD streams may re-read the entire prefix on each seek.
         // Use bounded reads only for providers with native partial reads.
         let expected = if !cfg!(windows)
             && current.capabilities.supports_partial_download
-            && current.size.is_some_and(|size| size > 8 * 1024 * 1024)
+            && current
+                .size
+                .and_then(copy::device_size)
+                .is_some_and(|size| size > 8 * 1024 * 1024)
         {
             let mut download = storage
                 .download_windowed_default(handle)
                 .await
                 .map_err(|error| guidance_for_error(&error))?;
+            if let Some(plan) = plan.as_deref_mut() {
+                plan.download_size(download.size());
+            }
             while let Some(chunk) = download.next_window().await {
-                write(&chunk.map_err(|error| guidance_for_error(&error))?)?;
+                write(
+                    &chunk.map_err(|error| guidance_for_error(&error))?,
+                    plan.as_deref_mut(),
+                )?;
                 if download.offset() < download.size() {
                     let queue = turn.0.clone();
                     drop(turn);
@@ -1068,8 +1138,14 @@ fn download_to_path(path: &Path, target: &Path, priority: Priority) -> Result<()
                 .download(handle, ByteRange::Full)
                 .await
                 .map_err(|error| guidance_for_error(&error))?;
+            if let Some(plan) = plan.as_deref_mut() {
+                plan.download_size(download.size());
+            }
             while let Some(chunk) = download.next_chunk().await {
-                write(&chunk.map_err(|error| guidance_for_error(&error))?)?;
+                write(
+                    &chunk.map_err(|error| guidance_for_error(&error))?,
+                    plan.as_deref_mut(),
+                )?;
             }
             download.size()
         };
@@ -1104,12 +1180,47 @@ struct CopiedItem {
     modified: Option<SystemTime>,
 }
 
+fn local_source_metadata(source: &Path) -> Result<std::fs::Metadata, String> {
+    let meta = std::fs::symlink_metadata(source)
+        .map_err(|error| format!("Could not inspect {}: {error}", source.display()))?;
+    if !meta.is_file() && !meta.is_dir() {
+        return Err(format!(
+            "Cannot transfer link or special item {}.",
+            source.display()
+        ));
+    }
+    Ok(meta)
+}
+
+fn source_children(
+    source: &Path,
+    cancel: Option<&mtp_rs::CancelToken>,
+) -> Result<Vec<PathBuf>, String> {
+    if is_portable_path(source) {
+        return list_objects(source, Priority::Transfer, cancel)
+            .map(|entries| entries.into_iter().map(|entry| entry.path).collect())
+            .map_err(|error| error.to_string());
+    }
+    std::fs::read_dir(source)
+        .map_err(|error| format!("Could not read {}: {error}", source.display()))?
+        .map(|entry| {
+            if cancel.is_some_and(mtp_rs::CancelToken::is_cancelled) {
+                return Err("Transfer cancelled.".to_owned());
+            }
+            entry
+                .map(|e| e.path())
+                .map_err(|e| format!("Could not enumerate {}: {e}", source.display()))
+        })
+        .collect()
+}
+
 fn copy_item(
     source: &Path,
     destination: &Path,
     move_source: bool,
     cancel: &AtomicBool,
     copied_items: &mut Vec<CopiedItem>,
+    mut plan: Option<&mut CopyPlan>,
 ) -> Result<PathBuf, String> {
     if cancel.load(Ordering::Relaxed) {
         return Err("Transfer cancelled.".into());
@@ -1142,53 +1253,46 @@ fn copy_item(
     let local = if is_portable_path(source) {
         None
     } else {
-        let meta = std::fs::symlink_metadata(source)
-            .map_err(|error| format!("Could not inspect {}: {error}", source.display()))?;
-        if !meta.is_file() && !meta.is_dir() {
-            return Err(format!(
-                "Cannot transfer link or special item {}.",
-                source.display()
-            ));
-        }
-        Some(meta)
+        Some(local_source_metadata(source)?)
     };
     let source_is_dir = local
         .as_ref()
         .map_or_else(|| is_dir(source), std::fs::Metadata::is_dir);
+    let scanned = plan
+        .as_deref_mut()
+        .map(|plan| plan.begin(source, source_is_dir))
+        .transpose()?;
     let copied = if source_is_dir {
         let folder = create_destination_folder(destination, &name)?;
-        let children = if is_portable_path(source) {
-            list_with_priority(source, Priority::Transfer).map_err(|error| error.to_string())?
-        } else {
-            std::fs::read_dir(source)
-                .map_err(|error| format!("Could not read {}: {error}", source.display()))?
-                .map(|entry| {
-                    let path = entry
-                        .map_err(|e| format!("Could not enumerate {}: {e}", source.display()))?
-                        .path();
-                    FileEntry::from_path(path.clone())
-                        .ok_or_else(|| format!("Could not inspect {}.", path.display()))
-                })
-                .collect::<Result<Vec<_>, String>>()?
+        let children = match scanned {
+            Some(children) => children,
+            None => source_children(source, None)?,
         };
         for child in children {
-            copy_item(&child.path, &folder, false, cancel, copied_items)?;
+            copy_item(
+                &child,
+                &folder,
+                false,
+                cancel,
+                copied_items,
+                plan.as_deref_mut(),
+            )?;
         }
         folder
     } else if is_portable_path(destination) {
         if is_portable_path(source) {
             let temporary = transfer_temporary_path(&name);
-            download_to_path(source, &temporary, Priority::Transfer)?;
-            let result = upload_local_file(destination, &name, &temporary);
+            download_to_path(source, &temporary, Priority::Transfer, None)?;
+            let result = upload_local_file(destination, &name, &temporary, None);
             let _ = std::fs::remove_file(&temporary);
             result?
         } else {
-            upload_local_file(destination, &name, source)?
+            upload_local_file(destination, &name, source, plan.as_deref_mut())?
         }
     } else {
         let target = destination.join(&name);
         if is_portable_path(source) {
-            download_to_path(source, &target, Priority::Transfer)?;
+            download_to_path(source, &target, Priority::Transfer, plan.as_deref_mut())?;
         } else {
             let mut input = std::fs::File::open(source).map_err(|e| e.to_string())?;
             let mut output = std::fs::File::create_new(&target).map_err(|e| e.to_string())?;
@@ -1197,7 +1301,11 @@ fn copy_item(
         target
     };
 
-    if let Some(meta) = local {
+    if let Some(plan) = plan {
+        if !source_is_dir {
+            plan.finish_file();
+        }
+    } else if let Some(meta) = local {
         copied_items.push(CopiedItem {
             path: source.to_owned(),
             directory: meta.is_dir(),
@@ -1381,7 +1489,7 @@ pub(super) fn materialize_for_open(path: &Path) -> io::Result<PathBuf> {
         std::process::id(),
         VERSION.fetch_add(1, Ordering::Relaxed)
     ));
-    download_to_path(path, &target, Priority::Interactive).map_err(io::Error::other)?;
+    download_to_path(path, &target, Priority::Interactive, None).map_err(io::Error::other)?;
     Ok(target)
 }
 
@@ -1685,7 +1793,7 @@ pub(super) mod tests {
             let file = local.path().join("a.txt");
             std::fs::write(&file, b"original").unwrap();
             let remote = write_file(&storage, "a.txt", b"remote").unwrap();
-            assert!(download_to_path(&remote, &file, Priority::Transfer).is_err());
+            assert!(download_to_path(&remote, &file, Priority::Transfer, None).is_err());
             assert_eq!(std::fs::read(&file).unwrap(), b"original");
             let dir = local.path().join("folder");
             std::fs::create_dir(&dir).unwrap();
@@ -1696,12 +1804,22 @@ pub(super) mod tests {
                     dir.clone(),
                     readonly.clone(),
                     true,
-                    cancel.clone()
+                    cancel.clone(),
+                    &mut None,
                 ))
                 .is_err()
             );
             cancel.store(true, Ordering::Relaxed);
-            assert!(block_on(transfer_item(dir.clone(), storage.clone(), true, cancel)).is_err());
+            assert!(
+                block_on(transfer_item(
+                    dir.clone(),
+                    storage.clone(),
+                    true,
+                    cancel,
+                    &mut None
+                ))
+                .is_err()
+            );
             assert!(!backing.join("folder").exists());
             assert_eq!(std::fs::read(dir.join("payload")).unwrap(), b"keep");
             assert_eq!(std::fs::read(backing.join("a.txt")).unwrap(), b"remote");
@@ -1723,6 +1841,7 @@ pub(super) mod tests {
                 storage.clone(),
                 true,
                 Arc::new(AtomicBool::new(false)),
+                &mut None,
             ))
             .unwrap();
             assert!(!folder.exists());
@@ -1940,6 +2059,7 @@ pub(super) mod tests {
             sd_card.clone(),
             false,
             cancel.clone(),
+            &mut None,
         ))
         .expect("copy between storages");
         assert_eq!(
@@ -1953,6 +2073,7 @@ pub(super) mod tests {
             local_destination.path().to_path_buf(),
             false,
             cancel,
+            &mut None,
         ))
         .expect("copy out");
         assert_eq!(

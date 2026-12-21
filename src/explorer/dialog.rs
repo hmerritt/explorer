@@ -23,10 +23,10 @@ use crate::explorer::{
     entry::FileEntry,
     filesystem::{
         FileConflictBatch, FileOperationKind, FileOperationPhase, FileOperationProgress,
-        RemoteDeletePhase, RemoteDeleteProgress,
+        FileProgressMode, RemoteDeletePhase, RemoteDeleteProgress,
     },
     folder_size::{FolderSizeError, calculate_folder_size},
-    formatting::{format_size, format_timestamp, format_transfer_rate},
+    formatting::{format_size, format_timestamp, format_transfer_rate, format_transfer_remaining},
     icons::{
         DELETE_FILE_DIALOG_ICON, DELETE_FOLDER_DIALOG_ICON, DELETE_MIXED_DIALOG_ICON,
         LARGE_GENERIC_FILE_ICON, image_icon,
@@ -163,10 +163,11 @@ struct FileOperationSpeedSample {
     captured_at: Instant,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct FileOperationSpeedTracker {
     last_sample: Option<FileOperationSpeedSample>,
     current_rate: Option<f64>,
+    portable_speed: super::download::DownloadSpeedTracker,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -606,6 +607,17 @@ impl ExplorerDialog {
     }
 
     fn update_file_operation_speed(&mut self, captured_at: Instant) {
+        if self
+            .file_operation_progress
+            .as_ref()
+            .is_some_and(|p| p.mode == FileProgressMode::PortableCopy)
+            && self.transfer.as_ref().is_some_and(|job| {
+                job.phase.get() != Phase::Running || job.cancel.load(Ordering::Relaxed)
+            })
+        {
+            self.file_operation_speed.reset();
+            return;
+        }
         self.file_operation_speed
             .record(self.file_operation_progress.as_ref(), captured_at);
     }
@@ -838,6 +850,13 @@ impl ExplorerDialog {
             .map(|p| p.kind.progress_title())
             .or_else(|| transfer.map(|t| t.title))
             .unwrap_or("Working");
+        let title = match progress.as_ref() {
+            Some(p) if p.mode == FileProgressMode::PortableCopy && p.total_bytes > 0 => {
+                let percent = (p.percent().unwrap_or_default() * 100.0) as u32;
+                format!("{title} — {percent}% complete")
+            }
+            _ => title.to_owned(),
+        };
         let mut item_label = progress
             .as_ref()
             .map(file_operation_item_label)
@@ -870,15 +889,16 @@ impl ExplorerDialog {
         let speed_label = self
             .file_operation_speed
             .current_rate()
-            .filter(|_| phase == Phase::Running)
-            .map(format_transfer_rate);
+            .filter(|_| {
+                phase == Phase::Running
+                    && !transfer.is_some_and(|job| job.cancel.load(Ordering::Relaxed))
+            })
+            .map(|rate| file_operation_speed_label(progress.as_ref(), rate));
         let cancellable = transfer
             .is_none_or(|j| j.cancellable.get() && !j.cancel.load(Ordering::Relaxed))
             && phase != Phase::Conflict
             && progress.as_ref().is_none_or(|p| p.cancellable);
-        let show_terminate = progress
-            .as_ref()
-            .is_some_and(|p| p.kind == FileOperationKind::Copy && p.cancellable && !p.items_only);
+        let show_terminate = progress.as_ref().is_some_and(show_terminate_button);
         let body = div()
             .id("file-operation-progress")
             .flex()
@@ -887,7 +907,7 @@ impl ExplorerDialog {
             .child(
                 div()
                     .text_size(px(PROGRESS_DIALOG_TITLE_TEXT_SIZE))
-                    .child(SharedString::from(title.to_owned())),
+                    .child(SharedString::from(title)),
             )
             .child(
                 div()
@@ -1797,12 +1817,33 @@ fn file_operation_progress_bar_mode(
 ) -> FileOperationProgressBarMode {
     if progress.is_some_and(|progress| {
         progress.phase == FileOperationPhase::Resuming
-            || (progress.items_only && progress.completed_files == 0)
+            || (progress.mode == FileProgressMode::Items && progress.completed_files == 0)
     }) {
         FileOperationProgressBarMode::Indeterminate
     } else {
         FileOperationProgressBarMode::Determinate
     }
+}
+
+fn show_terminate_button(progress: &FileOperationProgress) -> bool {
+    progress.kind == FileOperationKind::Copy
+        && progress.cancellable
+        && progress.mode == FileProgressMode::Bytes
+}
+
+fn file_operation_speed_label(progress: Option<&FileOperationProgress>, rate: f64) -> String {
+    let speed = format_transfer_rate(rate);
+    if let Some(p) = progress
+        && p.mode == FileProgressMode::PortableCopy
+        && p.phase == FileOperationPhase::Copying
+        && p.total_bytes > p.copied_bytes
+        && rate > 0.0
+        && let Ok(time) =
+            Duration::try_from_secs_f64((p.total_bytes - p.copied_bytes) as f64 / rate)
+    {
+        return format!("{speed} · {} left", format_transfer_remaining(time));
+    }
+    speed
 }
 
 impl FileOperationSpeedTracker {
@@ -1819,6 +1860,14 @@ impl FileOperationSpeedTracker {
             self.reset();
             return None;
         };
+
+        // MTP can deliver a whole read window at once. Average the bursts
+        // instead of extrapolating an ETA from a single UI refresh.
+        if progress.mode == FileProgressMode::PortableCopy {
+            self.portable_speed.record(captured_at, bytes);
+            self.current_rate = self.portable_speed.speed(captured_at);
+            return self.current_rate;
+        }
 
         let sample = FileOperationSpeedSample {
             phase: progress.phase,
@@ -1859,8 +1908,7 @@ impl FileOperationSpeedTracker {
     }
 
     fn reset(&mut self) {
-        self.last_sample = None;
-        self.current_rate = None;
+        *self = Self::default();
     }
 }
 
@@ -1880,7 +1928,7 @@ fn transfer_rate_between_samples(
 }
 
 fn file_operation_transfer_bytes(progress: &FileOperationProgress) -> Option<u64> {
-    if progress.items_only {
+    if progress.mode == FileProgressMode::Items {
         return None;
     }
     match progress.phase {
@@ -1936,7 +1984,17 @@ fn file_operation_item_label(progress: &FileOperationProgress) -> String {
         return action.to_owned();
     }
 
-    if progress.items_only {
+    if progress.mode == FileProgressMode::PortableCopy {
+        let copied = format_size(Some(progress.copied_bytes));
+        if progress.total_bytes == 0 {
+            return format!(
+                "{} of {} files ({copied})",
+                progress.completed_files, progress.total_files
+            );
+        }
+        return format!("{copied} of {}", format_size(Some(progress.total_bytes)));
+    }
+    if progress.mode == FileProgressMode::Items {
         return format!(
             "{action} {} of {} items",
             progress.completed_files, progress.total_files
@@ -2992,6 +3050,56 @@ mod tests {
     }
 
     #[test]
+    fn portable_copy_bar_uses_bytes_or_files_without_losing_speed() {
+        let mut progress = test_progress();
+        progress.mode = FileProgressMode::PortableCopy;
+        progress.total_bytes = 0;
+        progress.work_total_bytes = 0;
+        progress.total_files = 4;
+        let mut tracker = FileOperationSpeedTracker::default();
+        let now = Instant::now();
+        assert_eq!(
+            file_operation_progress_bar_mode(Some(&progress)),
+            FileOperationProgressBarMode::Determinate
+        );
+        assert_eq!(progress.percent(), Some(0.0));
+        assert_eq!(tracker.record(Some(&progress), now), None);
+        progress.completed_files = 1;
+        progress.add_copied_bytes(1024);
+        let rate = tracker
+            .record(Some(&progress), now + Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(progress.percent(), Some(0.25));
+        assert_eq!(
+            file_operation_item_label(&progress),
+            "1 of 4 files (1.0 KB)"
+        );
+        assert_eq!(
+            file_operation_speed_label(Some(&progress), rate),
+            "1.00 KB/s"
+        );
+
+        progress.total_bytes = 8192;
+        progress.work_total_bytes = 8192;
+        assert_eq!(progress.percent(), Some(0.125));
+        assert_eq!(file_operation_item_label(&progress), "1.0 KB of 8.0 KB");
+        assert_eq!(
+            file_operation_speed_label(Some(&progress), rate),
+            "1.00 KB/s · 7s left"
+        );
+        let stalled = tracker
+            .record(Some(&progress), now + Duration::from_secs(7))
+            .unwrap();
+        assert_eq!(stalled, 0.0);
+        assert!(!file_operation_speed_label(Some(&progress), stalled).contains("left"));
+        progress.add_copied_bytes(7168);
+        assert!(!file_operation_speed_label(Some(&progress), rate).contains("left"));
+        assert_eq!(progress.percent(), Some(0.99));
+        progress.phase = FileOperationPhase::Finished;
+        assert_eq!(progress.percent(), Some(1.0));
+    }
+
+    #[test]
     fn progress_dialog_verifying_status_uses_verified_bytes() {
         let mut progress = test_progress();
         progress.phase = FileOperationPhase::Verifying;
@@ -3185,6 +3293,38 @@ mod tests {
         });
 
         assert!(cancel.load(Ordering::Relaxed));
+    }
+
+    #[gpui::test]
+    fn portable_copy_keeps_cancel_without_terminate_and_resets_speed_on_pause(
+        cx: &mut TestAppContext,
+    ) {
+        let mut progress = test_progress();
+        progress.mode = FileProgressMode::PortableCopy;
+        progress.total_bytes = 10240;
+        progress.work_total_bytes = 10240;
+        let (_view, dialog, cx) = test_progress_row(cx, progress);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("file-operation-terminate").is_none());
+        assert!(cx.debug_bounds("file-operation-cancel").is_some());
+        dialog.update(cx, |dialog, _| {
+            let job = dialog.transfer.clone().unwrap();
+            let now = Instant::now();
+            dialog.update_file_operation_speed(now);
+            dialog
+                .file_operation_progress
+                .as_mut()
+                .unwrap()
+                .add_copied_bytes(1024);
+            dialog.update_file_operation_speed(now + Duration::from_secs(1));
+            assert_eq!(dialog.file_operation_speed.current_rate(), Some(1024.0));
+            job.phase.set(Phase::Paused);
+            dialog.update_file_operation_speed(now + Duration::from_secs(2));
+            assert_eq!(dialog.file_operation_speed.current_rate(), None);
+            job.phase.set(Phase::Running);
+            dialog.update_file_operation_speed(now + Duration::from_secs(10));
+            assert_eq!(dialog.file_operation_speed.current_rate(), None);
+        });
     }
 
     #[gpui::test]
@@ -3534,7 +3674,7 @@ mod tests {
             verified_bytes: 0,
             work_total_bytes: 1,
             work_completed_bytes: 0,
-            items_only: false,
+            mode: FileProgressMode::Bytes,
             total_files: 1,
             completed_files: 0,
             current_item: None,

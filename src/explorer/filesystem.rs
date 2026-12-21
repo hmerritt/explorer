@@ -2768,7 +2768,7 @@ pub(super) fn extract_archive_entries_to_directory(
         verified_bytes: 0,
         work_total_bytes: archive_size,
         work_completed_bytes: 0,
-        items_only: false,
+        mode: FileProgressMode::Bytes,
         total_files: entries.len(),
         completed_files: 0,
         current_item: None,
@@ -3032,6 +3032,15 @@ pub(super) enum FileOperationPhase {
     Cancelled,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum FileProgressMode {
+    Bytes,
+    // Native device operations and moves report only completed selections.
+    Items,
+    // Streamed copies always measure bytes, even when the total is unknown.
+    PortableCopy,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct FileOperationProgress {
     pub(super) kind: FileOperationKind,
@@ -3041,8 +3050,7 @@ pub(super) struct FileOperationProgress {
     pub(super) verified_bytes: u64,
     pub(super) work_total_bytes: u64,
     pub(super) work_completed_bytes: u64,
-    // MTP transfers have no reliable total byte count without walking the phone.
-    pub(super) items_only: bool,
+    pub(super) mode: FileProgressMode,
     pub(super) total_files: usize,
     pub(super) completed_files: usize,
     pub(super) current_item: Option<PathBuf>,
@@ -3099,14 +3107,17 @@ impl FileOperationProgress {
         if self.phase == FileOperationPhase::Finished {
             return Some(1.0);
         }
-        if self.items_only {
+        if self.mode == FileProgressMode::Items {
             return (self.total_files > 0)
                 .then(|| self.completed_files as f32 / self.total_files as f32);
         }
-        (self.work_total_bytes > 0).then(|| {
-            (self.work_completed_bytes as f64 / self.work_total_bytes as f64).clamp(0.0, 0.99)
-                as f32
-        })
+        let (completed, total) =
+            if self.mode == FileProgressMode::PortableCopy && self.work_total_bytes == 0 {
+                (self.completed_files as u64, self.total_files as u64)
+            } else {
+                (self.work_completed_bytes, self.work_total_bytes)
+            };
+        (total > 0).then(|| (completed as f64 / total as f64).clamp(0.0, 0.99) as f32)
     }
 
     pub(super) fn begin_finalizing(&mut self, on_progress: &mut impl FnMut(Self)) {
@@ -3238,7 +3249,7 @@ impl FileOperationJob {
             verified_bytes: 0,
             work_total_bytes: self.stats.total_bytes,
             work_completed_bytes: 0,
-            items_only: false,
+            mode: FileProgressMode::Bytes,
             total_files: self.stats.total_files,
             completed_files: 0,
             current_item: None,
@@ -4670,7 +4681,7 @@ fn run_parallel_file_task(
         verified_bytes: 0,
         work_total_bytes: 0,
         work_completed_bytes: 0,
-        items_only: false,
+        mode: FileProgressMode::Bytes,
         total_files: 0,
         completed_files: 0,
         current_item: Some(source.clone()),
@@ -9342,7 +9353,7 @@ mod tests {
             verified_bytes: 0,
             work_total_bytes: metadata.len(),
             work_completed_bytes: metadata.len(),
-            items_only: false,
+            mode: FileProgressMode::Bytes,
             total_files: 1,
             completed_files: 0,
             current_item: Some(source.clone()),
@@ -9384,7 +9395,7 @@ mod tests {
             verified_bytes: 0,
             work_total_bytes: metadata.len(),
             work_completed_bytes: metadata.len(),
-            items_only: false,
+            mode: FileProgressMode::Bytes,
             total_files: 1,
             completed_files: 0,
             current_item: Some(source.clone()),
