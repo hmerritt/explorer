@@ -146,6 +146,7 @@ pub(crate) use scrollbar::{
 };
 pub(crate) use sorting::compare_file_names;
 pub(crate) use tooltip::explorer_tooltip;
+pub(crate) use transfers::wait_for_transfers_on_quit;
 #[cfg(feature = "benchmarks")]
 pub mod benchmark_support {
     pub(crate) use super::app_icons::native_icon_writes_pending;

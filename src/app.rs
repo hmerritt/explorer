@@ -866,6 +866,9 @@ fn prepare_application_quit(cx: &App) {
 }
 
 async fn finish_application_quit(cx: gpui::AsyncApp) {
+    if let Ok(Some(idle)) = cx.update(crate::explorer::wait_for_transfers_on_quit) {
+        let _ = idle.await;
+    }
     let folder_views = cx.update(|cx| crate::explorer::flush_folder_views(cx));
     if let Ok(folder_views) = folder_views {
         let _ = folder_views.await;

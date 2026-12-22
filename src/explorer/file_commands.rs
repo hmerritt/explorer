@@ -611,7 +611,6 @@ impl ExplorerView {
         cx.spawn(async move |this, cx| {
             let mut completed = Vec::new();
             let mut failure = None;
-            // The transfer window shows Preparing… until the first snapshot.
             let state = job.progress.clone();
             let mut plan = match CopyPlan::prepare(
                 &sources,
@@ -636,49 +635,52 @@ impl ExplorerView {
                 }
             };
             job.pausable.set(true);
-            for source in sources {
-                let worker = loop {
-                    if let Some(worker) = job.pause.try_enter() {
-                        break worker;
-                    }
-                    cx.background_executor()
-                        .timer(Duration::from_millis(50))
-                        .await;
-                };
-                if cancel.load(Ordering::Acquire) {
-                    break;
-                }
-                if plan.is_none()
-                    && let Some(p) = job.progress.lock().unwrap().as_mut()
-                {
-                    p.current_item = Some(source.clone());
-                    p.completed_files = completed.len();
-                }
-                let result = super::portable_devices::transfer_item(
-                    source.clone(),
-                    destination.clone(),
-                    move_sources,
-                    cancel.clone(),
-                    &mut plan,
-                )
-                .await;
-                drop(worker);
-                match result {
-                    Ok(_) => completed.push(source),
-                    Err(error) => {
-                        failure = Some(format!(
-                            "Transfer stopped after {} of {total} items. {error}",
-                            completed.len()
-                        ));
+            job.with_progress(cx, async {
+                for source in sources {
+                    let worker = loop {
+                        if let Some(worker) = job.pause.try_enter() {
+                            break worker;
+                        }
+                        cx.background_executor()
+                            .timer(Duration::from_millis(50))
+                            .await;
+                    };
+                    if cancel.load(Ordering::Acquire) {
                         break;
                     }
+                    if plan.is_none()
+                        && let Some(p) = job.progress.lock().unwrap().as_mut()
+                    {
+                        p.current_item = Some(source.clone());
+                        p.completed_files = completed.len();
+                    }
+                    let result = super::portable_devices::transfer_item(
+                        source.clone(),
+                        destination.clone(),
+                        move_sources,
+                        cancel.clone(),
+                        &mut plan,
+                    )
+                    .await;
+                    drop(worker);
+                    match result {
+                        Ok(_) => completed.push(source),
+                        Err(error) => {
+                            failure = Some(format!(
+                                "Transfer stopped after {} of {total} items. {error}",
+                                completed.len()
+                            ));
+                            break;
+                        }
+                    }
                 }
-            }
-            if completed.len() == total
-                && let Some(plan) = plan.as_mut()
-            {
-                plan.finish();
-            }
+                if completed.len() == total
+                    && let Some(plan) = plan.as_mut()
+                {
+                    plan.finish();
+                }
+            })
+            .await;
             let _ = this.update(cx, |view, cx| {
                 job.finish(view, cx);
                 if move_sources {
@@ -753,11 +755,11 @@ impl ExplorerView {
                 cx,
                 move |job, _, cx| {
                     cx.spawn(async move |this, cx| {
-                        let result =
-                            super::portable_devices::run_command(&directory.clone(), move || {
-                                write(&directory)
-                            })
-                            .await;
+                        let target = directory.clone();
+                        let work = super::portable_devices::run_command(&target, move || {
+                            write(&directory)
+                        });
+                        let result = job.with_progress(cx, work).await;
                         let _ = cx.update(|cx| {
                             let mut pending = Some(result);
                             let host = this.upgrade().and_then(|view| view.read(cx).hosted_window);
@@ -1044,17 +1046,16 @@ impl ExplorerView {
                     .find(|path| super::portable_devices::is_portable_path(path))
                 {
                     let targets = paths.clone();
-                    let result =
-                        super::portable_devices::run_command(device, move || operation(&targets))
-                            .await;
+                    let work =
+                        super::portable_devices::run_command(device, move || operation(&targets));
+                    let result = job.with_progress(cx, work).await;
                     (paths, result)
                 } else {
-                    cx.background_executor()
-                        .spawn(async move {
-                            let result = operation(&paths);
-                            (paths, result)
-                        })
-                        .await
+                    let work = cx.background_executor().spawn(async move {
+                        let result = operation(&paths);
+                        (paths, result)
+                    });
+                    job.with_progress(cx, work).await
                 };
 
                 let _ = this.update(cx, move |explorer, cx| {
@@ -1342,13 +1343,11 @@ impl ExplorerView {
             let paths = source_paths.to_vec();
             self.enqueue_transfer("Moving", source_paths, None, cx, move |job, _, cx| {
                 cx.spawn(async move |this, cx| {
-                    let (paths, result) = cx
-                        .background_executor()
-                        .spawn(async move {
-                            let result = remove_existing_paths_permanently(&paths);
-                            (paths, result)
-                        })
-                        .await;
+                    let work = cx.background_executor().spawn(async move {
+                        let result = remove_existing_paths_permanently(&paths);
+                        (paths, result)
+                    });
+                    let (paths, result) = job.with_progress(cx, work).await;
                     let _ = this.update(cx, |view, cx| {
                         job.finish(view, cx);
                         if view.path == origin {
@@ -1601,13 +1600,11 @@ impl ExplorerView {
         };
         self.enqueue_transfer("Undoing", &paths, None, cx, move |job, _, cx| {
             cx.spawn(async move |this, cx| {
-                let (result, undo) = cx
-                    .background_executor()
-                    .spawn(async move {
-                        let result = execute_undo(&undo, verify);
-                        (result, undo)
-                    })
-                    .await;
+                let work = cx.background_executor().spawn(async move {
+                    let result = execute_undo(&undo, verify);
+                    (result, undo)
+                });
+                let (result, undo) = job.with_progress(cx, work).await;
                 let result_failed = result.is_err();
                 let mut retained = Some(undo);
                 let _ = this.update(cx, |view, cx| {
@@ -2279,6 +2276,7 @@ mod tests {
     use super::*;
     use crate::explorer::{
         clipboard::FileClipboardOperation,
+        dialog::{DialogConfirm, ExplorerDialog, TransferWindow},
         selection::SelectionModifiers,
         test_support::{TempDir, selected_names, test_view_entity_at_path, test_view_with_entries},
         view::ExplorerContentBranch,
@@ -2286,11 +2284,53 @@ mod tests {
     use gpui::{AppContext, Image, ImageFormat, TestAppContext};
     use std::{fs, io::Cursor};
 
+    fn expect_no_transfer_window(app: &gpui::App) {
+        // Catch even a window created and closed within the same executor tick.
+        app.observe_new::<TransferWindow>(|_, _, _| panic!("progress window flashed"))
+            .detach();
+    }
+
     fn file_conflicts(result: Result<FileOperationOutcome, String>) -> FileConflictBatch {
         match result.expect("file operation") {
             FileOperationOutcome::Conflicts(conflicts) => conflicts,
             FileOperationOutcome::Finished(_) => panic!("expected file conflicts"),
         }
+    }
+
+    #[gpui::test]
+    fn portable_scan_does_not_start_the_window_delay(cx: &mut TestAppContext) {
+        use crate::explorer::portable_devices::tests::{hold_device, wait_for_phone, with_phone};
+        with_phone(|storage, backing| {
+            let temp = TempDir::new();
+            fs::create_dir(backing.join("folder")).unwrap();
+            fs::write(backing.join("folder/small.txt"), b"small").unwrap();
+            let source = super::super::portable_devices::list_dir(&storage).unwrap()[0]
+                .path
+                .clone();
+            let (view, cx) = test_view_entity_at_path(cx, temp.path().to_owned());
+            let busy = hold_device(&storage);
+            cx.update(|_, app| {
+                expect_no_transfer_window(app);
+                view.update(app, |view, cx| {
+                    view.start_portable_transfer(vec![source], temp.path().to_owned(), false, cx);
+                })
+            });
+            cx.executor().advance_clock(Duration::from_secs(1));
+            cx.update(|_, app| {
+                let job = &Transfer::jobs(app)[0];
+                assert_eq!(job.phase.get(), Phase::Running);
+                assert!(job.progress.lock().unwrap().is_none());
+                assert_eq!(app.windows().len(), 1);
+            });
+            drop(busy);
+            wait_for_phone(cx, &view);
+            cx.executor().advance_clock(Duration::from_millis(100));
+            cx.update(|_, app| assert_eq!(app.windows().len(), 1));
+            assert_eq!(
+                fs::read(temp.path().join("folder/small.txt")).unwrap(),
+                b"small"
+            );
+        });
     }
 
     #[gpui::test]
@@ -2303,6 +2343,7 @@ mod tests {
             let (view, cx) = test_view_entity_at_path(cx, temp.path().to_owned());
             let busy = hold_device(&storage);
             cx.update(|_, app| {
+                expect_no_transfer_window(app);
                 view.update(app, |view, cx| {
                     view.start_portable_transfer(vec![source.clone()], storage.clone(), true, cx);
                     assert!(view.has_background_operation());
@@ -2702,10 +2743,12 @@ mod tests {
         fs::create_dir(&destination).expect("create destination");
         let source = source_dir.join("file.txt");
         fs::write(&source, b"source").expect("create source file");
-        fs::write(destination.join("file.txt"), b"destination").expect("create destination file");
+        let target = destination.join("file.txt");
+        fs::write(&target, b"destination").expect("create destination file");
         let (view, cx) = test_view_entity_at_path(cx, destination);
 
         cx.update(|_, app| {
+            expect_no_transfer_window(app);
             view.update(app, |view, cx| {
                 view.paste_file_clipboard(
                     FileClipboard::new(FileClipboardOperation::Copy, vec![source.clone()]),
@@ -2717,16 +2760,45 @@ mod tests {
                 );
             });
         });
-        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_secs(1));
         cx.update(|_, cx| {
             let jobs = Transfer::jobs(cx);
             assert_eq!(jobs.len(), 2);
             assert_eq!(jobs[0].phase.get(), Phase::Conflict);
             assert_eq!(jobs[1].phase.get(), Phase::Waiting);
-            jobs[1].request_cancel(false, cx);
-            assert_eq!(Transfer::jobs(cx).len(), 1);
+        });
+        // A change while the first prompt is open forces the copy to ask again.
+        fs::write(&target, b"updated destination").unwrap();
+        for prompt_index in 0..3 {
+            cx.update(|_, app| {
+                assert_eq!(
+                    app.windows().len(),
+                    2,
+                    "only the browser and conflict prompt"
+                );
+                let prompt = app
+                    .windows()
+                    .into_iter()
+                    .find_map(|w| w.downcast::<ExplorerDialog>())
+                    .unwrap();
+                prompt
+                    .update(app, |_, window, cx| {
+                        if prompt_index < 2 {
+                            window.dispatch_action(Box::new(DialogConfirm), cx);
+                        } else {
+                            window.remove_window();
+                        }
+                    })
+                    .unwrap();
+            });
+            cx.executor().advance_clock(Duration::from_secs(1));
+        }
+        cx.update(|_, app| {
+            assert!(Transfer::jobs(app).is_empty());
+            assert_eq!(app.windows().len(), 1);
         });
         assert_eq!(fs::read(source).unwrap(), b"source");
+        assert_eq!(fs::read(target).unwrap(), b"source");
     }
 
     #[gpui::test]
@@ -2820,6 +2892,7 @@ mod tests {
         fs::write(&file, b"data").unwrap();
         let (view, cx) = test_view_entity_at_path(cx, temp.path().to_owned());
         cx.update(|_, app| {
+            expect_no_transfer_window(app);
             view.update(app, |view, cx| {
                 view.pending_permanent_delete = Some(PendingPermanentDelete {
                     paths: vec![file.clone(), missing],
@@ -2829,7 +2902,7 @@ mod tests {
                 assert!(view.entries.is_empty());
             })
         });
-        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(100));
         cx.read_entity(&view, |v, _| {
             assert!(!v.has_active_mutating_operation());
             assert!(v.pending_deleted_paths.is_empty());

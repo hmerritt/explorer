@@ -3478,7 +3478,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn file_operation_dialog_opens_during_explorer_view_update(cx: &mut TestAppContext) {
+    fn transfer_window_waits_100_ms_then_adds_new_rows_immediately(cx: &mut TestAppContext) {
         cx.set_global(SettingsState::for_test(ExplorerSettings::default()));
         let (view, cx) = cx.add_window_view(|_, cx| {
             ExplorerView::new_with_focus_handle_for_test(
@@ -3487,6 +3487,7 @@ mod tests {
             )
         });
 
+        let (complete, work) = futures::channel::oneshot::channel::<()>();
         cx.update(|_, app| {
             view.update(app, |view, cx| {
                 view.enqueue_transfer(
@@ -3494,19 +3495,42 @@ mod tests {
                     &[PathBuf::from("source")],
                     None,
                     cx,
-                    |_, _, _| {},
+                    move |job, _, cx| {
+                        cx.spawn(async move |this, cx| {
+                            job.with_progress(cx, work).await.unwrap();
+                            this.update(cx, |view, cx| job.finish(view, cx)).unwrap();
+                        })
+                        .detach();
+                    },
                 );
                 assert_eq!(Transfer::jobs(cx).len(), 1);
             });
         });
-        cx.run_until_parked();
-        cx.update(|_, cx| {
-            assert!(
-                cx.windows()
-                    .iter()
-                    .any(|w| w.downcast::<TransferWindow>().is_some())
-            )
+        cx.executor().advance_clock(Duration::from_millis(99));
+        cx.update(|_, app| assert_eq!(app.windows().len(), 1));
+        cx.executor().advance_clock(Duration::from_millis(1));
+        let handle = cx.update(|_, app| {
+            let handle = app
+                .windows()
+                .into_iter()
+                .find_map(|w| w.downcast::<TransferWindow>())
+                .unwrap();
+            assert_eq!(handle.read(app).unwrap().rows.len(), 1);
+            handle
         });
+        let second = cx.update(|_, app| {
+            view.update(app, |view, cx| {
+                view.enqueue_transfer("Moving", &[PathBuf::from("source")], None, cx, |_, _, _| {})
+            })
+        });
+        cx.update(|_, app| {
+            assert_eq!(app.windows().len(), 2);
+            assert_eq!(handle.read(app).unwrap().rows.len(), 2);
+            second.request_cancel(false, app);
+        });
+        complete.send(()).unwrap();
+        cx.run_until_parked();
+        cx.update(|_, app| assert_eq!(app.windows().len(), 1));
     }
 
     #[gpui::test]

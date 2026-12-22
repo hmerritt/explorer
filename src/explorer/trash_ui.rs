@@ -395,6 +395,16 @@ impl ExplorerView {
         purge: Vec<TrashItemId>,
         cx: &mut Context<Self>,
     ) {
+        self.enqueue_bin_job(recovery, purge, trash::has_conflicts, cx);
+    }
+
+    fn enqueue_bin_job(
+        &mut self,
+        recovery: Option<RecoveryRequest>,
+        purge: Vec<TrashItemId>,
+        has_conflicts: fn(&RecoveryRequest) -> Result<bool, String>,
+        cx: &mut Context<Self>,
+    ) {
         let ids = recovery.as_ref().map_or(&purge, |r| &r.ids);
         let count = ids.len();
         let paths = trash::operation_paths(ids, recovery.as_ref());
@@ -410,7 +420,7 @@ impl ExplorerView {
                     let check = request.clone();
                     match cx
                         .background_executor()
-                        .spawn(async move { trash::has_conflicts(&check) })
+                        .spawn(async move { has_conflicts(&check) })
                         .await
                     {
                         Ok(true) if !job.cancel.load(std::sync::atomic::Ordering::Acquire) => {
@@ -438,19 +448,17 @@ impl ExplorerView {
                 }
                 let progress = job.items.clone();
                 let cancel = job.cancel.clone();
-                let result = cx
-                    .background_executor()
-                    .spawn(async move {
-                        let report = move |done, total, name: &str| {
-                            *progress.lock().unwrap() = Some((done, total, name.into()));
-                        };
-                        if let Some(request) = recovery {
-                            trash::recover(request, choice, &cancel, report)
-                        } else {
-                            trash::purge(purge, cancel, report)
-                        }
-                    })
-                    .await;
+                let work = cx.background_executor().spawn(async move {
+                    let report = move |done, total, name: &str| {
+                        *progress.lock().unwrap() = Some((done, total, name.into()));
+                    };
+                    if let Some(request) = recovery {
+                        trash::recover(request, choice, &cancel, report)
+                    } else {
+                        trash::purge(purge, cancel, report)
+                    }
+                });
+                let result = job.with_progress(cx, work).await;
                 let _ = this.update(cx, |v, cx| {
                     job.finish(v, cx);
                     v.finish_bin_job(result, cx)
@@ -552,20 +560,18 @@ impl ExplorerView {
             cx,
             move |job, _, cx| {
                 cx.spawn(async move |this, cx| {
-                    let result = cx
-                        .background_executor()
-                        .spawn(async move {
-                            trash::recover(
-                                RecoveryRequest {
-                                    ids,
-                                    directory: None,
-                                },
-                                RecoveryChoice::Skip,
-                                &AtomicBool::new(false),
-                                |_, _, _| {},
-                            )
-                        })
-                        .await;
+                    let work = cx.background_executor().spawn(async move {
+                        trash::recover(
+                            RecoveryRequest {
+                                ids,
+                                directory: None,
+                            },
+                            RecoveryChoice::Skip,
+                            &AtomicBool::new(false),
+                            |_, _, _| {},
+                        )
+                    });
+                    let result = job.with_progress(cx, work).await;
                     let _ = this.update(cx, |view, cx| {
                         view.undo_pending = false;
                         job.finish(view, cx);
@@ -615,13 +621,11 @@ impl ExplorerView {
             .collect::<Vec<_>>();
         self.enqueue_transfer("Undoing", &paths, None, cx, move |job, _, cx| {
             cx.spawn(async move |this, cx| {
-                let (undo, result) = cx
-                    .background_executor()
-                    .spawn(async move {
-                        let result = trash::undo_recovery(&mut undo);
-                        (undo, result)
-                    })
-                    .await;
+                let work = cx.background_executor().spawn(async move {
+                    let result = trash::undo_recovery(&mut undo);
+                    (undo, result)
+                });
+                let (undo, result) = job.with_progress(cx, work).await;
                 let _ = this.update(cx, |view, cx| {
                     view.undo_pending = false;
                     job.finish(view, cx);
@@ -1314,6 +1318,42 @@ mod tests {
                 app.read_from_clipboard().unwrap().text().unwrap(),
                 "unchanged"
             );
+        });
+    }
+
+    #[gpui::test]
+    fn restore_conflict_does_not_open_progress(cx: &mut gpui::TestAppContext) {
+        cx.set_global(SettingsState::for_test(ExplorerSettings::default()));
+        let (view, cx) = cx.add_window_view(|_, cx| bin_view(Some(cx.focus_handle())));
+        cx.update(|_, app| {
+            view.update(app, |view, cx| {
+                let request = RecoveryRequest {
+                    ids: vec![TrashItemId("fixture".into())],
+                    directory: None,
+                };
+                // Supply the conflict without accessing the native bin.
+                view.enqueue_bin_job(Some(request), vec![], |_| Ok(true), cx);
+            });
+        });
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.update(|_, app| {
+            assert_eq!(app.windows().len(), 2);
+            let prompt = app
+                .windows()
+                .into_iter()
+                .find_map(|w| w.downcast::<TrashDialog>())
+                .unwrap();
+            prompt
+                .update(app, |dialog, window, _| {
+                    assert!(matches!(dialog.kind, DialogKind::Conflict));
+                    window.remove_window();
+                })
+                .unwrap();
+        });
+        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.update(|_, app| {
+            assert_eq!(app.windows().len(), 1);
+            assert_eq!(view.read(app).transfer_count, 0);
         });
     }
 

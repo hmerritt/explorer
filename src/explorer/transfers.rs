@@ -8,7 +8,10 @@ use super::filesystem::{
     PreparedFileOperation, execute_scheduled_operation,
 };
 use super::{dialog::TransferWindow, filesystem::FileOperationProgress, view::ExplorerView};
-use futures::channel::oneshot;
+use futures::{
+    channel::oneshot,
+    future::{Either, select},
+};
 use gpui::{App, Context, Entity, Global, WindowHandle};
 use std::{
     cell::{Cell, RefCell},
@@ -19,7 +22,10 @@ use std::{
         Arc, Condvar, Mutex,
         atomic::{AtomicBool, Ordering},
     },
+    time::Duration,
 };
+
+const TRANSFER_WINDOW_DELAY: Duration = Duration::from_millis(100);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Phase {
@@ -39,8 +45,19 @@ struct Queue {
     next_id: u64,
     jobs: Vec<Rc<Transfer>>,
     window: Option<WindowHandle<TransferWindow>>,
+    idle_on_quit: Option<oneshot::Sender<()>>,
 }
 impl Global for Queue {}
+
+// Closing the last browser can request a native quit before a job has a window.
+pub(crate) fn wait_for_transfers_on_quit(cx: &mut App) -> Option<oneshot::Receiver<()>> {
+    if !cx.windows().is_empty() || cx.try_global::<Queue>()?.jobs.is_empty() {
+        return None;
+    }
+    let (tx, rx) = oneshot::channel();
+    cx.global_mut::<Queue>().idle_on_quit = Some(tx);
+    Some(rx)
+}
 
 #[derive(Default, Debug)]
 struct Volumes {
@@ -175,8 +192,11 @@ impl ExplorerView {
         q.jobs.push(job.clone());
         self.transfer_count += 1;
         self.clear_operation_notice();
-        let placement = self.dialog_placement;
-        cx.defer(move |cx| Transfer::show(placement, cx));
+        if let Some(handle) = q.window {
+            cx.defer(move |cx| {
+                let _ = handle.update(cx, |list, _, cx| list.refresh(cx));
+            });
+        }
         let queued = job.clone();
         cx.spawn(async move |this, cx| {
             let volumes = cx
@@ -207,6 +227,37 @@ impl ExplorerView {
 }
 
 impl Transfer {
+    /// Start timing at worker dispatch, after scheduling and any conflict decisions.
+    pub(super) async fn with_progress<T>(
+        &self,
+        cx: &gpui::AsyncApp,
+        work: impl Future<Output = T>,
+    ) -> T {
+        if cx
+            .read_global::<Queue, _>(|q, _| q.window.is_some())
+            .unwrap_or(false)
+        {
+            self.mark_dialog_visible();
+            return work.await;
+        }
+
+        let delay = cx.background_executor().timer(TRANSFER_WINDOW_DELAY);
+        // Poll the worker first so a busy UI thread never shows an already finished job.
+        match select(std::pin::pin!(work), delay).await {
+            Either::Left((result, _)) => result,
+            Either::Right(((), work)) => {
+                let _ = cx.update(|cx| self.show(cx));
+                work.await
+            }
+        }
+    }
+
+    fn mark_dialog_visible(&self) {
+        if let Some(d) = self.diagnostics.borrow().as_ref() {
+            d.mark_progress_dialog_visible();
+        }
+    }
+
     async fn prepare_local(
         &self,
         prepare: impl Fn() -> Result<PreparedFileOperation, String> + Send + Sync + 'static,
@@ -277,10 +328,7 @@ impl Transfer {
         if let Some(verify) = verify {
             job.set_copy_verify(verify);
         }
-        if let Some(d) = job.archive_diagnostics() {
-            d.mark_progress_dialog_visible();
-            self.diagnostics.replace(Some(d));
-        }
+        self.diagnostics.replace(job.archive_diagnostics());
         let progress = self.progress.clone();
         *progress.lock().unwrap() = Some(job.initial_progress());
         self.watch.replace(job.resume_paths());
@@ -297,7 +345,9 @@ impl Transfer {
         // The test executor drives jobs deterministically. In the app a parked
         // copy must never occupy the GPUI pool needed to run its successor.
         #[cfg(test)]
-        let result = cx.background_executor().spawn(async move { run() }).await;
+        let result = self
+            .with_progress(cx, cx.background_executor().spawn(async move { run() }))
+            .await;
         #[cfg(not(test))]
         let result = {
             let (tx, rx) = oneshot::channel();
@@ -307,7 +357,7 @@ impl Transfer {
                     let _ = tx.send(run());
                 })
                 .map_err(|e| FileOperationError::Failed(e.to_string()))?;
-            rx.await.map_err(|_| {
+            self.with_progress(cx, rx).await.map_err(|_| {
                 FileOperationError::Failed("File worker stopped unexpectedly.".into())
             })?
         };
@@ -324,23 +374,19 @@ impl Transfer {
             .map(|q| q.jobs.clone())
             .unwrap_or_default()
     }
-    fn show(placement: super::dialog_placement::DialogPlacement, cx: &mut App) {
-        let q = cx.global::<Queue>();
-        if q.jobs.is_empty() {
+    fn show(&self, cx: &mut App) {
+        if self.phase.get() == Phase::Finished || cx.global::<Queue>().window.is_some() {
             return;
         }
-        if let Some(handle) = q.window
-            && handle
-                .update(cx, |list, w, cx| {
-                    w.activate_window();
-                    list.refresh(cx);
-                })
-                .is_ok()
-        {
-            return;
-        }
+        let placement = self.owner.read(cx).dialog_placement;
         match TransferWindow::open(placement, cx) {
-            Ok(handle) => cx.global_mut::<Queue>().window = Some(handle),
+            Ok(handle) => {
+                let q = cx.global_mut::<Queue>();
+                q.window = Some(handle);
+                for job in &q.jobs {
+                    job.mark_dialog_visible();
+                }
+            }
             Err(error) => {
                 for job in Self::jobs(cx) {
                     job.owner.update(cx, |view, cx| {
@@ -359,12 +405,15 @@ impl Transfer {
         view.transfer_count -= 1;
         let q = cx.global_mut::<Queue>();
         q.jobs.retain(|j| j.id != self.id);
-        if q.jobs.is_empty()
-            && let Some(handle) = q.window.take()
-        {
-            cx.defer(move |cx| {
-                let _ = handle.update(cx, |_, w, _| w.remove_window());
-            });
+        if q.jobs.is_empty() {
+            if let Some(tx) = q.idle_on_quit.take() {
+                let _ = tx.send(());
+            }
+            if let Some(handle) = q.window.take() {
+                cx.defer(move |cx| {
+                    let _ = handle.update(cx, |_, w, _| w.remove_window());
+                });
+            }
         }
         schedule(cx);
         cx.notify();
@@ -598,7 +647,14 @@ mod tests {
                     &[root.join(from)],
                     Some(&root.join(to)),
                     cx,
-                    |job, _, _| job.pausable.set(true),
+                    |job, _, cx| {
+                        job.pausable.set(true);
+                        cx.spawn(async move |_, cx| {
+                            let work = cx.background_executor().timer(Duration::from_secs(1));
+                            job.with_progress(cx, work).await;
+                        })
+                        .detach();
+                    },
                 )
             })
         };
@@ -610,7 +666,7 @@ mod tests {
                 submit(&second, "C", "B", app),
             )
         });
-        cx.run_until_parked();
+        cx.executor().advance_clock(TRANSFER_WINDOW_DELAY);
         cx.update(|_, app| {
             assert_eq!(
                 app.windows()
@@ -659,6 +715,47 @@ mod tests {
     }
 
     #[gpui::test]
+    fn finished_job_cannot_open_progress_for_its_successor(cx: &mut gpui::TestAppContext) {
+        let root = TempDir::new();
+        let (view, cx) = test_view_entity_at_path(cx, root.path().to_owned());
+        let start = |app: &mut App, duration| {
+            view.update(app, |view, cx| {
+                view.enqueue_transfer(
+                    "Deleting",
+                    &[root.path().to_owned()],
+                    None,
+                    cx,
+                    move |job, _, cx| {
+                        cx.spawn(async move |this, cx| {
+                            let work = cx.background_executor().timer(duration);
+                            job.with_progress(cx, work).await;
+                            this.update(cx, |view, cx| job.finish(view, cx)).unwrap();
+                        })
+                        .detach();
+                    },
+                )
+            })
+        };
+        let (first, second) = cx.update(|_, app| {
+            (
+                start(app, Duration::from_millis(70)),
+                start(app, Duration::from_millis(80)),
+            )
+        });
+        cx.executor().advance_clock(TRANSFER_WINDOW_DELAY);
+        cx.update(|_, app| {
+            assert_eq!(first.phase.get(), Phase::Finished);
+            assert_eq!(second.phase.get(), Phase::Running);
+            assert_eq!(app.windows().len(), 1);
+        });
+        cx.executor().advance_clock(TRANSFER_WINDOW_DELAY);
+        cx.update(|_, app| {
+            assert!(Transfer::jobs(app).is_empty());
+            assert_eq!(app.windows().len(), 1);
+        });
+    }
+
+    #[gpui::test]
     fn queued_copy_survives_closing_its_last_browsing_window(cx: &mut gpui::TestAppContext) {
         use super::super::filesystem::prepare_copy_paths_to_directory_for_paste;
         use std::fs;
@@ -693,13 +790,17 @@ mod tests {
             first
         };
         cx.run_until_parked();
-        cx.update(|app| {
-            assert_eq!(app.windows().len(), 1);
+        let mut idle = cx.update(|app| {
+            assert!(app.windows().is_empty());
+            let idle = wait_for_transfers_on_quit(app).unwrap();
             assert_eq!(Transfer::jobs(app)[1].phase.get(), Phase::Waiting);
             first.owner.update(app, |v, cx| first.finish(v, cx));
+            idle
         });
+        assert_eq!(idle.try_recv().unwrap(), None);
         drop(first);
         cx.run_until_parked();
+        assert_eq!(idle.try_recv().unwrap(), Some(()));
         assert_eq!(fs::read(dest.join("sample.txt")).unwrap(), b"sample");
         cx.update(|app| assert!(app.windows().is_empty()));
     }
