@@ -582,6 +582,71 @@ mod tests {
         temp
     }
 
+    fn deflate64_archive() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/deflate64.zip")
+    }
+
+    fn deflate64_contents() -> String {
+        // The repeated marker is beyond Deflate's 32 KiB window. The fixture was
+        // compressed with 7-Zip's Deflate64 encoder (ZIP method 9).
+        let marker = "Start and end of the Deflate64 test file.\n";
+        format!("{marker}{}{marker}", "Deflate64\n".repeat(4096))
+    }
+
+    #[test]
+    fn deflate64_zip_browses_and_opens_selected_files() {
+        let root = mount(&deflate64_archive()).unwrap();
+        let entries = list_dir(&root).unwrap();
+        assert_eq!(entries.len(), 3);
+        let entry = |name: &str| entries.iter().find(|entry| entry.name == name).unwrap();
+        assert!(list_dir(&entry("empty").path).unwrap().is_empty());
+        let nested = list_dir(&entry("folder").path).unwrap();
+        assert_eq!(nested.len(), 1);
+        assert_eq!(nested[0].name, "nested.txt");
+
+        let opened = materialize_for_open(&nested[0].path).unwrap();
+        assert_eq!(fs::read_to_string(&opened).unwrap(), deflate64_contents());
+        let batch = opened.parent().unwrap().parent().unwrap();
+        assert!(!batch.join("plain.txt").exists());
+        assert!(!batch.join("empty").exists());
+
+        let plain = materialize_for_open(&entry("plain.txt").path).unwrap();
+        assert_eq!(fs::read(plain).unwrap(), b"stored\n");
+    }
+
+    #[test]
+    fn deflate64_zip_extracts_all_files_and_empty_folders() {
+        use crate::explorer::filesystem::{
+            ConflictChoice, PreparedFileOperation, execute_file_operation,
+            prepare_extract_archives_to_directory,
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let prepared =
+            prepare_extract_archives_to_directory(&[deflate64_archive()], temp.path()).unwrap();
+        let PreparedFileOperation::Ready(job) = prepared else {
+            panic!("unexpected conflict in an empty destination");
+        };
+        execute_file_operation(job, ConflictChoice::Replace).unwrap();
+        let output = temp.path().join("deflate64");
+        assert_eq!(
+            fs::read_to_string(output.join("folder/nested.txt")).unwrap(),
+            deflate64_contents()
+        );
+        assert_eq!(fs::read(output.join("plain.txt")).unwrap(), b"stored\n");
+        assert!(output.join("empty").is_dir());
+    }
+
+    #[test]
+    fn zip_rejects_rooted_and_escaping_entry_paths() {
+        for name in ["/absolute.txt", r"C:\absolute.txt", "../outside.txt"] {
+            let temp = zip_with(&[(name, b"invalid")]);
+            let root = mount(&temp.path().join("sample.zip")).unwrap();
+            let error = list_dir(&root).unwrap_err();
+            assert!(error.to_string().contains("Invalid file path"), "{error}");
+        }
+    }
+
     #[test]
     fn archive_mount_lists_synthesized_folders_and_files() {
         let temp = zip_with(&[("folder/nested.txt", b"nested"), ("top.txt", b"top")]);

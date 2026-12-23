@@ -23,6 +23,20 @@ fn build_archive(archive: &Path) -> Result<ZipArchive<BufReader<File>>, Decompre
 
     Ok(rdr)
 }
+
+fn entry_path(file: &zip::read::ZipFile<'_, impl io::Read>) -> Result<PathBuf, DecompressError> {
+    // zip 8 strips leading roots and drive prefixes in enclosed_name(). Reject
+    // them before normalization, as the previous reader did.
+    let name = file.name();
+    if name.starts_with(['/', '\\'])
+        || matches!(name.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic())
+    {
+        return Err(DecompressError::Error("Invalid file path".to_string()));
+    }
+    file.enclosed_name()
+        .ok_or_else(|| DecompressError::Error("Invalid file path".to_string()))
+}
+
 #[derive(Default)]
 pub struct Zip {
     re: Option<Regex>,
@@ -57,10 +71,12 @@ impl Decompressor for Zip {
             let file = rdr
                 .by_index(i)
                 .map_err(|err| DecompressError::Error(err.to_string()))?;
-            let filepath = file
-                .enclosed_name()
-                .ok_or_else(|| DecompressError::Error("Invalid file path".to_string()))?;
-            entries.push(filepath.to_path_buf());
+            let mut filepath = entry_path(&file)?;
+            // Listing uses the trailing separator to distinguish empty folders.
+            if file.is_dir() {
+                filepath.push("");
+            }
+            entries.push(filepath);
         }
         Ok(Listing { id: "zip", entries })
     }
@@ -84,9 +100,7 @@ impl Decompressor for Zip {
             let mut file = rdr
                 .by_index(i)
                 .map_err(|err| DecompressError::Error(err.to_string()))?;
-            let filepath = file
-                .enclosed_name()
-                .ok_or_else(|| DecompressError::Error("Invalid file path".to_string()))?;
+            let filepath = entry_path(&file)?;
 
             // strip prefixed components. this can be 0 parts, in which case strip does not happen.
             // it's done for when archives contain an enclosing folder
@@ -107,10 +121,10 @@ impl Decompressor for Zip {
             let outpath = (opts.map)(outpath.as_path());
             opts.observer.observe(ObserveEvent::EntryStart {
                 path: &outpath,
-                is_directory: file.name().ends_with('/'),
+                is_directory: file.is_dir(),
             });
 
-            if file.name().ends_with('/') {
+            if file.is_dir() {
                 fs::create_dir_all(&outpath)?;
                 opts.observer.observe(ObserveEvent::DirectoryCreate);
                 opts.observer.observe(ObserveEvent::EntryComplete {

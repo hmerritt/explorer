@@ -80,7 +80,9 @@ version = "0.1.0"
 optional = true
 
 [dependencies.zip]
-version = "0.6.3"
+version = "8.6.0"
+default-features = false
+features = ["bzip2", "deflate", "deflate64", "zstd"]
 optional = true
 
 [dependencies.zstd]
