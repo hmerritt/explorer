@@ -9,7 +9,7 @@ use std::{
 use gpui::Window;
 use windows::{
     Win32::{
-        Foundation::{CloseHandle, HANDLE, HWND, WAIT_ABANDONED, WAIT_OBJECT_0},
+        Foundation::{CloseHandle, ERROR_CANCELLED, HANDLE, HWND, WAIT_ABANDONED, WAIT_OBJECT_0},
         Globalization::{CSTR_EQUAL, CompareStringOrdinal},
         Storage::FileSystem::GetShortPathNameW,
         System::{
@@ -33,7 +33,6 @@ use windows::{
     core::{PCWSTR, w},
 };
 
-pub(super) const WINDOWS_ERROR_CANCELLED: u32 = 1223;
 const LEGACY_SHELL_MAX_PATH: usize = 260;
 const WINSCP_MAPPING_NAME: PCWSTR = w!("WinSCPDragExtMapping");
 const WINSCP_MUTEX_NAME: PCWSTR = w!("WinSCPDragExtMutex");
@@ -374,11 +373,7 @@ fn complete_winscp_mapping(
 pub(super) fn shell_execute_result(result: windows::core::Result<()>) -> io::Result<bool> {
     match result {
         Ok(()) => Ok(true),
-        Err(error)
-            if error.code() == windows::core::HRESULT::from_win32(WINDOWS_ERROR_CANCELLED) =>
-        {
-            Ok(false)
-        }
+        Err(error) if error.code() == ERROR_CANCELLED.to_hresult() => Ok(false),
         Err(error) => Err(io::Error::other(error)),
     }
 }

@@ -14,7 +14,7 @@ use windows::{
             SHCreateItemFromParsingName, SICHINT_CANONICAL, SIGDN_FILESYSPATH,
         },
     },
-    core::{HRESULT, PCWSTR, Ref, implement},
+    core::{AgileReference, HRESULT, PCWSTR, Ref, implement},
 };
 
 #[derive(Default)]
@@ -37,16 +37,17 @@ struct PurgeItem {
 #[implement(IFileOperationProgressSink)]
 struct Sink {
     outcome: Arc<Mutex<Outcome>>,
-    source: IShellItem,
+    source: AgileReference<IShellItem>,
     purge: Option<PurgeItem>,
 }
 impl Sink {
-    fn is_root(&self, source: Ref<'_, IShellItem>) -> bool {
-        source.as_ref().is_some_and(|source| {
+    fn is_root(&self, source: Ref<'_, IShellItem>) -> windows::core::Result<bool> {
+        let root = self.source.resolve()?;
+        Ok(source.as_ref().is_some_and(|source| {
             // SAFETY: both shell descriptors remain alive on this COM worker.
-            unsafe { source.Compare(&self.source, SICHINT_CANONICAL.0 as u32) }
+            unsafe { source.Compare(&root, SICHINT_CANONICAL.0 as u32) }
                 .is_ok_and(|order| order == 0)
-        })
+        }))
     }
 
     fn record(
@@ -58,7 +59,7 @@ impl Sink {
     ) -> windows::core::Result<()> {
         // Folder operations also report descendants. Preserve the queued root's
         // destination rather than allowing the last child callback to replace it.
-        let root = self.is_root(source);
+        let root = self.is_root(source)?;
         if !root {
             if status.is_err() || matches!(status.0, 0x270005 | 0x27000B | 0x270010) {
                 self.outcome.lock().unwrap().finish_error = Some(format!(
@@ -171,7 +172,7 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
                 self.outcome.lock().unwrap().cancelled = true;
                 return Err(HRESULT(0x800704C7u32 as i32).into());
             }
-            if self.is_root(psiitem) {
+            if self.is_root(psiitem)? {
                 purge.context.report(&purge.entry.name.to_string_lossy());
                 if purge.context.cancel.load(Ordering::Relaxed) {
                     self.outcome.lock().unwrap().cancelled = true;
@@ -289,7 +290,7 @@ fn operation(
     let outcome = Arc::new(Mutex::new(Outcome::default()));
     let sink: IFileOperationProgressSink = Sink {
         outcome: outcome.clone(),
-        source: source.clone(),
+        source: AgileReference::new(source).map_err(|e| e.to_string())?,
         purge: None,
     }
     .into();
@@ -502,7 +503,7 @@ pub(super) fn shell_delete_batch(
                 let outcome = Arc::new(Mutex::new(Outcome::default()));
                 let sink: IFileOperationProgressSink = Sink {
                     outcome: outcome.clone(),
-                    source: source.clone(),
+                    source: AgileReference::new(&source).map_err(|e| e.to_string())?,
                     purge: Some(PurgeItem {
                         entry: entry.clone(),
                         context: context.clone(),

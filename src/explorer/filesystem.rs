@@ -1670,7 +1670,7 @@ fn windows_drive_device_descriptor(path: &Path) -> Option<(u8, bool, i32)> {
 
     Some((
         descriptor.DeviceType,
-        descriptor.RemovableMedia,
+        descriptor.RemovableMedia != 0,
         descriptor.BusType.0,
     ))
 }
@@ -2672,26 +2672,14 @@ pub(super) fn list_archive_entries(archive: &Path) -> Result<Vec<ArchiveListedEn
     }
 
     if archive_is_rar(archive) {
-        let archive_file = archive.to_string_lossy().into_owned();
-        let reader = unrar::Archive::new(archive_file).list().map_err(|error| {
-            format!(
-                "Could not list RAR archive {}: {error}",
-                path_display_name(archive)
-            )
-        })?;
         let mut entries = Vec::new();
         let mut by_path = HashMap::new();
-        for entry in reader {
-            let entry = entry.map_err(|error| {
-                format!(
-                    "Could not list RAR archive {}: {error}",
-                    path_display_name(archive)
-                )
-            })?;
+        for entry in rar_entries(archive)? {
+            let entry = entry?;
             push_archive_listed_entry(
                 &mut entries,
                 &mut by_path,
-                Path::new(&entry.filename),
+                &entry.filename,
                 entry.is_directory(),
             );
         }
@@ -4961,9 +4949,11 @@ fn create_zip_archive(
                     ))
                 })
             }),
-        Err(error) => Err(error),
+        Err(error) => {
+            drop(writer);
+            Err(error)
+        }
     };
-    drop(writer);
     if let Err(error) = result {
         if let Err(cleanup_error) = fs::remove_file(&destination)
             && cleanup_error.kind() != io::ErrorKind::NotFound
@@ -5084,14 +5074,17 @@ fn write_zip_entries(
     Ok(())
 }
 
-fn compression_zip_options(entry: &ArchiveCompressionEntry) -> zip::write::FileOptions {
-    let mut options = zip::write::FileOptions::default()
+fn compression_zip_options(entry: &ArchiveCompressionEntry) -> zip::write::SimpleFileOptions {
+    let mut options = zip::write::SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Deflated)
         .large_file(entry.size >= u32::MAX as u64)
         .unix_permissions(entry.permissions);
     if let Some(modified) = entry.modified {
         let modified = time::OffsetDateTime::from(modified);
-        if let Ok(modified) = zip::DateTime::try_from(modified) {
+        if let Ok(modified) = zip::DateTime::try_from(time::PrimitiveDateTime::new(
+            modified.date(),
+            modified.time(),
+        )) {
             options = options.last_modified_time(modified);
         }
     }
@@ -6046,75 +6039,51 @@ fn extract_rar_archive_to_temp(
     on_progress: &mut impl FnMut(FileOperationProgress),
     diagnostics: Option<&ArchiveHandle>,
 ) -> Result<(), FileOperationError> {
-    let archive_file = archive.to_string_lossy().to_string();
-    let temp_destination = temp_directory.to_string_lossy().to_string();
-    let mut archive_reader = unrar::Archive::new(archive_file)
-        .extract_to(temp_destination)
-        .map_err(|error| {
-            FileOperationError::Failed(format!(
-                "Could not extract {}: {error}",
-                path_display_name(archive)
-            ))
-        })?;
-    let mut index = 0;
-
-    loop {
+    let extract_error = |error: unrar::error::UnrarError| {
+        FileOperationError::Failed(format!(
+            "Could not extract {}: {error}",
+            path_display_name(archive)
+        ))
+    };
+    let mut reader = unrar::Archive::new(archive)
+        .open_for_processing()
+        .map_err(extract_error)?;
+    // Each file is merged before reading the next header. Never use a raw
+    // member name as an extraction destination.
+    let staging_path = temp_directory.join("entry");
+    while let Some(member) = reader.read_header().map_err(extract_error)? {
         let entry_started = Instant::now();
-        let result = archive_reader.next();
-        if let Some(diagnostics) = diagnostics {
-            diagnostics.phase("rar_temp_extract", entry_started.elapsed());
-        }
-        let Some(result) = result else {
-            break;
-        };
-
         if cancel.load(Ordering::Relaxed) {
             return Err(FileOperationError::Cancelled);
         }
-        if let Some(entry) = plan.entries.get(index) {
-            progress.current_item = Some(entry.display_path.clone());
-            on_progress(progress.clone());
-        }
-
-        let rar_entry = result.map_err(|error| {
-            FileOperationError::Failed(format!(
-                "Could not extract {}: {error}",
-                path_display_name(archive)
-            ))
-        })?;
-        let display_path = sanitized_archive_entry_path(Path::new(&rar_entry.filename));
-        if !archive_sanitized_entry_should_extract(&display_path) {
-            let output = temp_directory.join(&display_path);
-            remove_temp_extract_output(&output)
-                .map_err(|error| operation_error("remove", &output, error))?;
-            continue;
-        }
-        // Selective archive navigation may provide a plan containing only a
-        // subset of members. Never fall back to matching by archive position:
-        // doing so could copy an unselected RAR member to a selected member's
-        // destination.
-        let planned_entry = plan.entry_by_display_path(&display_path);
-        index += 1;
-
-        let Some(planned_entry) = planned_entry else {
+        let display_path = sanitized_archive_entry_path(&member.entry().filename);
+        let Some(planned_entry) = plan.entry_by_display_path(&display_path) else {
+            reader = member.skip().map_err(extract_error)?;
             continue;
         };
-
         progress.current_item = Some(planned_entry.display_path.clone());
+        on_progress(progress.clone());
         if planned_entry.conflict && conflict_choice == ConflictChoice::Skip {
-            remove_temp_extract_output(&temp_directory.join(&planned_entry.display_path))
-                .map_err(|error| operation_error("remove", &planned_entry.destination, error))?;
+            reader = member.skip().map_err(extract_error)?;
             progress.completed_files = progress.completed_files.saturating_add(1);
             on_progress(progress.clone());
             continue;
         }
-
+        let is_directory = member.entry().is_directory();
+        reader = if is_directory {
+            member.skip()
+        } else {
+            member.extract_to(&staging_path)
+        }
+        .map_err(extract_error)?;
+        if let Some(diagnostics) = diagnostics {
+            diagnostics.phase("rar_temp_extract", entry_started.elapsed());
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return Err(FileOperationError::Cancelled);
+        }
         let merge_started = Instant::now();
-        merge_temp_extract_output(
-            &temp_directory.join(&planned_entry.display_path),
-            &planned_entry.destination,
-            rar_entry.is_directory(),
-        )?;
+        merge_temp_extract_output(&staging_path, &planned_entry.destination, is_directory)?;
         if let Some(diagnostics) = diagnostics {
             let size = fs::metadata(&planned_entry.destination)
                 .map(|metadata| metadata.len())
@@ -6136,8 +6105,28 @@ fn extract_rar_archive_to_temp(
     Ok(())
 }
 
+fn rar_entries(
+    archive: &Path,
+) -> Result<impl Iterator<Item = Result<unrar::FileHeader, String>> + '_, String> {
+    let list_error = move |error: unrar::error::UnrarError| {
+        format!(
+            "Could not list RAR archive {}: {error}",
+            path_display_name(archive)
+        )
+    };
+    let reader = unrar::Archive::new(archive)
+        .open_for_listing()
+        .map_err(list_error)?;
+    Ok(reader.map(move |entry| entry.map_err(list_error)))
+}
+
 fn archive_listing(archive: &Path) -> Result<decompress::Listing, String> {
-    if archive_is_7z(archive) {
+    if archive_is_rar(archive) {
+        let entries = rar_entries(archive)?
+            .map(|entry| entry.map(|header| header.filename))
+            .collect::<Result<_, _>>()?;
+        Ok(decompress::Listing { id: "rar", entries })
+    } else if archive_is_7z(archive) {
         let file = File::open(archive)
             .map_err(|error| format!("Could not open {}: {error}", path_display_name(archive)))?;
         let mut reader = sevenz_rust2::ArchiveReader::new(file, sevenz_rust2::Password::empty())
@@ -7441,7 +7430,14 @@ mod tests {
         assert_eq!(destination.file_name().unwrap(), "Archive.zip");
         let mut archive = zip::ZipArchive::new(File::open(destination).unwrap()).unwrap();
         let mut names = (0..archive.len())
-            .map(|index| archive.by_index(index).unwrap().name().to_owned())
+            .map(|index| {
+                archive
+                    .by_index(index)
+                    .unwrap()
+                    .name()
+                    .unwrap()
+                    .into_owned()
+            })
             .collect::<Vec<_>>();
         names.sort();
         assert_eq!(
@@ -7747,6 +7743,42 @@ mod tests {
             sanitized_archive_entry_path(Path::new(r"..\outside.txt")),
             PathBuf::from("outside.txt")
         );
+    }
+
+    #[test]
+    fn rar_listing_and_extraction_preserve_member_paths_and_selection() {
+        // Stored RAR 4 entries, including an empty directory and a Windows path.
+        let archive = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/selection.rar");
+        let entries = list_archive_entries(&archive).unwrap();
+        let second = PathBuf::from("folder").join("second.txt");
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry.path == second && !entry.is_directory)
+        );
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry.path == Path::new("empty") && entry.is_directory)
+        );
+
+        let temp = TempDir::new();
+        let selected = temp.path().join("selected");
+        extract_archive_entries_to_directory(&archive, std::slice::from_ref(&second), &selected)
+            .unwrap();
+        assert_eq!(fs::read(selected.join(&second)).unwrap(), b"second\n");
+        assert!(!selected.join("first.txt").exists());
+        assert!(!selected.join("empty").exists());
+
+        let job = ready_job(prepare_extract_archives_to_directory(
+            &[archive],
+            temp.path(),
+        ));
+        execute_file_operation(job, ConflictChoice::Replace).unwrap();
+        let root = temp.path().join("selection");
+        assert_eq!(fs::read(root.join("first.txt")).unwrap(), b"first\n");
+        assert!(root.join("empty").is_dir());
+        assert_eq!(fs::read(root.join(second)).unwrap(), b"second\n");
     }
 
     #[test]

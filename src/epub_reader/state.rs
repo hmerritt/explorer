@@ -218,7 +218,7 @@ pub(super) fn content_key(
         }
         digest.update(&buffer[..count]);
     }
-    Ok(format!("sha256:{:x}", digest.finalize()))
+    Ok(format!("sha256:{}", hex::encode(digest.finalize())))
 }
 
 pub(super) fn book_key(path: &Path) -> String {

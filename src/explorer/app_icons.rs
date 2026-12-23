@@ -1811,7 +1811,7 @@ fn load_linux_icon_path_as_png(path: &Path, size: NativeIconSize) -> Option<Vec<
 fn linux_svg_to_png(bytes: &[u8], size: NativeIconSize) -> Option<Vec<u8>> {
     use image::ImageEncoder;
 
-    let tree = usvg::Tree::from_data(bytes, &usvg::Options::default()).ok()?;
+    let tree = crate::image_viewer::parse_svg(bytes).ok()?;
     let svg_size = tree.size();
     let target_pixels = size.source_pixels();
     let target_size = target_pixels as f32;

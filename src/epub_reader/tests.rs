@@ -8,7 +8,7 @@ use std::{
 };
 
 use gpui::{ScrollDelta, TestAppContext, point, px, rgb};
-use zip::{ZipWriter, write::FileOptions};
+use zip::{ZipWriter, write::SimpleFileOptions};
 
 use super::{book::*, pagination::*, state::*, *};
 
@@ -31,7 +31,7 @@ pub(crate) fn write_book_with_guide(
     guide: &str,
 ) {
     let mut zip = ZipWriter::new(File::create(path).unwrap());
-    let options = FileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
     let mut write = |name: &str, bytes: &[u8]| {
         zip.start_file(name, options).unwrap();
         zip.write_all(bytes).unwrap();

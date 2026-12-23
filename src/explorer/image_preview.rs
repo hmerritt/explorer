@@ -232,7 +232,7 @@ pub(super) fn hover_image_preview_dimensions(
 
     if path_is_svg(path) {
         let bytes = fs::read(path).map_err(|error| format!("Failed to read SVG file: {error}"))?;
-        let tree = usvg::Tree::from_data(&bytes, &usvg::Options::default())
+        let tree = crate::image_viewer::parse_svg(&bytes)
             .map_err(|error| format!("Failed to parse SVG: {error}"))?;
         let size = tree.size();
         return svg_raster_dimensions(size.width(), size.height(), longest_side)
@@ -1807,9 +1807,8 @@ fn load_svg_rgba_from_bytes_with_cancel_timed(
     timings: &mut ImageThumbnailExtractionTimings,
 ) -> Result<image::RgbaImage, String> {
     check_image_cancelled(cancel)?;
-    let options = usvg::Options::default();
     let parse_started = thumbnail_timing_started(timings_enabled);
-    let tree = usvg::Tree::from_data(bytes, &options);
+    let tree = crate::image_viewer::parse_svg(bytes);
     timings.finish(ThumbnailStage::SvgParse, parse_started);
     let tree = tree.map_err(|error| format!("Failed to parse SVG: {error}"))?;
     timings.source_dimensions = Some((tree.size().width() as u32, tree.size().height() as u32));
@@ -2433,6 +2432,15 @@ mod tests {
             preview.animated_source.as_ref().map(|source| &source.path),
             Some(&path)
         );
+    }
+
+    #[test]
+    fn text_only_svg_renders_visible_pixels_in_previews() {
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="40">
+            <text x="5" y="28" font-family="Arial, DejaVu Sans, Liberation Sans, sans-serif" font-size="22">Explorer</text>
+        </svg>"#;
+        let image = load_svg_rgba_from_bytes(svg, 120, &AtomicBool::new(false)).unwrap();
+        assert!(image.pixels().any(|pixel| pixel[3] != 0));
     }
 
     #[test]

@@ -367,7 +367,7 @@ fn create(root: &Path) -> Result<(), Box<dyn std::error::Error>> {
     fs::write(root.join("pdf/document.pdf"), pdf.finish()?)?;
     let mut book = zip::ZipWriter::new(fs::File::create(root.join("epub/book.epub"))?);
     let options =
-        zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
     for (name, bytes) in [
         ("mimetype", b"application/epub+zip".as_slice()),
         ("META-INF/container.xml", br#"<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/package.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#.as_slice()),

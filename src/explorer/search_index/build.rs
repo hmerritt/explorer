@@ -193,7 +193,7 @@ pub(super) fn build(record: &Record, cache: &Path, control: Arc<Control>) -> Res
                 match rules.flags(&path, entry.file_type().is_dir()) {
                     Ok(Some(flags)) => {
                         if flags & db::DIR == 0 {
-                            entry.read_children_path = None
+                            entry.read_children = None
                         } else {
                             watch.directory(&path)
                         }
@@ -241,7 +241,11 @@ pub(super) fn build(record: &Record, cache: &Path, control: Arc<Control>) -> Res
         if control.cancel.load(Ordering::Relaxed) {
             return Err("Indexing cancelled".into());
         }
-        if entry.read_children_error.is_some() {
+        if entry
+            .read_children
+            .as_ref()
+            .is_some_and(|children| children.error().is_some())
+        {
             skipped.fetch_add(1, Ordering::Relaxed);
         }
         while stack.len() > entry.depth() {

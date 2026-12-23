@@ -3548,38 +3548,41 @@ fn decode_svg_tree(
     // usvg normally treats image hrefs as local filesystem paths. EPUB images
     // must instead be resolved inside the archive, relative to this document.
     let failure = std::sync::Mutex::new(None);
-    let resolve_data = |mime: &str, data: Arc<Vec<u8>>, options: &usvg::Options| {
-        let result = (|| {
-            super::book::check_cancel(cancel)?;
-            let kind = usvg::ImageHrefResolver::default_data_resolver()(mime, data, options)
+    let resolve_data =
+        |mime: &str, data: Arc<Vec<u8>>, options: &usvg::Options, resolvers: &usvg::Resolvers| {
+            let result = (|| {
+                super::book::check_cancel(cancel)?;
+                let kind = usvg::ImageHrefResolver::default_data_resolver()(
+                    mime, data, options, resolvers,
+                )
                 .ok_or_else(|| "Unsupported SVG image resource.".to_owned())?;
-            // usvg can discard broken images without failing the whole SVG.
-            // Validate raster bytes so a broken cover reaches the reader's
-            // existing fallback rather than becoming a successful blank image.
-            match &kind {
-                usvg::ImageKind::JPEG(data)
-                | usvg::ImageKind::PNG(data)
-                | usvg::ImageKind::GIF(data)
-                | usvg::ImageKind::WEBP(data) => {
-                    image::load_from_memory(data).map_err(|error| error.to_string())?;
+                // usvg can discard broken images without failing the whole SVG.
+                // Validate raster bytes so a broken cover reaches the reader's
+                // existing fallback rather than becoming a successful blank image.
+                match &kind {
+                    usvg::ImageKind::JPEG(data)
+                    | usvg::ImageKind::PNG(data)
+                    | usvg::ImageKind::GIF(data)
+                    | usvg::ImageKind::WEBP(data) => {
+                        image::load_from_memory(data).map_err(|error| error.to_string())?;
+                    }
+                    usvg::ImageKind::SVG(_) => {}
                 }
-                usvg::ImageKind::SVG(_) => {}
+                super::book::check_cancel(cancel)?;
+                Ok::<_, String>(kind)
+            })();
+            match result {
+                Ok(kind) => Some(kind),
+                Err(error) => {
+                    *failure.lock().unwrap() = Some(error);
+                    None
+                }
             }
-            super::book::check_cancel(cancel)?;
-            Ok::<_, String>(kind)
-        })();
-        match result {
-            Ok(kind) => Some(kind),
-            Err(error) => {
-                *failure.lock().unwrap() = Some(error);
-                None
-            }
-        }
-    };
-    let options = usvg::Options {
-        image_href_resolver: usvg::ImageHrefResolver {
+        };
+    let resolvers = usvg::Resolvers {
+        image_href: usvg::ImageHrefResolver {
             resolve_data: Box::new(&resolve_data),
-            resolve_string: Box::new(|reference, options| {
+            resolve_string: Box::new(|reference, options, resolvers| {
                 let result = super::book::resolve_href(base_href, reference)
                     .ok_or_else(|| "SVG image reference is outside the EPUB.".to_owned())
                     .and_then(|href| book.image_data(&href));
@@ -3588,6 +3591,7 @@ fn decode_svg_tree(
                         if svg { "image/svg+xml" } else { "text/plain" },
                         Arc::new(bytes),
                         options,
+                        resolvers,
                     ),
                     Err(error) => {
                         *failure.lock().unwrap() = Some(error);
@@ -3596,9 +3600,10 @@ fn decode_svg_tree(
                 }
             }),
         },
-        ..usvg::Options::default()
+        font: &*crate::image_viewer::SVG_FONTS,
     };
-    let tree = usvg::Tree::from_data(bytes, &options).map_err(|error| error.to_string())?;
+    let tree = usvg::Tree::from_data(bytes, &usvg::Options::default(), &resolvers)
+        .map_err(|error| error.to_string())?;
     super::book::check_cancel(cancel)?;
     if let Some(error) = failure.lock().unwrap().take() {
         return Err(error);

@@ -5167,13 +5167,13 @@ fn collect_property_tree_summary(
                 };
                 let child_path = entry.path();
                 let Ok(link_metadata) = entry.metadata() else {
-                    entry.read_children_path = None;
+                    entry.read_children = None;
                     continue;
                 };
                 let metadata = property_target_metadata(&child_path, Some(&link_metadata))
                     .unwrap_or_else(|| link_metadata.clone());
                 if metadata.is_dir() && metadata_is_directory_link(&link_metadata) {
-                    entry.read_children_path = None;
+                    entry.read_children = None;
                 }
                 entry.client_state = Some(property_tree_entry_summary_from_metadata(
                     &child_path,
@@ -5753,7 +5753,7 @@ fn file_checksums_with_cancel(path: &Path, cancel: &AtomicBool) -> io::Result<Fi
 
     Ok(FileChecksums {
         crc32: format!("{:08x}", crc32.finalize()),
-        sha256: format!("{:x}", sha256.finalize()),
+        sha256: hex::encode(sha256.finalize()),
     })
 }
 

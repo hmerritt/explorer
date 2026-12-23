@@ -567,7 +567,7 @@ mod tests {
 
     fn zip_bytes(entries: &[(&str, &[u8])]) -> Vec<u8> {
         let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
-        let options = zip::write::FileOptions::default();
+        let options = zip::write::SimpleFileOptions::default();
         for (name, contents) in entries {
             writer.start_file(*name, options).unwrap();
             writer.write_all(contents).unwrap();

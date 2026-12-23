@@ -162,12 +162,12 @@ pub(super) fn scan_git_repository_code_info(path: &Path) -> Option<GitRepository
 
 fn head_label(head: &Reference<'_>) -> Option<String> {
     if head.is_branch() {
-        return head.shorthand().map(ToOwned::to_owned);
+        return head.shorthand().ok().map(ToOwned::to_owned);
     }
 
     head.target()
         .map(|oid| format!("detached {}", short_oid(oid)))
-        .or_else(|| head.shorthand().map(ToOwned::to_owned))
+        .or_else(|| head.shorthand().ok().map(ToOwned::to_owned))
 }
 
 fn head_commit_count(repo: &Repository, head: &Reference<'_>) -> Option<usize> {
@@ -182,7 +182,7 @@ fn short_oid(oid: git2::Oid) -> String {
 }
 
 fn branch_divergence(repo: &Repository, head: &Reference<'_>) -> Option<GitDivergence> {
-    let branch_name = head.shorthand()?;
+    let branch_name = head.shorthand().ok()?;
     let branch = repo.find_branch(branch_name, BranchType::Local).ok()?;
     let upstream = branch.upstream().ok()?;
     let local_oid = branch.get().target()?;

@@ -62,7 +62,7 @@ pub(super) fn tab_drag_image(
     let icon = crate::explorer::icons::tab_directory_image(Some(path), group);
     let icon_size = (16.0 * scale).round().max(1.0) as u32;
     let icon_bitmap = if icon.format == gpui::ImageFormat::Svg {
-        usvg::Tree::from_data(&icon.bytes, &usvg::Options::default())
+        crate::image_viewer::parse_svg(&icon.bytes)
             .ok()
             .and_then(|tree| {
                 let mut pixmap = Pixmap::new(icon_size, icon_size)?;

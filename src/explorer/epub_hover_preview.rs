@@ -66,7 +66,7 @@ fn check_epub_preview_cancelled(cancel: &AtomicBool) -> Result<(), String> {
 pub(super) mod test_support {
     use std::{fs::File, io::Write, path::Path};
 
-    use zip::{ZipWriter, write::FileOptions};
+    use zip::{ZipWriter, write::SimpleFileOptions};
 
     pub(in crate::explorer) fn raster_cover(
         width: u32,
@@ -90,7 +90,8 @@ pub(super) mod test_support {
         resource: Option<(&str, &[u8])>,
     ) {
         let mut zip = ZipWriter::new(File::create(path).unwrap());
-        let options = FileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        let options =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
         zip.start_file("mimetype", options).unwrap();
         zip.write_all(b"application/epub+zip").unwrap();
         zip.start_file("META-INF/container.xml", options).unwrap();

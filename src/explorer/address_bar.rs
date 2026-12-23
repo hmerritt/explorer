@@ -2681,7 +2681,7 @@ mod tests {
         let temp = TempDir::new();
         let source = temp.path().join("sample.zip");
         let mut zip = zip::ZipWriter::new(fs::File::create(&source).unwrap());
-        zip.add_directory("folder/", zip::write::FileOptions::default())
+        zip.add_directory("folder/", zip::write::SimpleFileOptions::default())
             .unwrap();
         zip.finish().unwrap();
         let root = super::super::archive_fs::mount(&source).unwrap();

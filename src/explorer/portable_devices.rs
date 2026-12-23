@@ -19,7 +19,8 @@ use futures::{
     stream,
 };
 use mtp_rs::mtp::{
-    ByteRange, Capabilities, MtpDevice, MtpDeviceInfo, NewObjectInfo, ObjectHandle, StorageId,
+    ByteRange, Capabilities, DownloadPacing, MtpDevice, MtpDeviceInfo, NewObjectInfo, ObjectHandle,
+    StorageId,
 };
 use xxhash_rust::xxh3::xxh3_64;
 
@@ -1106,49 +1107,39 @@ fn download_to_path(
         };
         // Forward-only WPD streams may re-read the entire prefix on each seek.
         // Use bounded reads only for providers with native partial reads.
-        let expected = if !cfg!(windows)
+        let pacing = if !cfg!(windows)
             && current.capabilities.supports_partial_download
             && current
                 .size
                 .and_then(copy::device_size)
                 .is_some_and(|size| size > 8 * 1024 * 1024)
         {
-            let mut download = storage
-                .download_windowed_default(handle)
-                .await
-                .map_err(|error| guidance_for_error(&error))?;
-            if let Some(plan) = plan.as_deref_mut() {
-                plan.download_size(download.size());
-            }
-            while let Some(chunk) = download.next_window().await {
-                write(
-                    &chunk.map_err(|error| guidance_for_error(&error))?,
-                    plan.as_deref_mut(),
-                )?;
-                if download.offset() < download.size() {
-                    let queue = turn.0.clone();
-                    drop(turn);
-                    turn = queue.acquire(priority);
-                    check_connection(&state_lock(), current.device_location_id, &turn.0)?;
-                }
-            }
-            download.size()
+            DownloadPacing::default()
         } else {
-            let mut download = storage
-                .download(handle, ByteRange::Full)
-                .await
-                .map_err(|error| guidance_for_error(&error))?;
-            if let Some(plan) = plan.as_deref_mut() {
-                plan.download_size(download.size());
-            }
-            while let Some(chunk) = download.next_chunk().await {
-                write(
-                    &chunk.map_err(|error| guidance_for_error(&error))?,
-                    plan.as_deref_mut(),
-                )?;
-            }
-            download.size()
+            DownloadPacing::HeldOpen
         };
+        let mut download = storage
+            .download_with_pacing(handle, ByteRange::Full, pacing)
+            .await
+            .map_err(|error| guidance_for_error(&error))?;
+        let expected = download.size();
+        if let Some(plan) = plan.as_deref_mut() {
+            plan.download_size(expected);
+        }
+        while let Some(chunk) = download.next_chunk().await {
+            write(
+                &chunk.map_err(|error| guidance_for_error(&error))?,
+                plan.as_deref_mut(),
+            )?;
+            // Yield only between windows. Another operation cannot use the device
+            // while this transfer still holds its session.
+            if !download.holds_session() && download.offset() < expected {
+                let queue = turn.0.clone();
+                drop(turn);
+                turn = queue.acquire(priority);
+                check_connection(&state_lock(), current.device_location_id, &turn.0)?;
+            }
+        }
         check_connection(&state_lock(), current.device_location_id, &turn.0)?;
         output
             .flush()
@@ -1646,8 +1637,10 @@ pub(super) fn guidance_for_error(error: &mtp_rs::Error) -> String {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use mtp_rs::transport::virtual_device::config::{VirtualDeviceConfig, VirtualStorageConfig};
-    use mtp_rs::{register_virtual_device, unregister_virtual_device};
+    use mtp_rs::virtual_device::{
+        VirtualDeviceConfig, VirtualStorageConfig, register_virtual_device,
+        unregister_virtual_device,
+    };
     use std::sync::MutexGuard;
     use std::time::Duration;
 

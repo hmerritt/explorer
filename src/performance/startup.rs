@@ -230,10 +230,7 @@ pub(super) fn main(args: &[String]) -> Result<(), String> {
             metadata.insert(format!("{label}_executable"), exe.display().to_string());
             metadata.insert(
                 format!("{label}_sha256"),
-                format!(
-                    "{:x}",
-                    Sha256::digest(fs::read(exe).map_err(|e| e.to_string())?)
-                ),
+                hex::encode(Sha256::digest(fs::read(exe).map_err(|e| e.to_string())?)),
             );
         }
     }

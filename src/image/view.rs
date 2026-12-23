@@ -2691,8 +2691,7 @@ pub(super) fn render_svg_for_target(
     bytes: &[u8],
     target: ImageFitTarget,
 ) -> Result<Arc<RenderImage>, String> {
-    let tree = usvg::Tree::from_data(bytes, &usvg::Options::default())
-        .map_err(|error| format!("Failed to parse SVG: {error}"))?;
+    let tree = super::parse_svg(bytes).map_err(|error| format!("Failed to parse SVG: {error}"))?;
     let svg_size = tree.size();
     let scale_x = target.pixel_width as f32 / svg_size.width();
     let scale_y = target.pixel_height as f32 / svg_size.height();

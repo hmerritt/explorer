@@ -19,7 +19,7 @@ use russh::{
     },
 };
 use russh_sftp::client::SftpSession;
-use ssh2_config::{ParseRule, SshConfig};
+use ssh2_config::{HostQuery, ParseRule, SshConfig};
 use suppaftp::{tokio::AsyncFtpStream, types::FileType};
 use tempfile::NamedTempFile;
 use tokio::io::AsyncReadExt;
@@ -370,7 +370,7 @@ async fn download_ftp(
         RemoteDownloadError::Fatal(format!("Could not download {}: {error}", target.path))
     })?;
     copy_async_stream(&mut stream, output, total_bytes, on_progress).await?;
-    ftp.finalize_retr_stream(stream).await.map_err(|error| {
+    stream.finish().await.map_err(|error| {
         RemoteDownloadError::Fatal(format!("Could not finish FTP download: {error}"))
     })?;
     let _ = ftp.quit().await;
@@ -425,14 +425,16 @@ pub(super) async fn connect_sftp(
         check: check.clone(),
         known_hosts: target.known_hosts.clone(),
     };
-    let config = Arc::new(client::Config {
-        keepalive_interval: Some(target.keepalive),
-        keepalive_max: 3,
-        ..Default::default()
-    });
+    let mut config = client::Config::default();
+    config.keepalive_interval = Some(target.keepalive);
+    config.keepalive_max = 3;
     let connected = tokio::time::timeout(
         target.connect_timeout,
-        client::connect(config, (target.host.as_str(), target.port), handler),
+        client::connect(
+            Arc::new(config),
+            (target.host.as_str(), target.port),
+            handler,
+        ),
     )
     .await;
     let mut session = match connected {
@@ -662,28 +664,43 @@ async fn try_key_files(
 }
 
 pub(super) fn remote_target(download: &ClipboardDownload) -> Result<RemoteTarget, String> {
+    let config = if download.url.scheme() == "sftp"
+        && user_home_dir().is_some_and(|p| p.join(".ssh/config").exists())
+    {
+        Some(
+            SshConfig::parse_default_file(ParseRule::ALLOW_UNKNOWN_FIELDS)
+                .map_err(|e| format!("Could not read SSH config: {e}"))?,
+        )
+    } else {
+        None
+    };
+    remote_target_with_config(download, config.as_ref())
+}
+
+fn remote_target_with_config(
+    download: &ClipboardDownload,
+    config: Option<&SshConfig>,
+) -> Result<RemoteTarget, String> {
     let url = &download.url;
     let scheme = url.scheme().to_owned();
     let original_host = url
         .host_str()
         .ok_or_else(|| "Remote URL has no host.".to_owned())?;
-    let config =
-        if scheme == "sftp" && user_home_dir().is_some_and(|p| p.join(".ssh/config").exists()) {
-            Some(
-                SshConfig::parse_default_file(
-                    ParseRule::ALLOW_UNKNOWN_FIELDS | ParseRule::ALLOW_UNSUPPORTED_FIELDS,
-                )
-                .map_err(|e| format!("Could not read SSH config: {e}"))?,
-            )
-        } else {
-            None
-        };
-    let params = config.as_ref().map(|config| config.query(original_host));
+    let url_username = decode_url_component(url.username())?;
+    let params = config.map(|config| {
+        let mut query = HostQuery::new(original_host);
+        if !url_username.is_empty() {
+            query = query.user(&url_username);
+        }
+        if let Some(local) = local_username() {
+            query = query.local_user(local);
+        }
+        config.query_with(&query)
+    });
     let host = params
         .as_ref()
         .and_then(|params| params.host_name.clone())
         .unwrap_or_else(|| original_host.to_owned());
-    let url_username = decode_url_component(url.username())?;
     let username = if !url_username.is_empty() {
         url_username
     } else if let Some(user) = params.as_ref().and_then(|params| params.user.clone()) {
@@ -702,46 +719,31 @@ pub(super) fn remote_target(download: &ClipboardDownload) -> Result<RemoteTarget
         .map_err(|_| "Remote URL path is not valid UTF-8.".to_owned())?
         .into_owned();
     let embedded_password = url.password().map(decode_url_component).transpose()?;
-    let field = |key: &str| -> Option<String> {
-        params
-            .as_ref()
-            .and_then(|p| {
-                p.unsupported_fields
-                    .get(key)
-                    .or_else(|| p.ignored_fields.get(key))
-            })
-            .and_then(|v| v.first())
-            .cloned()
-    };
-    if params
-        .as_ref()
-        .is_some_and(|p| p.proxy_jump.is_some() || p.certificate_file.is_some())
-        || field("proxycommand").is_some()
-        || field("hostkeyalias").is_some()
-    {
+    if params.as_ref().is_some_and(|p| {
+        p.proxy_jump.is_some()
+            || p.certificate_file.is_some()
+            || p.proxy_command.is_some()
+            || p.host_key_alias.is_some()
+    }) {
         return Err("This SSH alias requires a proxy, certificate, or host-key alias that Explorer does not yet support. Use an ordinary direct SSH alias.".into());
     }
-    let identities_only = field("identitiesonly").is_some_and(|s| s.eq_ignore_ascii_case("yes"));
-    let identity_agent = field("identityagent").map(|s| {
-        expand_identity_path(s.into(), user_home_dir().as_deref(), &host, &username)
-            .to_string_lossy()
-            .into_owned()
-    });
+    let identities_only = params
+        .as_ref()
+        .and_then(|p| p.identities_only)
+        .unwrap_or(false);
+    let home = user_home_dir();
+    let expand = |s: &str| expand_identity_path(s.into(), home.as_deref(), &host, &username);
+    let identity_agent = params
+        .as_ref()
+        .and_then(|p| p.identity_agent.as_deref())
+        .map(|path| expand(path).to_string_lossy().into_owned());
     let known_hosts = params
         .as_ref()
-        .and_then(|p| {
-            p.unsupported_fields
-                .get("userknownhostsfile")
-                .or_else(|| p.ignored_fields.get("userknownhostsfile"))
-        })
-        .map(|v| {
-            v.iter()
-                .map(|p| {
-                    expand_identity_path(p.into(), user_home_dir().as_deref(), &host, &username)
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+        .and_then(|p| p.user_known_hosts_file.as_ref())
+        .into_iter()
+        .flatten()
+        .map(|path| expand(path))
+        .collect();
     let connect_timeout = params
         .as_ref()
         .and_then(|p| p.connect_timeout)
@@ -854,6 +856,92 @@ mod tests {
         let sftp = remote_target(&download("sftp://alice@example.com:2200/a.zip")).unwrap();
         assert_eq!(sftp.port, 2200);
         assert_eq!(sftp.username, "alice");
+    }
+
+    #[test]
+    fn ssh_aliases_preserve_identity_settings_and_reject_unsupported_routing() {
+        let config = SshConfig::default()
+            .parse(
+                &mut &b"Host files
+    HostName files.example.com
+    User alice
+    IdentitiesOnly yes
+    IdentityAgent none
+    UserKnownHostsFile hosts-one hosts-two
+Host proxy
+    ProxyCommand ssh gateway
+Host renamed
+    HostKeyAlias server
+"[..],
+                ParseRule::ALLOW_UNKNOWN_FIELDS,
+            )
+            .unwrap();
+        let target = remote_target_with_config(&download("sftp://files/a"), Some(&config)).unwrap();
+        assert_eq!(target.host, "files.example.com");
+        assert_eq!(target.username, "alice");
+        assert!(target.identities_only);
+        assert_eq!(target.identity_agent.as_deref(), Some("none"));
+        assert_eq!(
+            target.known_hosts,
+            [PathBuf::from("hosts-one"), PathBuf::from("hosts-two")]
+        );
+        for url in ["sftp://proxy/a", "sftp://renamed/a"] {
+            assert!(remote_target_with_config(&download(url), Some(&config)).is_err());
+        }
+    }
+
+    #[test]
+    fn ftp_download_checks_the_final_server_reply_after_the_data_stream_closes() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        remote_runtime().block_on(async {
+            for success in [true, false] {
+                let control = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let url = format!("ftp://{}/file.zip", control.local_addr().unwrap());
+                let server = async {
+                    let data = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let port = data.local_addr().unwrap().port();
+                    let (socket, _) = control.accept().await.unwrap();
+                    let (reader, mut writer) = socket.into_split();
+                    let mut commands = BufReader::new(reader).lines();
+                    writer.write_all(b"220 Ready\r\n").await.unwrap();
+                    while let Some(line) = commands.next_line().await.unwrap() {
+                        let reply = match line.split_whitespace().next().unwrap() {
+                            "USER" => "331 Password required".to_owned(),
+                            "PASS" => "230 Logged in".to_owned(),
+                            "TYPE" => "200 Binary".to_owned(),
+                            "SIZE" => "213 4".to_owned(),
+                            "PASV" => format!("227 Passive (127,0,0,1,{},{})", port / 256, port % 256),
+                            "EPSV" => format!("229 Extended Passive (|||{port}|)"),
+                            "RETR" => {
+                                writer.write_all(b"150 Opening data connection\r\n").await.unwrap();
+                                let (mut stream, _) = data.accept().await.unwrap();
+                                stream.write_all(b"data").await.unwrap();
+                                drop(stream);
+                                if success { "226 Complete" } else { "426 Aborted" }.to_owned()
+                            }
+                            "QUIT" => "221 Bye".to_owned(),
+                            other => panic!("Unexpected FTP command {other}"),
+                        };
+                        writer.write_all(format!("{reply}\r\n").as_bytes()).await.unwrap();
+                    }
+                };
+                let client = async {
+                    let target = remote_target(&download(&url)).unwrap();
+                    let mut output = NamedTempFile::new().unwrap();
+                    let result = download_ftp(&target, None, output.as_file_mut(), &mut |_| {}).await;
+                    if success {
+                        assert!(matches!(result, Ok(Some(4))));
+                        assert_eq!(std::fs::read(output.path()).unwrap(), b"data");
+                    } else {
+                        assert!(matches!(result, Err(RemoteDownloadError::Fatal(message)) if message.contains("finish FTP")));
+                    }
+                };
+                tokio::time::timeout(Duration::from_secs(10), futures::future::join(server, client))
+                    .await.unwrap();
+            }
+        });
     }
 
     #[test]

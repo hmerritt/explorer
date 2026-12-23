@@ -18,9 +18,9 @@ struct Faults {
 }
 struct Server {
     root: PathBuf,
-    handles: HashMap<String, File>,
-    directories: HashMap<String, PathBuf>,
-    listed: HashSet<String>,
+    handles: HashMap<SftpHandle, File>,
+    directories: HashMap<SftpHandle, PathBuf>,
+    listed: HashSet<SftpHandle>,
     next: u64,
     faults: Arc<Faults>,
 }
@@ -113,11 +113,11 @@ impl russh_sftp::server::Handler for Server {
         }
         let file = options.open(self.path(&filename)?).map_err(code)?;
         self.next += 1;
-        let handle = self.next.to_string();
+        let handle = SftpHandle::from(self.next.to_be_bytes().to_vec());
         self.handles.insert(handle.clone(), file);
         Ok(ProtocolHandle { id, handle })
     }
-    async fn close(&mut self, id: u32, handle: String) -> Result<Status, StatusCode> {
+    async fn close(&mut self, id: u32, handle: SftpHandle) -> Result<Status, StatusCode> {
         let had_file = self.handles.remove(&handle).is_some();
         self.directories.remove(&handle);
         if had_file && self.faults.fail_close.load(Ordering::Relaxed) {
@@ -129,7 +129,7 @@ impl russh_sftp::server::Handler for Server {
     async fn read(
         &mut self,
         id: u32,
-        handle: String,
+        handle: SftpHandle,
         offset: u64,
         len: u32,
     ) -> Result<Data, StatusCode> {
@@ -152,7 +152,7 @@ impl russh_sftp::server::Handler for Server {
     async fn write(
         &mut self,
         id: u32,
-        handle: String,
+        handle: SftpHandle,
         offset: u64,
         data: Vec<u8>,
     ) -> Result<Status, StatusCode> {
@@ -183,11 +183,11 @@ impl russh_sftp::server::Handler for Server {
             return Err(StatusCode::NoSuchFile);
         }
         self.next += 1;
-        let handle = self.next.to_string();
+        let handle = SftpHandle::from(self.next.to_be_bytes().to_vec());
         self.directories.insert(handle.clone(), path);
         Ok(ProtocolHandle { id, handle })
     }
-    async fn readdir(&mut self, id: u32, handle: String) -> Result<Name, StatusCode> {
+    async fn readdir(&mut self, id: u32, handle: SftpHandle) -> Result<Name, StatusCode> {
         if !self.listed.insert(handle.clone()) {
             return Err(StatusCode::Eof);
         }
@@ -228,7 +228,7 @@ impl russh_sftp::server::Handler for Server {
     async fn fsetstat(
         &mut self,
         id: u32,
-        handle: String,
+        handle: SftpHandle,
         attrs: FileAttributes,
     ) -> Result<Status, StatusCode> {
         if let Some(size) = attrs.size {

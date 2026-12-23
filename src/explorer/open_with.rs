@@ -2946,9 +2946,9 @@ mod tests {
     #[test]
     fn windows_shell_execute_cancelled_maps_to_false() {
         let result = crate::explorer::windows_shell::shell_execute_result(Err(
-            windows::core::Error::from_hresult(windows::core::HRESULT::from_win32(
-                crate::explorer::windows_shell::WINDOWS_ERROR_CANCELLED,
-            )),
+            windows::core::Error::from_hresult(
+                windows::Win32::Foundation::ERROR_CANCELLED.to_hresult(),
+            ),
         ))
         .unwrap();
 

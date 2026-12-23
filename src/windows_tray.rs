@@ -837,7 +837,7 @@ fn create_sync_menu_bitmap(size: u32) -> Result<OwnedMenuBitmap, String> {
 }
 
 fn rasterize_sync_icon(size: u32) -> Result<Vec<u8>, String> {
-    let tree = usvg::Tree::from_data(SYNC_ICON_SVG, &usvg::Options::default())
+    let tree = crate::image_viewer::parse_svg(SYNC_ICON_SVG)
         .map_err(|error| format!("unable to parse sync.svg: {error}"))?;
     let svg_size = tree.size();
     let mut pixmap = resvg::tiny_skia::Pixmap::new(size, size)

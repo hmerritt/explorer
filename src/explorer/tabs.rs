@@ -4428,7 +4428,7 @@ mod tests {
     fn create_zip_archive(path: &Path, entries: &[(&str, &[u8])]) {
         let file = fs::File::create(path).expect("create zip archive");
         let mut writer = zip::ZipWriter::new(file);
-        let options = zip::write::FileOptions::default();
+        let options = zip::write::SimpleFileOptions::default();
         for (name, contents) in entries {
             writer.start_file(*name, options).expect("start zip file");
             writer.write_all(contents).expect("write zip file");

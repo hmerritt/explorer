@@ -13,6 +13,19 @@ mod view;
 
 pub(crate) use decode::render_image_from_rgba;
 
+// usvg's default resolver omits text. Share the font index across previews
+// and load system fonts only when an SVG actually contains text.
+pub(crate) static SVG_FONTS: std::sync::LazyLock<usvg::FontdbResolver> =
+    std::sync::LazyLock::new(usvg::FontdbResolver::system);
+
+pub(crate) fn parse_svg(bytes: &[u8]) -> Result<usvg::Tree, usvg::Error> {
+    let resolvers = usvg::Resolvers {
+        font: &*SVG_FONTS,
+        ..Default::default()
+    };
+    usvg::Tree::from_data(bytes, &usvg::Options::default(), &resolvers)
+}
+
 actions!(
     image_viewer,
     [

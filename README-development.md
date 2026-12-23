@@ -24,7 +24,24 @@ CI and release builds use locked dependency resolution. Prefer these checks befo
 ```sh
 cargo check --locked
 cargo test --locked --all-targets
+cargo check --locked --all-targets --features benchmarks
 ```
+
+### Updating Rust dependencies
+
+After refreshing `Cargo.lock`, run `cargo metadata --locked --format-version 1`
+and check that `gpui`, `decompress`, and `nusb` each resolve only to the local
+copy under `vendor/`. The current dependency graph has a few constraints.
+
+- Explorer uses `git2` 0.21 to share `libgit2-sys` 0.18 with GPUI's `git2` 0.20.
+  Cargo rejects 0.22 because it links a second version of the native library.
+- GPUI and nusb pin `core-foundation` to 0.10.0 on macOS.
+- On Linux, `compat/xattr` forwards the one operation used by `zed-async-tar`
+  to `xattr` 1.x. The original 0.2 crate requires a constant removed from `libc`.
+- The lockfile keeps `grep-matcher` 0.1.9 and `grep-searcher` 0.1.17 for
+  Rust 1.94. The next releases require Rust 1.96.
+
+### Running Explorer and preparing assets
 
 On Linux, Explorer is GUI-only and requires either X11 or Wayland at startup.
 X11 is preferred when `DISPLAY` is set because GPUI 0.2.2 depends on the Wayland

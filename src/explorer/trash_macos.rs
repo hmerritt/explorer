@@ -132,10 +132,9 @@ pub(super) fn platform_list() -> Result<Vec<TrashEntry>, String> {
             .map(OsString::from)
             .unwrap_or(native_name);
         let deleted = record.map(|r| r.deleted);
-        let id = TrashItemId(format!(
-            "{:x}",
-            Sha256::digest(format!("{payload:?}:{identity}:{deleted:?}").as_bytes())
-        ));
+        let id = TrashItemId(hex::encode(Sha256::digest(
+            format!("{payload:?}:{identity}:{deleted:?}").as_bytes(),
+        )));
         entries.push(TrashEntry {
             id,
             name,

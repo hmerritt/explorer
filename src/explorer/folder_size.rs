@@ -179,7 +179,11 @@ pub(super) fn calculate_folder_size(
         }
 
         let entry = entry.map_err(|_| FolderSizeError::Unavailable)?;
-        if entry.read_children_error.is_some() {
+        if entry
+            .read_children
+            .as_ref()
+            .is_some_and(|children| children.error().is_some())
+        {
             return Err(FolderSizeError::Unavailable);
         }
         if entry.depth() == 0 {
@@ -244,7 +248,11 @@ pub(super) fn calculate_recursive_content_counts(
             return Err(FolderSizeError::Cancelled);
         }
         let entry = entry.map_err(|_| FolderSizeError::Unavailable)?;
-        if entry.read_children_error.is_some() {
+        if entry
+            .read_children
+            .as_ref()
+            .is_some_and(|children| children.error().is_some())
+        {
             return Err(FolderSizeError::Unavailable);
         }
         if entry.depth() == 0 {
@@ -320,7 +328,7 @@ fn calculate_folder_sizes_with_parallelism(
                             continue;
                         };
                         if entry.file_type().is_dir() && !target_paths.contains(&entry.path()) {
-                            entry.read_children_path = None;
+                            entry.read_children = None;
                         }
                     }
                 }
@@ -365,7 +373,11 @@ fn calculate_folder_sizes_with_parallelism(
         };
         let path = entry.path();
         if entry.depth() == 0 {
-            if entry.read_children_error.is_some() {
+            if entry
+                .read_children
+                .as_ref()
+                .is_some_and(|children| children.error().is_some())
+            {
                 return Err(FolderSizeError::Unavailable);
             }
             continue;
@@ -395,7 +407,11 @@ fn calculate_folder_sizes_with_parallelism(
             &mut on_calculation,
         );
 
-        if entry.read_children_error.is_some() {
+        if entry
+            .read_children
+            .as_ref()
+            .is_some_and(|children| children.error().is_some())
+        {
             current_unavailable = true;
         }
 
@@ -475,12 +491,12 @@ fn prepare_folder_size_entries(
         };
         let Ok(metadata) = entry.metadata() else {
             entry.client_state = FolderSizeEntryState::Unavailable;
-            entry.read_children_path = None;
+            entry.read_children = None;
             continue;
         };
         if metadata_is_directory_link(&metadata) || !metadata.is_dir() {
             entry.client_state = FolderSizeEntryState::Size(metadata.len());
-            entry.read_children_path = None;
+            entry.read_children = None;
         } else {
             entry.client_state = FolderSizeEntryState::Directory;
         };

@@ -73,8 +73,8 @@ impl Fixture {
 
 fn create_zip(path: &Path, entries: impl IntoIterator<Item = (String, Vec<u8>)>) {
     let mut writer = zip::ZipWriter::new(File::create(path).expect("create zip archive"));
-    let options =
-        zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
     for (name, data) in entries {
         writer.start_file(name, options).expect("start zip entry");
         writer.write_all(&data).expect("write zip entry");

@@ -358,7 +358,7 @@ impl Source {
 
     fn connect(&self, cancel: Arc<AtomicBool>) -> Result<Connection> {
         self.record.verify()?;
-        let c = open(&self.database, false)?;
+        let mut c = open(&self.database, false)?;
         c.progress_handler(1000, Some(move || cancel.load(Ordering::Relaxed)))?;
         c.execute_batch("BEGIN")?;
         Ok(c)

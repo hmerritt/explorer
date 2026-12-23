@@ -6,7 +6,7 @@ source, and tooling live in this directory.
 
 ## Requirements and development
 
-Install **Bun 1.4.2** and **Node.js 24**. Bun installs dependencies and runs scripts;
+Install **Bun 1.5.0** and **Node.js 26**. Bun installs dependencies and runs scripts;
 Vite uses Node.js. The Bun version is pinned in
 `package.json` and GitHub Actions. `.node-version` records
 the Node.js major version for local version managers.
@@ -107,7 +107,7 @@ installation. Do not edit it by hand: development and builds regenerate it from
 `src/routes/`. Generated routes and build output are excluded from formatting and
 linting.
 
-Type checking uses the Go-based TypeScript 7.0.2 compiler, installed as
+Type checking uses the Go-based TypeScript 7.1.2 compiler, installed as
 `@typescript/native`. The `typecheck` script invokes that package explicitly so
 it cannot select the older compiler. `typescript@6.0.3` is retained only to
 provide the JavaScript API required by ESLint's TypeScript parser and rules.
@@ -118,7 +118,7 @@ continues through the existing workflows.
 
 ## VPS deployment
 
-Run deployment with Bun and Node.js 24 on Windows, macOS or Linux. SSH and SFTP
+Run deployment with Bun and Node.js 26 on Windows, macOS or Linux. SSH and SFTP
 run inside Bun through `ssh2`; no local Bash, OpenSSH, rsync or WSL is required.
 The dependency install allowlist enables only esbuild's hook, so ssh2's optional
 native addons are not built; deployment uses its JavaScript implementation.

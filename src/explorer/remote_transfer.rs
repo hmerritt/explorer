@@ -5,7 +5,7 @@ use super::{
 };
 use crate::settings::SftpSettings;
 use futures::{StreamExt, stream::FuturesUnordered};
-use russh_sftp::protocol::{FileAttributes, OpenFlags};
+use russh_sftp::protocol::{FileAttributes, OpenFlags, SftpHandle};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -1604,7 +1604,7 @@ async fn run_remote_moves(job: &Job, session: &Session) -> io::Result<()> {
 
 enum Handle {
     Local(File),
-    Remote(String),
+    Remote(SftpHandle),
 }
 async fn open(session: &Session, loc: &Location, write: bool, create: bool) -> io::Result<Handle> {
     match loc {
@@ -1763,7 +1763,7 @@ fn checkpoint_resume_prefix(
 
 async fn remote_read_block(
     session: &Session,
-    handle: String,
+    handle: SftpHandle,
     offset: u64,
     length: usize,
 ) -> io::Result<(u64, Vec<u8>)> {
@@ -1775,7 +1775,7 @@ async fn remote_read_block(
 
 async fn remote_write_block(
     session: &Session,
-    handle: String,
+    handle: SftpHandle,
     offset: u64,
     bytes: Vec<u8>,
 ) -> io::Result<(u64, u64)> {
@@ -1817,7 +1817,7 @@ fn take_contiguous_download_blocks(
 async fn download_pipeline(
     job: &Job,
     session: &Session,
-    source_handle: &str,
+    source_handle: &SftpHandle,
     output: &mut Handle,
     item: &mut Item,
     offset: u64,
@@ -1887,7 +1887,7 @@ async fn upload_pipeline(
     job: &Job,
     session: &Session,
     source: &mut Handle,
-    output_handle: &str,
+    output_handle: &SftpHandle,
     item: &mut Item,
     offset: u64,
     size: u64,

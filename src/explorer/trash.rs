@@ -1366,7 +1366,7 @@ fn platform_list() -> Result<Vec<TrashEntry>, String> {
         };
         #[cfg(target_os = "windows")]
         let identity_key = format!("{:?}:{}:{identity}", native.id, native.time_deleted);
-        let id = TrashItemId(format!("{:x}", Sha256::digest(identity_key.as_bytes())));
+        let id = TrashItemId(hex::encode(Sha256::digest(identity_key.as_bytes())));
         let deleted = u64::try_from(native.time_deleted)
             .ok()
             .and_then(|s| UNIX_EPOCH.checked_add(std::time::Duration::from_secs(s)));
@@ -1464,10 +1464,9 @@ pub(super) fn fixture_entry(name: &str, payload: &Path, original: Option<PathBuf
     let metadata = fs::symlink_metadata(payload).unwrap();
     let identity = fingerprint(payload).unwrap();
     TrashEntry {
-        id: TrashItemId(format!(
-            "{:x}",
-            Sha256::digest(format!("{payload:?}:{identity}").as_bytes())
-        )),
+        id: TrashItemId(hex::encode(Sha256::digest(
+            format!("{payload:?}:{identity}").as_bytes(),
+        ))),
         name: name.into(),
         original_path: original.clone(),
         deleted: None,
@@ -1545,10 +1544,9 @@ mod tests {
             let payload = self.root.path().join(format!("item-{sequence}"));
             fs::write(&payload, contents).unwrap();
             let identity = fingerprint(&payload).unwrap();
-            let id = TrashItemId(format!(
-                "{:x}",
-                Sha256::digest(format!("{payload:?}:{identity}").as_bytes())
-            ));
+            let id = TrashItemId(hex::encode(Sha256::digest(
+                format!("{payload:?}:{identity}").as_bytes(),
+            )));
             let item = TrashEntry {
                 id,
                 name: name.into(),

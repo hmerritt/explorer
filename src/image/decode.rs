@@ -262,8 +262,7 @@ fn decode_svg_source(
     timing_add_finished(&mut timings.source_read, read_started);
 
     let parse_started = timing_started(timings_enabled);
-    let tree = usvg::Tree::from_data(&bytes, &usvg::Options::default())
-        .map_err(|error| format!("Failed to parse SVG: {error}"))?;
+    let tree = super::parse_svg(&bytes).map_err(|error| format!("Failed to parse SVG: {error}"))?;
     timing_add_finished(&mut timings.svg_parse, parse_started);
     let size = tree.size();
     let width = size.width().round() as u32;
