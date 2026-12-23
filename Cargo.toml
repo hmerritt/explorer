@@ -8,6 +8,10 @@ description = "A GPU-accelerated file explorer built with GPUI."
 repository = "https://github.com/hmerritt/explorer"
 license = "MIT"
 
+[lints.rust]
+# GPUI's inventory 0.3.27 checks for QNX in every action registration. Rust 1.94 only knows "nto".
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("qnx"))'] }
+
 [features]
 default = []
 benchmarks = ["gpui/benchmark-support"]
