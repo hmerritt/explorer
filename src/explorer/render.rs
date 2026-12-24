@@ -60,10 +60,10 @@ use crate::explorer::{
         UTILITY_MENU_ROW_HEIGHT, UTILITY_MENU_WIDTH,
     },
     context_menu::{
+        CONTEXT_MENU_BORDER_WIDTH, CONTEXT_MENU_ROW_HEIGHT, CONTEXT_MENU_SEPARATOR_HEIGHT,
         ContextMenuCommand, ContextMenuIcon, ContextMenuIconSlot, ContextMenuItem,
         ContextMenuSource, ContextMenuState, clamped_context_menu_origin, context_menu_height,
-        context_menu_item_is_visually_active, context_menu_item_top, context_menu_path_is_active,
-        context_menu_pointer_tip_origin, context_submenu_left,
+        context_menu_item_is_visually_active, context_menu_path_is_active, context_submenu_origin,
     },
     drag_drop::{
         DragPreview, DraggedEntries, DropDestination, DropIndicator, FileOperationKind,
@@ -338,13 +338,8 @@ const SIDEBAR_GROUP_CHEVRON_DOWN: &str = "\u{E70D}";
 const SIDEBAR_GROUP_CHEVRON_RIGHT: &str = "\u{E76C}";
 const CONTEXT_MENU_MIN_WIDTH: f32 = 170.0;
 const CONTEXT_MENU_MAX_WIDTH: f32 = 280.0;
-const CONTEXT_MENU_BORDER_WIDTH: f32 = 1.0;
-const CONTEXT_MENU_ROW_HEIGHT: f32 = 30.0;
-const CONTEXT_MENU_ITEM_VERTICAL_GAP: f32 = 6.0;
-const CONTEXT_MENU_SEPARATOR_HEIGHT: f32 = 10.0;
 const CONTEXT_MENU_ICON_SLOT_SIZE: f32 = 14.0;
 const CONTEXT_MENU_ICON_SIZE: f32 = 14.0;
-const CONTEXT_MENU_SUBMENU_OVERLAP: f32 = 1.0;
 const CONTEXT_MENU_CHEVRON: &str = "\u{E76C}";
 const CONTEXT_MENU_TEXT_SIZE: f32 = 11.0;
 const CONTEXT_MENU_ROW_OUTER_HORIZONTAL_PADDING: f32 = 0.0;
@@ -1548,30 +1543,14 @@ impl ExplorerView {
                 .collect::<HashMap<_, _>>()
         };
         let menu = self.context_menu.as_ref()?;
-        let (window_width, window_height) = self.overlay_view_size(window);
-        let root_height = context_menu_height(
-            &menu.items,
-            CONTEXT_MENU_ROW_HEIGHT,
-            CONTEXT_MENU_ITEM_VERTICAL_GAP,
-            CONTEXT_MENU_SEPARATOR_HEIGHT,
-        );
-        let root_width = context_menu_width(&menu.items, window);
-        let (left, top) = context_menu_pointer_tip_origin(
-            (f32::from(menu.origin.x), f32::from(menu.origin.y)),
-            (root_width, root_height),
-            (window_width, window_height),
-        );
         let mut menu_elements = Vec::new();
 
         render_context_menu_level(
             &menu.items,
             &menu.hovered_path,
             Vec::new(),
-            Point {
-                x: px(left),
-                y: px(top),
-            },
-            (window_width, window_height),
+            (f32::from(menu.origin.x), f32::from(menu.origin.y)),
+            self.overlay_view_size(window),
             window,
             cx,
             &mut menu_elements,
@@ -5729,19 +5708,6 @@ fn context_menu_contains_window_position(
         return false;
     };
 
-    let window_size = this.overlay_view_size(window);
-    let root_width = context_menu_width(&menu.items, window);
-    let root_height = context_menu_height(
-        &menu.items,
-        CONTEXT_MENU_ROW_HEIGHT,
-        CONTEXT_MENU_ITEM_VERTICAL_GAP,
-        CONTEXT_MENU_SEPARATOR_HEIGHT,
-    );
-    let (left, top) = context_menu_pointer_tip_origin(
-        (f32::from(menu.origin.x), f32::from(menu.origin.y)),
-        (root_width, root_height),
-        window_size,
-    );
     let position = if this.context_menu_uses_shared_chrome() {
         window_position
     } else {
@@ -5752,8 +5718,8 @@ fn context_menu_contains_window_position(
         &menu.items,
         &menu.hovered_path,
         &[],
-        (left, top),
-        window_size,
+        (f32::from(menu.origin.x), f32::from(menu.origin.y)),
+        this.overlay_view_size(window),
         (f32::from(position.x), f32::from(position.y)),
         window,
     )
@@ -5769,12 +5735,7 @@ fn context_menu_level_contains_position(
     window: &Window,
 ) -> bool {
     let menu_width = context_menu_width(items, window);
-    let menu_height = context_menu_height(
-        items,
-        CONTEXT_MENU_ROW_HEIGHT,
-        CONTEXT_MENU_ITEM_VERTICAL_GAP,
-        CONTEXT_MENU_SEPARATOR_HEIGHT,
-    );
+    let menu_height = context_menu_height(items);
     let (left, top) = clamped_context_menu_origin(origin, (menu_width, menu_height), window_size);
     if position.0 >= left
         && position.0 <= left + menu_width
@@ -5794,37 +5755,18 @@ fn context_menu_level_contains_position(
             continue;
         }
 
-        let child_width = context_menu_width(children, window);
-        let child_height = context_menu_height(
-            children,
-            CONTEXT_MENU_ROW_HEIGHT,
-            CONTEXT_MENU_ITEM_VERTICAL_GAP,
-            CONTEXT_MENU_SEPARATOR_HEIGHT,
-        );
-        let child_left = context_submenu_left(
-            left,
+        let child_origin = context_submenu_origin(
+            (left, top),
             menu_width,
-            child_width,
-            CONTEXT_MENU_SUBMENU_OVERLAP,
+            &items[..index],
+            context_menu_width(children, window),
             window_size.0,
-        );
-        let row_top = context_menu_item_top(
-            items,
-            index,
-            CONTEXT_MENU_ROW_HEIGHT,
-            CONTEXT_MENU_ITEM_VERTICAL_GAP,
-            CONTEXT_MENU_SEPARATOR_HEIGHT,
-        );
-        let (_, child_top) = clamped_context_menu_origin(
-            (child_left, top + row_top - 10.0),
-            (child_width, child_height),
-            window_size,
         );
         return context_menu_level_contains_position(
             children,
             hovered_path,
             &path,
-            (child_left, child_top),
+            child_origin,
             window_size,
             position,
             window,
@@ -6515,7 +6457,7 @@ fn context_menu_dropdown(width: f32) -> Div {
         .w(px(width))
         .rounded(px(6.0))
         .bg(rgb(0xffffff))
-        .border_1()
+        .border(px(CONTEXT_MENU_BORDER_WIDTH))
         .border_color(rgb(0xd8d8d8))
         .shadow_md()
         .occlude()
@@ -6528,7 +6470,7 @@ fn render_context_menu_level(
     items: &[ContextMenuItem],
     hovered_path: &[usize],
     path_prefix: Vec<usize>,
-    origin: Point<Pixels>,
+    origin: (f32, f32),
     window_size: (f32, f32),
     window: &Window,
     cx: &mut Context<ExplorerView>,
@@ -6538,38 +6480,22 @@ fn render_context_menu_level(
     url_icon_paths: &HashMap<String, PathBuf>,
 ) {
     let menu_width = context_menu_width(items, window);
-    let menu_height = context_menu_height(
-        items,
-        CONTEXT_MENU_ROW_HEIGHT,
-        CONTEXT_MENU_ITEM_VERTICAL_GAP,
-        CONTEXT_MENU_SEPARATOR_HEIGHT,
-    );
-    let (left, top) = clamped_context_menu_origin(
-        (f32::from(origin.x), f32::from(origin.y)),
-        (menu_width, menu_height),
-        window_size,
-    );
+    let menu_height = context_menu_height(items);
+    let (left, top) = clamped_context_menu_origin(origin, (menu_width, menu_height), window_size);
     let mut menu = context_menu_dropdown(menu_width)
         .absolute()
         .left(px(left))
         .top(px(top));
-    let mut active_submenu: Option<(&[ContextMenuItem], Vec<usize>, f32)> = None;
+    let mut active_submenu = None;
 
     for (index, item) in items.iter().enumerate() {
         let mut path = path_prefix.clone();
         path.push(index);
-        let row_top = context_menu_item_top(
-            items,
-            index,
-            CONTEXT_MENU_ROW_HEIGHT,
-            CONTEXT_MENU_ITEM_VERTICAL_GAP,
-            CONTEXT_MENU_SEPARATOR_HEIGHT,
-        );
 
         if let ContextMenuItem::Submenu { children, .. } = item
             && context_menu_path_is_active(hovered_path, &path)
         {
-            active_submenu = Some((children.as_slice(), path.clone(), row_top));
+            active_submenu = Some((children.as_slice(), path.clone(), index));
         }
 
         menu = menu.child(render_context_menu_item(
@@ -6585,36 +6511,20 @@ fn render_context_menu_level(
 
     elements.push(menu.into_any_element());
 
-    if let Some((children, child_path, row_top)) = active_submenu {
-        let child_width = context_menu_width(children, window);
-        let child_height = context_menu_height(
-            children,
-            CONTEXT_MENU_ROW_HEIGHT,
-            CONTEXT_MENU_ITEM_VERTICAL_GAP,
-            CONTEXT_MENU_SEPARATOR_HEIGHT,
-        );
-        let child_left = context_submenu_left(
-            left,
+    if let Some((children, child_path, index)) = active_submenu {
+        let child_origin = context_submenu_origin(
+            (left, top),
             menu_width,
-            child_width,
-            CONTEXT_MENU_SUBMENU_OVERLAP,
+            &items[..index],
+            context_menu_width(children, window),
             window_size.0,
-        );
-        let submenu_y_middle_offset = 10.0;
-        let (_, child_top) = clamped_context_menu_origin(
-            (child_left, top + row_top - submenu_y_middle_offset),
-            (child_width, child_height),
-            window_size,
         );
 
         render_context_menu_level(
             children,
             hovered_path,
             child_path,
-            Point {
-                x: px(child_left),
-                y: px(child_top),
-            },
+            child_origin,
             window_size,
             window,
             cx,
@@ -11132,6 +11042,107 @@ mod tests {
             let menu = view.context_menu.as_ref().expect("context menu");
             assert_eq!(menu.hovered_path, vec![1]);
         });
+    }
+
+    #[gpui::test]
+    fn context_submenus_align_with_their_rendered_parent_rows(cx: &mut gpui::TestAppContext) {
+        let (_temp, view, cx) = test_view_entity(cx, &[]);
+        let action = |label: &str| ContextMenuItem::Action {
+            id: label.to_owned(),
+            icon: None,
+            label: label.to_owned(),
+            command: ContextMenuCommand::Paste,
+            enabled: true,
+        };
+        let items = vec![ContextMenuItem::Submenu {
+            id: "tools".into(),
+            icon: None,
+            label: "Tools".into(),
+            children: vec![
+                action("Open"),
+                action("Edit"),
+                ContextMenuItem::Separator,
+                action("Archive"),
+                ContextMenuItem::Submenu {
+                    id: "photo".into(),
+                    icon: None,
+                    label: "Photo".into(),
+                    children: vec![action("Paint"), action("Photoshop")],
+                },
+            ],
+        }];
+        cx.update(|_, app| {
+            view.update(app, |view, cx| {
+                view.context_menu = Some(ContextMenuState::new(
+                    gpui::point(gpui::px(20.0), gpui::px(20.0)),
+                    items,
+                ));
+                cx.notify();
+            });
+        });
+
+        for (parent, first_child) in [("tools", "Open"), ("photo", "Paint")] {
+            let row = run_until_debug_bounds(cx, parent);
+            cx.simulate_mouse_move(row.center(), None, Modifiers::default());
+            let first = run_until_debug_bounds(cx, first_child);
+            let submenu = cx.debug_bounds("context-menu").expect("open submenu");
+            assert_eq!(submenu.top(), row.top(), "{parent}");
+            assert_eq!(first.top(), submenu.top() + gpui::px(1.0));
+
+            cx.update(|window, app| {
+                let contains = |y| {
+                    super::context_menu_contains_window_position(
+                        view.read(app),
+                        gpui::point(first.center().x, y),
+                        window,
+                    )
+                };
+                assert!(!contains(submenu.top() - gpui::px(1.0)));
+                assert!(contains(submenu.top()));
+                assert!(contains(submenu.bottom() - gpui::px(1.0)));
+                assert!(!contains(submenu.bottom() + gpui::px(1.0)));
+            });
+        }
+
+        let photo = run_until_debug_bounds(cx, "photo");
+        let paint = run_until_debug_bounds(cx, "Paint");
+        cx.simulate_mouse_move(
+            gpui::point(paint.center().x, photo.center().y),
+            None,
+            Modifiers::default(),
+        );
+        cx.run_until_parked();
+        cx.read_entity(&view, |view, _| {
+            let menu = view.context_menu.as_ref().expect("context menu");
+            assert_eq!(menu.hovered_path, [0, 4, 0]);
+        });
+    }
+
+    #[gpui::test]
+    fn context_submenu_fits_against_the_bottom_and_flips_left(cx: &mut gpui::TestAppContext) {
+        let (_temp, view, cx) = test_view_entity(cx, &[]);
+        let mut items =
+            crate::explorer::context_menu::folder_context_menu_items_from_times(false, None, None);
+        items.retain(|item| matches!(item, ContextMenuItem::Submenu { .. }));
+        let size = cx.update(|window, app| {
+            let size = window.bounds().size;
+            view.update(app, |view, cx| {
+                view.context_menu = Some(ContextMenuState::new(
+                    gpui::point(size.width, size.height),
+                    items,
+                ));
+                cx.notify();
+            });
+            size
+        });
+
+        let parent = run_until_debug_bounds(cx, "context-menu-new");
+        cx.simulate_mouse_move(parent.center(), None, Modifiers::default());
+        let child = run_until_debug_bounds(cx, "context-menu-new-file");
+        let submenu = cx.debug_bounds("context-menu").expect("New submenu");
+        assert!(child.right() <= parent.left());
+        assert!(submenu.top() < parent.top());
+        assert_eq!(submenu.bottom(), size.height);
     }
 
     #[gpui::test]

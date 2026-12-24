@@ -26,6 +26,11 @@ use crate::settings::{
     SidebarHiddenItem, resolve_context_menu_only_filter,
 };
 
+pub(super) const CONTEXT_MENU_BORDER_WIDTH: f32 = 1.0;
+pub(super) const CONTEXT_MENU_ROW_HEIGHT: f32 = 30.0;
+pub(super) const CONTEXT_MENU_SEPARATOR_HEIGHT: f32 = 10.0;
+const CONTEXT_MENU_SUBMENU_OVERLAP: f32 = 1.0;
+
 fn bin_context_menu_items(selected: bool) -> Vec<ContextMenuItem> {
     let action = |id: &str, label: String, command, icon| ContextMenuItem::Action {
         id: id.into(),
@@ -2657,41 +2662,37 @@ pub(super) fn context_menu_item_is_visually_active(
     hovered_path == path || context_menu_item_is_persistently_active(item, hovered_path, path)
 }
 
-pub(super) fn context_menu_height(
-    items: &[ContextMenuItem],
-    row_height: f32,
-    row_gap: f32,
-    separator_height: f32,
-) -> f32 {
-    let content_height: f32 = items
+fn context_menu_content_height(items: &[ContextMenuItem]) -> f32 {
+    items
         .iter()
         .map(|item| match item {
-            ContextMenuItem::Separator => separator_height,
+            ContextMenuItem::Separator => CONTEXT_MENU_SEPARATOR_HEIGHT,
             ContextMenuItem::Action { .. }
             | ContextMenuItem::Submenu { .. }
-            | ContextMenuItem::Detail { .. } => row_height + row_gap,
+            | ContextMenuItem::Detail { .. } => CONTEXT_MENU_ROW_HEIGHT,
         })
-        .sum();
-
-    content_height + 8.0
+        .sum()
 }
 
-pub(super) fn context_menu_item_top(
-    items: &[ContextMenuItem],
-    index: usize,
-    row_height: f32,
-    row_gap: f32,
-    separator_height: f32,
-) -> f32 {
-    4.0 + items[..index]
-        .iter()
-        .map(|item| match item {
-            ContextMenuItem::Separator => separator_height,
-            ContextMenuItem::Action { .. }
-            | ContextMenuItem::Submenu { .. }
-            | ContextMenuItem::Detail { .. } => row_height + row_gap,
-        })
-        .sum::<f32>()
+pub(super) fn context_menu_height(items: &[ContextMenuItem]) -> f32 {
+    context_menu_content_height(items) + 2.0 * CONTEXT_MENU_BORDER_WIDTH
+}
+
+pub(super) fn context_submenu_origin(
+    (parent_left, parent_top): (f32, f32),
+    parent_width: f32,
+    preceding_items: &[ContextMenuItem],
+    child_width: f32,
+    window_width: f32,
+) -> (f32, f32) {
+    let right = parent_left + parent_width - CONTEXT_MENU_SUBMENU_OVERLAP;
+    let left = if right + child_width <= window_width {
+        right
+    } else {
+        parent_left - child_width + CONTEXT_MENU_SUBMENU_OVERLAP
+    };
+    let top = parent_top + CONTEXT_MENU_BORDER_WIDTH + context_menu_content_height(preceding_items);
+    (left, top)
 }
 
 pub(super) fn clamped_context_menu_origin(
@@ -2703,29 +2704,6 @@ pub(super) fn clamped_context_menu_origin(
     let max_y = (window_size.1 - menu_size.1).max(0.0);
 
     (origin.0.clamp(0.0, max_x), origin.1.clamp(0.0, max_y))
-}
-
-pub(super) fn context_menu_pointer_tip_origin(
-    pointer: (f32, f32),
-    menu_size: (f32, f32),
-    window_size: (f32, f32),
-) -> (f32, f32) {
-    clamped_context_menu_origin(pointer, menu_size, window_size)
-}
-
-pub(super) fn context_submenu_left(
-    parent_left: f32,
-    parent_width: f32,
-    child_width: f32,
-    overlap: f32,
-    window_width: f32,
-) -> f32 {
-    let right_left = parent_left + parent_width - overlap;
-    if right_left + child_width <= window_width {
-        right_left
-    } else {
-        parent_left - child_width + overlap
-    }
 }
 
 #[cfg(test)]
@@ -3237,33 +3215,45 @@ mod tests {
     #[test]
     fn root_menu_position_clamps_inside_window() {
         assert_eq!(
-            context_menu_pointer_tip_origin((120.0, 90.0), (220.0, 180.0), (800.0, 600.0)),
+            clamped_context_menu_origin((120.0, 90.0), (220.0, 180.0), (800.0, 600.0)),
             (120.0, 90.0)
         );
         assert_eq!(
-            context_menu_pointer_tip_origin((780.0, 580.0), (220.0, 180.0), (800.0, 600.0)),
+            clamped_context_menu_origin((780.0, 580.0), (220.0, 180.0), (800.0, 600.0)),
             (580.0, 420.0)
         );
         assert_eq!(
-            context_menu_pointer_tip_origin((-20.0, -10.0), (220.0, 180.0), (800.0, 600.0)),
+            clamped_context_menu_origin((-20.0, -10.0), (220.0, 180.0), (800.0, 600.0)),
             (0.0, 0.0)
         );
     }
 
     #[test]
     fn submenu_position_overlaps_parent_border() {
-        assert_eq!(context_submenu_left(100.0, 250.0, 250.0, 1.0, 800.0), 349.0);
-        assert_eq!(context_submenu_left(500.0, 250.0, 250.0, 1.0, 800.0), 251.0);
+        assert_eq!(
+            context_submenu_origin((100.0, 50.0), 250.0, &[], 250.0, 800.0),
+            (349.0, 51.0)
+        );
+        assert_eq!(
+            context_submenu_origin((500.0, 50.0), 250.0, &[], 250.0, 800.0),
+            (251.0, 51.0)
+        );
     }
 
     #[test]
     fn submenu_position_uses_child_width_for_edge_fit() {
-        assert_eq!(context_submenu_left(500.0, 180.0, 120.0, 1.0, 800.0), 679.0);
-        assert_eq!(context_submenu_left(500.0, 180.0, 280.0, 1.0, 800.0), 221.0);
+        assert_eq!(
+            context_submenu_origin((500.0, 50.0), 180.0, &[], 120.0, 800.0),
+            (679.0, 51.0)
+        );
+        assert_eq!(
+            context_submenu_origin((500.0, 50.0), 180.0, &[], 280.0, 800.0),
+            (221.0, 51.0)
+        );
     }
 
     #[test]
-    fn menu_height_includes_item_gaps() {
+    fn menu_height_counts_rows_separators_and_both_borders() {
         let items = vec![
             ContextMenuItem::Action {
                 id: "context-menu-paste".to_owned(),
@@ -3280,11 +3270,11 @@ mod tests {
             },
         ];
 
-        assert_eq!(context_menu_height(&items, 28.0, 4.0, 9.0), 81.0);
+        assert_eq!(context_menu_height(&items), 72.0);
     }
 
     #[test]
-    fn item_top_includes_prior_item_gaps() {
+    fn submenu_top_counts_only_the_border_and_preceding_items() {
         let items = vec![
             ContextMenuItem::Action {
                 id: "context-menu-paste".to_owned(),
@@ -3307,9 +3297,12 @@ mod tests {
             },
         ];
 
-        assert_eq!(context_menu_item_top(&items, 0, 28.0, 4.0, 9.0), 4.0);
-        assert_eq!(context_menu_item_top(&items, 1, 28.0, 4.0, 9.0), 36.0);
-        assert_eq!(context_menu_item_top(&items, 3, 28.0, 4.0, 9.0), 77.0);
+        let top =
+            |index| context_submenu_origin((0.0, 20.0), 170.0, &items[..index], 170.0, 800.0).1;
+        assert_eq!(top(0), 21.0);
+        assert_eq!(top(1), 51.0);
+        assert_eq!(top(3), 91.0);
+        assert_eq!(top(4), 121.0);
     }
 
     #[test]
