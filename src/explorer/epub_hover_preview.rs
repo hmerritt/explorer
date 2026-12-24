@@ -1,5 +1,4 @@
 use std::{
-    io::Cursor,
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
 };
@@ -34,17 +33,14 @@ pub(super) fn load_epub_cover_rgba(
         .manifest()
         .cover_image()
         .ok_or_else(|| "EPUB has no cover image.".to_owned())?;
-    let bytes = cover
-        .read_bytes()
+    let bytes = crate::epub_reader::resource_bytes(&cover, 32 * 1024 * 1024)
         .map_err(|error| format!("Failed to read EPUB cover: {error}"))?;
     check_epub_preview_cancelled(cancel)?;
 
     let preview = if cover.media_type() == "image/svg+xml" {
         load_svg_rgba_from_bytes(&bytes, size, cancel)?
     } else {
-        let image = image::ImageReader::new(Cursor::new(&bytes))
-            .with_guessed_format()
-            .map_err(|error| format!("Failed to detect EPUB cover format: {error}"))?
+        let image = crate::epub_reader::raster_reader(&bytes)?
             .decode()
             .map_err(|error| format!("Failed to decode EPUB cover: {error}"))?;
         check_epub_preview_cancelled(cancel)?;
@@ -60,6 +56,57 @@ fn check_epub_preview_cancelled(cancel: &AtomicBool) -> Result<(), String> {
     } else {
         Ok(())
     }
+}
+
+// Metadata is only requested while a preview is visible. Reuse the same
+// source policy as thumbnail extraction and avoid filesystem work in render.
+type PreviewKey = (
+    std::path::PathBuf,
+    Option<u64>,
+    Option<std::time::SystemTime>,
+);
+#[derive(Default)]
+struct MetadataCache(std::collections::HashMap<PreviewKey, Option<String>>);
+impl gpui::Global for MetadataCache {}
+
+pub(super) fn metadata(entry: &super::entry::FileEntry, cx: &mut gpui::App) -> Option<String> {
+    if !cx.has_global::<MetadataCache>() {
+        cx.set_global(MetadataCache::default());
+    }
+    let key = (entry.path.clone(), entry.size, entry.modified);
+    let cache = &mut cx.global_mut::<MetadataCache>().0;
+    if let Some(label) = cache.get(&key) {
+        return label.clone();
+    }
+    if cache.len() >= 64 {
+        cache.clear();
+    }
+    cache.insert(key.clone(), None);
+    let path = entry.path.clone();
+    cx.spawn(async move |cx| {
+        let label = cx
+            .background_executor()
+            .spawn(async move {
+                let book = Epub::options()
+                    .skip_spine(true)
+                    .skip_toc(true)
+                    .open(path)
+                    .ok()?;
+                let m = book.metadata();
+                let title = m.title()?.value();
+                let author = m.creators().next().map(|c| c.value());
+                Some(author.map_or_else(|| title.to_owned(), |a| format!("{title} — {a}")))
+            })
+            .await;
+        let _ = cx.update(|cx| {
+            if let Some(slot) = cx.global_mut::<MetadataCache>().0.get_mut(&key) {
+                *slot = label;
+                cx.refresh_windows();
+            }
+        });
+    })
+    .detach();
+    None
 }
 
 #[cfg(test)]

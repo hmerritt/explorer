@@ -29,10 +29,22 @@ impl PageGeometry {
         Self::with_width(width, height, 900.0)
     }
 
+    #[cfg(test)]
     pub fn with_width(width: f32, height: f32, maximum: f32) -> Self {
-        let margin_x = if width < 400.0 { 16.0 } else { 48.0 };
+        Self::with_margin(width, height, maximum, 48.)
+    }
+    pub fn with_margin(width: f32, height: f32, maximum: f32, margin: f32) -> Self {
+        let margin_x = if width < 400. {
+            margin.min(16.)
+        } else {
+            margin
+        };
         let content_width = (width - margin_x * 2.0).clamp(1.0, maximum.max(1.0));
-        let margin_y = if height < 240.0 { 16.0 } else { 32.0 };
+        let margin_y = if height < 240.0 {
+            margin.min(16.)
+        } else {
+            (margin * 2. / 3.).min(48.)
+        };
         Self {
             width: content_width,
             height: (height - margin_y * 2.0).max(1.0),
@@ -294,6 +306,22 @@ pub(super) fn layout_page_with_preferences(
     window: &mut Window,
 ) -> Result<Page, String> {
     let start = normalize_point(chapter, start);
+    if start == ContentPoint::default()
+        && preferences.publisher_styles
+        && let Some(fixed) = &chapter.fixed
+        && let Some(page) = fixed.layout(
+            chapter,
+            geometry,
+            family,
+            color,
+            link_color,
+            images,
+            preferences,
+            window,
+        )
+    {
+        return Ok(page);
+    }
     let mut page = Page {
         start,
         end: start,
@@ -302,7 +330,73 @@ pub(super) fn layout_page_with_preferences(
     };
     let mut cursor = start;
     let mut y = 0.0;
+    let mut vertical_column = 0.;
+    let mut vertical_direction = None;
     while let Some(block) = chapter.blocks.get(cursor.block) {
+        if preferences.publisher_styles
+            && let Block::Text { text, spans, kind } = block
+            && let Some(right_to_left) = kind.vertical
+        {
+            use unicode_segmentation::UnicodeSegmentation;
+            if !page.items.is_empty() && vertical_direction != Some(right_to_left) {
+                break;
+            }
+            vertical_direction = Some(right_to_left);
+            let pitch = font_size * preferences.line_spacing as f32 / 10.;
+            let mut top = 0.;
+            let mut full = false;
+            for g in text[cursor.offset..].graphemes(true) {
+                if top + font_size > geometry.height && top > 0. {
+                    top = 0.;
+                    vertical_column += pitch;
+                }
+                if vertical_column + font_size > geometry.width && !page.items.is_empty() {
+                    full = true;
+                    break;
+                }
+                let from = cursor.offset;
+                cursor.offset += g.len();
+                if g == "\n" {
+                    top = 0.;
+                    vertical_column += pitch;
+                    continue;
+                }
+                let range = from..cursor.offset;
+                let runs = runs_for_range(spans, range.clone(), family, kind, color, link_color);
+                let line = window.text_system().shape_line(
+                    g.to_owned().into(),
+                    px(font_size),
+                    &runs,
+                    None,
+                );
+                let left = if right_to_left {
+                    geometry.width - vertical_column - font_size
+                } else {
+                    vertical_column
+                };
+                page.items.push(PageItem::Text {
+                    block: cursor.block,
+                    range,
+                    line,
+                    x: left.max(0.),
+                    y: top,
+                    height: font_size,
+                });
+                top += font_size;
+            }
+            if full {
+                break;
+            }
+            cursor = ContentPoint {
+                block: cursor.block + 1,
+                offset: 0,
+            };
+            vertical_column += pitch;
+            continue;
+        }
+        if vertical_direction.is_some() {
+            break;
+        }
         match block {
             Block::Rule => {
                 let height = font_size * 1.5;
@@ -467,6 +561,18 @@ pub(super) fn layout_page_with_preferences(
                         _ => 1.0,
                     };
                 let height = size * preferences.line_spacing as f32 / 10.0;
+                // Keep short headings with at least one line of the following paragraph.
+                if kind.heading > 0
+                    && cursor.offset == 0
+                    && cursor.block + 1 < chapter.blocks.len()
+                    && !page.items.is_empty()
+                    && y + height
+                        + font_size * (preferences.line_spacing + preferences.paragraph_gap) as f32
+                            / 10.
+                        > geometry.height
+                {
+                    break;
+                }
                 if cursor.offset == 0 && preferences.publisher_styles {
                     if kind.break_before && !page.items.is_empty() {
                         break;
@@ -500,6 +606,14 @@ pub(super) fn layout_page_with_preferences(
                         None,
                     )
                     .map_err(|e| format!("Could not lay out EPUB text: {e}"))?;
+                let rtl = kind.rtl.unwrap_or_else(|| {
+                    text.chars().find(|c| c.is_alphabetic()).is_some_and(|c| {
+                        matches!(
+                            unicode_bidi::bidi_class(c),
+                            unicode_bidi::BidiClass::R | unicode_bidi::BidiClass::AL
+                        )
+                    })
+                });
                 let mut physical_start = cursor.offset;
                 let mut full = false;
                 let mut restart = false;
@@ -510,24 +624,55 @@ pub(super) fn layout_page_with_preferences(
                             .push(physical.runs()[boundary.run_ix].glyphs[boundary.glyph_ix].index);
                     }
                     boundaries.push(physical.text.len());
-                    for range in boundaries.windows(2) {
+                    boundaries.sort_unstable();
+                    boundaries.dedup();
+                    if boundaries.len() == 1 {
+                        boundaries.push(0);
+                    }
+                    let lines = boundaries.len() - 1;
+                    let capacity = ((geometry.height - y) / height).floor().max(0.) as usize;
+                    let limit = if !kind.pre
+                        && geometry.height >= 4. * height
+                        && lines >= 3
+                        && !first_line_indent
+                    {
+                        if capacity == 1 && !page.items.is_empty() {
+                            0
+                        } else if capacity >= 3 && lines == capacity + 1 {
+                            capacity - 1
+                        } else {
+                            lines
+                        }
+                    } else {
+                        lines
+                    };
+                    let mut carried = 0;
+                    for (line_no, range) in boundaries.windows(2).enumerate() {
+                        if line_no >= limit {
+                            full = true;
+                            break;
+                        }
                         if y + height > geometry.height && !page.items.is_empty() {
                             full = true;
                             break;
                         }
-                        let start = physical_start + range[0];
-                        let end = physical_start + range[1];
+                        let start = physical_start + range[0] + carried;
+                        carried = 0;
+                        let mut end = physical_start + range[1];
                         let alignment = if preferences.publisher_styles {
                             kind.alignment
                         } else {
                             None
                         }
-                        .unwrap_or(if preferences.justify {
+                        .unwrap_or(if rtl {
+                            Alignment::Right
+                        } else if preferences.justify {
                             Alignment::Justify
                         } else {
                             Alignment::Left
                         });
-                        let justify = kind.heading == 0
+                        let justify = !rtl
+                            && kind.heading == 0
                             && !kind.pre
                             && kind.table_row.is_none()
                             && alignment == Alignment::Justify;
@@ -538,7 +683,7 @@ pub(super) fn layout_page_with_preferences(
                         } else {
                             &text[start..end]
                         };
-                        let line_runs = runs_for_range(
+                        let mut line_runs = runs_for_range(
                             spans,
                             start..start + visible.len(),
                             family,
@@ -550,6 +695,54 @@ pub(super) fn layout_page_with_preferences(
                             .text_system()
                             .shape_line(visible.to_owned().into(), px(size), &line_runs, None)
                             .with_len(end - start);
+                        if preferences.hyphenate
+                            && !rtl
+                            && !kind.pre
+                            && line_no + 1 < lines
+                            && text[start..end].ends_with(' ')
+                            && geometry.width - x - f32::from(line.width) > size * 1.5
+                        {
+                            use hyphenation::{Hyphenator, Language, Load, Standard};
+                            static DICT: std::sync::LazyLock<Option<Standard>> =
+                                std::sync::LazyLock::new(|| {
+                                    Standard::from_embedded(Language::EnglishUS).ok()
+                                });
+                            let tail = &text[end..physical_start + boundaries[line_no + 2]];
+                            let len = tail.bytes().take_while(u8::is_ascii_alphabetic).count();
+                            if (6..=64).contains(&len)
+                                && let Some(dict) = DICT.as_ref()
+                            {
+                                for cut in dict.hyphenate(&tail[..len]).breaks.into_iter().rev() {
+                                    if cut >= len {
+                                        continue;
+                                    }
+                                    let content = format!("{}-", &text[start..end + cut]);
+                                    line_runs = runs_for_range(
+                                        spans,
+                                        start..end + cut,
+                                        family,
+                                        kind,
+                                        color,
+                                        link_color,
+                                    );
+                                    if let Some(run) = line_runs.last_mut() {
+                                        run.len += 1;
+                                    }
+                                    let candidate = window.text_system().shape_line(
+                                        content.into(),
+                                        px(size),
+                                        &line_runs,
+                                        None,
+                                    );
+                                    if f32::from(candidate.width) <= geometry.width - x {
+                                        end += cut;
+                                        carried = cut;
+                                        line = candidate.with_len(end - start);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
                         if justify && end < text.len() && !text[end..].starts_with('\n') {
                             justify_line(&mut line, (geometry.width - x).max(1.0));
                         }
@@ -598,7 +791,13 @@ pub(super) fn layout_page_with_preferences(
                         });
                         y += height;
                         cursor.offset = end;
-                        if first_line_indent {
+                        if first_line_indent && cursor.offset < text.len() {
+                            if text.as_bytes().get(cursor.offset) == Some(&b'\n') {
+                                cursor.offset += 1;
+                            }
+                            if cursor.offset >= text.len() {
+                                break;
+                            }
                             restart = true;
                             break;
                         }
@@ -626,13 +825,14 @@ pub(super) fn layout_page_with_preferences(
                         block: cursor.block + 1,
                         offset: 0,
                     };
+                    let gap = font_size * preferences.paragraph_gap as f32 / 10.;
                     y += if preferences.publisher_styles {
                         kind.margin_after
                             .map(|value| value as f32 / 1000.0 * font_size)
-                            .unwrap_or(font_size * 0.5)
+                            .unwrap_or(gap)
                             .max(0.0)
                     } else {
-                        font_size * 0.5
+                        gap
                     };
                     if preferences.publisher_styles && kind.break_after {
                         break;
@@ -640,6 +840,11 @@ pub(super) fn layout_page_with_preferences(
                 }
             }
         }
+    }
+    if cursor <= start && start.block < chapter.blocks.len() {
+        return Err(
+            "The text could not be fitted on this page. Try adjusting reading settings.".into(),
+        );
     }
     page.end = cursor;
     Ok(page)

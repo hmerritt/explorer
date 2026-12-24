@@ -1226,6 +1226,63 @@ fn key_bindings_for_profile(profile: KeyBindingProfile) -> Vec<KeyBinding> {
         KeyBinding::new("shift-space", EpubPrevious, Some("EpubReader")),
         KeyBinding::new("home", EpubBeginning, Some("EpubReader")),
         KeyBinding::new("end", EpubEnd, Some("EpubReader")),
+        KeyBinding::new(
+            "alt-right",
+            crate::epub_reader::EpubForward,
+            Some("EpubReader"),
+        ),
+        KeyBinding::new(
+            if profile == KeyBindingProfile::Mac {
+                "cmd-g"
+            } else {
+                "ctrl-g"
+            },
+            crate::epub_reader::EpubGo,
+            Some("EpubReader"),
+        ),
+        KeyBinding::new("f3", crate::epub_reader::EpubFindNext, Some("EpubReader")),
+        KeyBinding::new(
+            "shift-f3",
+            crate::epub_reader::EpubFindPrev,
+            Some("EpubReader"),
+        ),
+        KeyBinding::new(
+            if profile == KeyBindingProfile::Mac {
+                "cmd-pagedown"
+            } else {
+                "ctrl-pagedown"
+            },
+            crate::epub_reader::EpubChapterNext,
+            Some("EpubReader"),
+        ),
+        KeyBinding::new(
+            if profile == KeyBindingProfile::Mac {
+                "cmd-pageup"
+            } else {
+                "ctrl-pageup"
+            },
+            crate::epub_reader::EpubChapterPrev,
+            Some("EpubReader"),
+        ),
+        KeyBinding::new(
+            if profile == KeyBindingProfile::Mac {
+                "cmd-a"
+            } else {
+                "ctrl-a"
+            },
+            crate::epub_reader::EpubSelectAll,
+            Some("EpubReader"),
+        ),
+        KeyBinding::new(
+            "shift-left",
+            crate::epub_reader::EpubExtendLeft,
+            Some("EpubReader"),
+        ),
+        KeyBinding::new(
+            "shift-right",
+            crate::epub_reader::EpubExtendRight,
+            Some("EpubReader"),
+        ),
         KeyBinding::new("alt-left", EpubBack, Some("EpubReader")),
         KeyBinding::new("escape", EpubDismiss, Some("EpubReader")),
         KeyBinding::new("f11", EpubFullscreen, Some("EpubReader")),

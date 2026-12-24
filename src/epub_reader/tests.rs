@@ -264,6 +264,7 @@ fn reader_defaults_and_legacy_preferences_preserve_explicit_choices() {
             reading_width: 700,
             justify: false,
             publisher_styles: true,
+            ..Preferences::default()
         }
     );
     let persisted = serde_json::to_value(preferences).unwrap();
@@ -325,7 +326,7 @@ fn epub2_and_epub3_read_spine_order_and_fallback_chapters_without_reading_all_re
 }
 
 #[test]
-fn fixed_layout_and_drm_are_rejected_but_obfuscated_fonts_are_allowed() {
+fn fixed_layout_has_readable_fallback_and_drm_is_rejected() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("book.epub");
     let chapters = [("c.xhtml", "<html><body><p>Readable</p></body></html>")];
@@ -336,12 +337,18 @@ fn fixed_layout_and_drm_are_rejected_but_obfuscated_fonts_are_allowed() {
         &chapters,
         &[],
     );
-    assert!(
-        Book::open(&path, &AtomicBool::new(false))
-            .err()
-            .unwrap()
-            .contains("Fixed-layout")
+    let book = Book::open(&path, &AtomicBool::new(false)).unwrap();
+    assert!(book.fixed);
+    assert_eq!(
+        all_text(
+            &book
+                .chapter(&book.sections[0].href, &AtomicBool::new(false))
+                .unwrap()
+        )
+        .trim(),
+        "Readable"
     );
+    drop(book);
     for (algorithm, allowed) in [
         ("http://www.idpf.org/2008/embedding", true),
         ("http://www.w3.org/2001/04/xmlenc#aes128-cbc", false),
@@ -568,18 +575,13 @@ fn saved_state_round_trips_multiple_books_invalidates_changes_and_tolerates_corr
             .is_none()
     );
     std::fs::write(&path, "{").unwrap();
-    assert!(
-        Store::load(&path)
-            .resume(
-                "first",
-                &Fingerprint {
-                    size: 20,
-                    modified: 123,
-                    nanos: 4
-                }
-            )
-            .is_none()
+    let recovered = Store::load(&path);
+    assert_eq!(
+        recovered.resume("first", &stamp),
+        loaded.resume("first", &stamp)
     );
+    assert!(save_store(&path, &recovered).is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "{");
 }
 
 #[test]
@@ -1133,5 +1135,289 @@ fn table_rows_keep_cell_geometry_and_oversized_cells_flow_without_loss(cx: &mut 
                 assert_eq!(&collected[index], text);
             }
         }
+    });
+}
+
+#[test]
+fn salvage_individual_records_and_protect_future_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("state.json");
+    let stamp = Fingerprint {
+        size: 1,
+        modified: 42,
+        nanos: 0,
+    };
+    let mut store = Store::default();
+    store.remember("intact".into(), stamp.clone(), Location::default());
+    save_store(&file, &store).unwrap();
+    let mut json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    json["books"]["invalid"] = serde_json::json!({"location":"bad"});
+    std::fs::write(&file, json.to_string()).unwrap();
+    let recovered = Store::load(&file);
+    assert!(recovered.resume("intact", &stamp).is_some());
+    assert!(save_store(&file, &recovered).is_err());
+    json["version"] = serde_json::json!(500);
+    std::fs::write(&file, json.to_string()).unwrap();
+    assert!(save_store(&file, &Store::default()).is_err());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), json.to_string());
+}
+
+#[test]
+fn nested_chapter_and_oversized_resource_have_controlled_errors() {
+    let cancel = AtomicBool::new(false);
+    let xml = format!("{}a{}", "<div>".repeat(512), "</div>".repeat(512));
+    assert!(
+        parse_chapter(&xml, "c", &cancel)
+            .unwrap_err()
+            .contains("limits")
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("size.epub");
+    write_book(
+        &file,
+        "3.0",
+        "",
+        &[("c.xhtml", "<html><body>hello</body></html>")],
+        &[],
+    );
+    let book = Book::open(&file, &cancel).unwrap();
+    let item = book
+        .epub
+        .manifest()
+        .by_href(&book.sections[0].href)
+        .unwrap();
+    assert!(resource_bytes(&item, 10).is_err());
+}
+
+#[gpui::test]
+fn indented_explicit_break_advances_and_preserves_following_text(cx: &mut TestAppContext) {
+    let chapter = chapter("<p style='text-indent:1em'><br/>Still readable</p><p>Last</p>");
+    let cx = cx.add_empty_window();
+    cx.update(|window, _| {
+        let prefs = Preferences {
+            publisher_styles: true,
+            ..Preferences::default()
+        };
+        let mut start = ContentPoint::default();
+        let mut seen = String::new();
+        for _ in 0..10 {
+            let p = layout_page_with_preferences(
+                &chapter,
+                start,
+                PageGeometry::new(400., 140.),
+                "Arial",
+                20.,
+                rgb(0).into(),
+                rgb(0).into(),
+                &HashMap::new(),
+                &prefs,
+                window,
+            )
+            .unwrap();
+            assert!(p.end > start);
+            for item in p.items {
+                if let PageItem::Text { line, .. } = item {
+                    seen.push_str(&line.text);
+                }
+            }
+            start = p.end;
+            if start.block == chapter.blocks.len() {
+                break;
+            }
+        }
+        assert_eq!(seen, "Still readableLast");
+    });
+}
+
+#[test]
+fn searchable_normalized_ranges_and_batches_and_semantic_export() {
+    use super::search::{BookIndex, SearchOptions};
+    let cancel = AtomicBool::new(false);
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("search.epub");
+    let xml = format!(
+        "<html><body><h1>Heading</h1><p>CAFE\u{301} café caféine &lt;script&gt;</p><p>{}</p><table><tr><th>Year</th><td>2026</td></tr></table></body></html>",
+        "word ".repeat(501)
+    );
+    write_book(&file, "3.0", "", &[("c.xhtml", &xml)], &[]);
+    let book = Book::open(&file, &cancel).unwrap();
+    let index = BookIndex::build(&book, &cancel).unwrap();
+    let (results, count) = index
+        .find(
+            "café",
+            SearchOptions {
+                whole_word: true,
+                ..Default::default()
+            },
+            &cancel,
+        )
+        .unwrap();
+    assert_eq!(count, 2);
+    let hit = &results[0];
+    assert_eq!(
+        &index.chapters[0].blocks[hit.start.block][hit.start.offset..hit.end.offset],
+        "CAFE\u{301}"
+    );
+    assert_eq!(
+        index
+            .find(
+                "café",
+                SearchOptions {
+                    case_sensitive: true,
+                    whole_word: true,
+                    offset: 0
+                },
+                &cancel
+            )
+            .unwrap()
+            .1,
+        1
+    );
+    let (batch, count) = index
+        .find(
+            "word",
+            SearchOptions {
+                offset: 400,
+                ..Default::default()
+            },
+            &cancel,
+        )
+        .unwrap();
+    assert_eq!((batch.len(), count), (101, 501));
+    for n in [0, 25, 50, 75, 100] {
+        let (href, point) = index.at_percent(n).unwrap();
+        assert!(index.progress(&href, point).unwrap().abs_diff(n) <= 1);
+    }
+    let mut html = vec![];
+    accessible::write_book(&book, &mut html, &cancel).unwrap();
+    let html = String::from_utf8(html).unwrap();
+    assert!(html.contains("<table>") && html.contains("<th ") && html.contains("<h1 "));
+    assert!(!html.contains("<script>"));
+}
+
+#[test]
+#[ignore = "release-mode performance fixture"]
+fn benchmark_epub_index_open_and_query() {
+    use std::time::Instant;
+    let cancel = AtomicBool::new(false);
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("large.epub");
+    for count in [1, 1000] {
+        let xml = format!(
+            "<html><body><p>{}</p></body></html>",
+            "A story with café and 字. ".repeat(250000 / count)
+        );
+        let names = (0..count)
+            .map(|i| format!("ch{i}.xhtml"))
+            .collect::<Vec<_>>();
+        let entries = names
+            .iter()
+            .map(|n| (n.as_str(), xml.as_str()))
+            .collect::<Vec<_>>();
+        write_book(&file, "3.0", "", &entries, &[]);
+        let started = Instant::now();
+        let book = Book::open(&file, &cancel).unwrap();
+        let open = started.elapsed();
+        let now = Instant::now();
+        let index = search::BookIndex::build(&book, &cancel).unwrap();
+        let build = now.elapsed();
+        let now = Instant::now();
+        let (_, total) = index.find("café", Default::default(), &cancel).unwrap();
+        assert_eq!(total, 250000);
+        eprintln!(
+            "{count} sections, package {open:?}, index {build:?}, query {:?}",
+            now.elapsed()
+        );
+    }
+}
+
+#[gpui::test]
+fn publisher_vertical_columns_preserve_graphemes_and_math_and_row_positions(
+    cx: &mut TestAppContext,
+) {
+    let chapter = chapter(
+        "<p style='writing-mode:vertical-rl'>日本語e\u{301}🎉</p><p><math><mfrac><mn>5</mn><mn>8</mn></mfrac></math></p><table><tr><th rowspan='2'>A</th><td>B</td></tr><tr><td>C</td></tr></table>",
+    );
+    assert!(all_text(&chapter).contains("(5/8)"));
+    let Block::Text { kind, .. } = chapter.blocks.last().unwrap() else {
+        panic!()
+    };
+    assert_eq!(kind.table_column, 1);
+    cx.add_empty_window().update(|w, _| {
+        let prefs = Preferences {
+            publisher_styles: true,
+            ..Default::default()
+        };
+        let page = layout_page_with_preferences(
+            &chapter,
+            ContentPoint::default(),
+            PageGeometry::new(500., 500.),
+            "Arial",
+            20.,
+            rgb(0).into(),
+            rgb(0).into(),
+            &HashMap::new(),
+            &prefs,
+            w,
+        )
+        .unwrap();
+        assert_eq!(page.items.len(), 5);
+        let PageItem::Text { range, .. } = &page.items[3] else {
+            panic!()
+        };
+        assert_eq!(range.len(), "e\u{301}".len());
+        assert_eq!(page.end.block, 1);
+    });
+}
+
+#[gpui::test]
+fn fixed_page_scales_coordinates_and_falls_back_without_clipping(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fixed.epub");
+    let xml = r#"<html><head><meta name="viewport" content="width=800, height=600"/></head>
+        <body><p style="position:absolute;left:100px;top:50px;font-size:32px">Top</p>
+        <p style="position:absolute;left:200px;top:400px;font-size:32px">Bottom</p></body></html>"#;
+    write_book(
+        &path,
+        "3.0",
+        r#"<meta property="rendition:layout">pre-paginated</meta>"#,
+        &[("page.xhtml", xml)],
+        &[],
+    );
+    let cancel = AtomicBool::new(false);
+    let book = Book::open(&path, &cancel).unwrap();
+    let chapter = book.chapter(&book.sections[0].href, &cancel).unwrap();
+    cx.add_empty_window().update(|w, _| {
+        let mut draw = |width| {
+            layout_page_with_preferences(
+                &chapter,
+                ContentPoint::default(),
+                PageGeometry {
+                    width,
+                    height: 300.,
+                    margin_x: 0.,
+                    margin_y: 0.,
+                },
+                "Arial",
+                20.,
+                rgb(0).into(),
+                rgb(0).into(),
+                &HashMap::new(),
+                &Preferences {
+                    publisher_styles: true,
+                    ..Default::default()
+                },
+                w,
+            )
+            .unwrap()
+        };
+        let page = draw(400.);
+        assert_eq!(page.end.block, 2);
+        assert!(matches!(&page.items[0],PageItem::Text{block:0,x,y,..} if *x==50. && *y==25.));
+        assert!(matches!(&page.items[1],PageItem::Text{block:1,x,y,..} if *x==100. && *y==200.));
+        let narrow = draw(180.);
+        assert_eq!(narrow.end.block, 2);
+        assert!(matches!(&narrow.items[0], PageItem::Text{x,..} if *x==0.));
     });
 }

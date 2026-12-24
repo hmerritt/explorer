@@ -1,6 +1,7 @@
 //! Deliberately bounded publisher CSS: simple/descendant selectors and reading
 //! layout properties. Resources are resolved inside the archive only.
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
+type Rule = (String, Vec<(String, String, bool)>);
 
 #[derive(Clone, Debug)]
 pub(super) struct ElementStyle {
@@ -11,7 +12,7 @@ pub(super) struct ElementStyle {
 
 #[derive(Default)]
 pub(super) struct Stylesheet {
-    rules: Vec<(String, Vec<(String, String, bool)>)>,
+    rules: Vec<Arc<Rule>>,
 }
 
 fn declarations(text: &str) -> Vec<(String, String, bool)> {
@@ -30,6 +31,11 @@ fn declarations(text: &str) -> Vec<(String, String, bool)> {
 }
 
 impl Stylesheet {
+    pub fn extend(&mut self, other: &Self) {
+        self.rules
+            .extend(other.rules.iter().take(4096 - self.rules.len()).cloned());
+    }
+
     pub fn append(&mut self, css: &str) {
         let mut clean = String::new();
         let mut remaining = css;
@@ -65,10 +71,16 @@ impl Stylesheet {
             };
             if !selector.contains('@') && !tail[open + 1..close].contains('{') {
                 for selector in selector.split(',') {
-                    self.rules.push((
+                    if self.rules.len() >= 4096 {
+                        return;
+                    }
+                    if selector.len() > 512 || close - open > 16384 {
+                        continue;
+                    }
+                    self.rules.push(Arc::new((
                         selector.trim().to_owned(),
                         declarations(&tail[open + 1..close]),
-                    ));
+                    )));
                 }
             }
             tail = &tail[close + 1..];
@@ -77,7 +89,8 @@ impl Stylesheet {
 
     pub fn properties(&self, ancestry: &[ElementStyle], inline: &str) -> BTreeMap<String, String> {
         let mut cascade: BTreeMap<String, ((bool, usize, usize), String)> = BTreeMap::new();
-        for (order, (selector, properties)) in self.rules.iter().enumerate() {
+        for (order, rule) in self.rules.iter().enumerate() {
+            let (selector, properties) = rule.as_ref();
             if matches_selector(selector, ancestry) {
                 let specificity = selector.matches('#').count() * 100
                     + selector.matches('.').count() * 10

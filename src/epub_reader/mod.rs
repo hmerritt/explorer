@@ -7,7 +7,9 @@ use std::{
 
 use gpui::actions;
 
+mod accessible;
 mod book;
+mod fixed;
 mod input;
 mod pagination;
 mod search;
@@ -16,7 +18,9 @@ mod styling;
 mod theme;
 mod view;
 
-pub(crate) use view::open_epub_window;
+pub(crate) use book::resource_bytes;
+pub(crate) use state::progress_label;
+pub(crate) use view::{open_epub_window, raster_reader};
 
 actions!(
     epub_reader,
@@ -35,7 +39,16 @@ actions!(
         EpubFullscreen,
         EpubFocusNext,
         EpubFocusPrevious,
-        EpubActivate
+        EpubActivate,
+        EpubForward,
+        EpubGo,
+        EpubFindNext,
+        EpubFindPrev,
+        EpubChapterNext,
+        EpubChapterPrev,
+        EpubSelectAll,
+        EpubExtendLeft,
+        EpubExtendRight,
     ]
 );
 
@@ -66,3 +79,18 @@ pub(crate) fn startup_epub_path(args: impl IntoIterator<Item = OsString>) -> Opt
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+pub(crate) fn seed_progress_for_test(path: &Path, cx: &mut gpui::App) {
+    state::initialize(cx);
+    state::remember(
+        cx,
+        "test".into(),
+        state::Fingerprint::for_path(path).unwrap(),
+        state::Location::default(),
+    );
+    state::update_data(cx, "test", |d| {
+        d.path = path.to_owned();
+        d.progress = Some(42);
+    });
+}

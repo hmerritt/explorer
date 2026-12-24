@@ -1,0 +1,203 @@
+//! A fixed page is used only when every block fits its declared viewport.
+//! Incomplete positioning falls back to the regular accessible text flow.
+use super::{
+    book::{Block, Chapter, ContentPoint},
+    pagination::{ImageSlot, Page, PageGeometry, PageItem, layout_page_with_preferences},
+    state::Preferences,
+};
+use gpui::{Hsla, Window};
+use std::collections::{BTreeMap, HashMap};
+
+#[derive(Clone, Debug)]
+pub(super) struct FixedPage {
+    width: f32,
+    height: f32,
+    boxes: HashMap<usize, Placement>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Placement {
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    font: f32,
+}
+
+fn pixels(s: &str) -> Option<f32> {
+    let n: f32 = s.trim().trim_end_matches("px").parse().ok()?;
+    (0.0..=32768.0).contains(&n).then_some(n)
+}
+
+impl FixedPage {
+    pub(super) fn parse(content: &str) -> Option<Self> {
+        let mut width = None;
+        let mut height = None;
+        for part in content.split([',', ';']) {
+            let Some((key, value)) = part.split_once('=') else {
+                continue;
+            };
+            match key.trim() {
+                "width" => width = pixels(value),
+                "height" => height = pixels(value),
+                _ => {}
+            }
+        }
+        Some(Self {
+            width: width.filter(|v| *v > 0.)?,
+            height: height.filter(|v| *v > 0.)?,
+            boxes: HashMap::new(),
+        })
+    }
+
+    pub(super) fn place(&mut self, block: usize, css: &BTreeMap<String, String>) {
+        if block >= 256 || !css.get("position").is_some_and(|v| v == "absolute") {
+            return;
+        }
+        let value = |key: &str, fallback: f32| css.get(key).map_or(Some(fallback), |v| pixels(v));
+        let Some(x) = value("left", 0.) else {
+            return;
+        };
+        let Some(y) = value("top", 0.) else {
+            return;
+        };
+        let Some(width) = value("width", self.width - x) else {
+            return;
+        };
+        let Some(height) = value("height", self.height - y) else {
+            return;
+        };
+        let Some(font) = value("font-size", 16.) else {
+            return;
+        };
+        if x + width <= self.width && y + height <= self.height && width > 0. && height > 0. {
+            self.boxes.insert(
+                block,
+                Placement {
+                    x,
+                    y,
+                    width,
+                    height,
+                    font,
+                },
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn layout(
+        &self,
+        chapter: &Chapter,
+        geometry: PageGeometry,
+        family: &str,
+        color: Hsla,
+        link: Hsla,
+        images: &HashMap<usize, ImageSlot>,
+        prefs: &Preferences,
+        window: &mut Window,
+    ) -> Option<Page> {
+        let count = chapter.blocks.len();
+        if count == 0 || count > 256 {
+            return None;
+        }
+        let scale = (geometry.width / self.width).min(geometry.height / self.height);
+        let left = (geometry.width - self.width * scale) / 2.;
+        let top = (geometry.height - self.height * scale) / 2.;
+        let mut page = Page {
+            start: ContentPoint::default(),
+            end: ContentPoint {
+                block: count,
+                offset: 0,
+            },
+            items: vec![],
+            pending_images: vec![],
+        };
+        for (i, block) in chapter.blocks.iter().enumerate() {
+            let area = match self.boxes.get(&i) {
+                Some(area) => *area,
+                None if count == 1 && matches!(block, Block::Image { .. }) => Placement {
+                    x: 0.,
+                    y: 0.,
+                    width: self.width,
+                    height: self.height,
+                    font: 0.,
+                },
+                None => return None,
+            };
+            let dx = left + area.x * scale;
+            let dy = top + area.y * scale;
+            let width = area.width * scale;
+            let height = area.height * scale;
+            match block {
+                Block::Image { .. } => {
+                    let slot = images.get(&i);
+                    if slot.is_none_or(|slot| !slot.failed && slot.asset.is_none()) {
+                        page.pending_images.push(i);
+                    }
+                    page.items.push(PageItem::Image {
+                        block: i,
+                        asset: slot.and_then(|s| s.asset.clone()),
+                        x: dx,
+                        y: dy,
+                        width,
+                        height,
+                    });
+                }
+                Block::Text { kind, text, .. }
+                    if kind.table_row.is_none() && text.len() < 65536 =>
+                {
+                    let size = area.font * scale;
+                    if !(8.0..=128.).contains(&size) || width < size || height < size {
+                        return None;
+                    }
+                    let line = Chapter {
+                        blocks: vec![block.clone()],
+                        ..Default::default()
+                    };
+                    let mut positioned = layout_page_with_preferences(
+                        &line,
+                        ContentPoint::default(),
+                        PageGeometry {
+                            width,
+                            height,
+                            margin_x: 0.,
+                            margin_y: 0.,
+                        },
+                        family,
+                        size,
+                        color,
+                        link,
+                        images,
+                        prefs,
+                        window,
+                    )
+                    .ok()?;
+                    if positioned.end.block == 0 {
+                        return None;
+                    }
+                    for item in &mut positioned.items {
+                        if let PageItem::Text {
+                            block,
+                            x,
+                            y,
+                            line,
+                            height: h,
+                            ..
+                        } = item
+                        {
+                            if *y + *h > height + 0.5 || *x + f32::from(line.width) > width + 0.5 {
+                                return None;
+                            }
+                            *block = i;
+                            *x += dx;
+                            *y += dy;
+                        }
+                    }
+                    page.items.extend(positioned.items);
+                }
+                _ => return None,
+            }
+        }
+        Some(page)
+    }
+}

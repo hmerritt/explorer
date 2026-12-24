@@ -198,6 +198,7 @@ const IMAGE_HOVER_PREVIEW_RADIUS: f32 = 15.0;
 
 #[derive(Default)]
 pub(super) struct PreviewGeometry {
+    interactive_epub: Option<Bounds<Pixels>>,
     // All panes in the active tab, including headers, empty space and scrollbars.
     panes: Option<Bounds<Pixels>>,
     pointer: Option<Point<Pixels>>,
@@ -1640,6 +1641,7 @@ impl ExplorerView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        self.preview_geometry.interactive_epub = None;
         let target = self
             .preview_target(window, cx)
             .and_then(|(entry, anchor)| Some((hover_preview_kind(&entry)?, entry, anchor)));
@@ -1740,8 +1742,75 @@ impl ExplorerView {
                 (self.media_preview_size, self.media_preview_size, content)
             }
         };
+        let mut interactive = false;
+        let content = if kind == HoverPreviewKind::Epub {
+            let metadata = if self.thumbnail_source_policy
+                == super::image_thumbnails::ThumbnailSourcePolicy::ReadSource
+                && !super::portable_devices::is_portable_path(&entry.path)
+            {
+                super::epub_hover_preview::metadata(&entry, cx)
+            } else {
+                None
+            };
+            let progress = crate::epub_reader::progress_label(&entry.path, cx);
+            interactive = progress.is_some() && matches!(anchor, PreviewAnchor::Mouse(_));
+            let path = entry.path.clone();
+            div()
+                .relative()
+                .size_full()
+                .child(content)
+                .when_some(metadata, |el, metadata| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .w_full()
+                            .p_1()
+                            .text_ellipsis()
+                            .bg(rgb(0xffffff))
+                            .text_color(rgb(0x333333))
+                            .text_size(px(12.))
+                            .child(metadata),
+                    )
+                })
+                .when_some(progress, |el, label| {
+                    el.child(
+                        div()
+                            .id("epub-continue")
+                            .debug_selector(|| "epub-continue".to_owned())
+                            .absolute()
+                            .bottom_0()
+                            .w_full()
+                            .p_1()
+                            .text_size(px(12.))
+                            .bg(rgb(0xffffff))
+                            .text_color(rgb(0x0759b5))
+                            .cursor_pointer()
+                            .child(format!("Continue reading · {label}"))
+                            .on_click(move |_, _, cx| {
+                                let _ = crate::epub_reader::open_epub_window(path.clone(), cx);
+                            }),
+                    )
+                })
+                .into_any_element()
+        } else {
+            content
+        };
         let preview_size = image_hover_preview_render_size(width, height, window_size);
         let (left, top) = match anchor {
+            PreviewAnchor::Mouse(position) if interactive => {
+                // The pointer must be able to enter the card without crossing another row.
+                let local = position - self.view_origin;
+                let left =
+                    (f32::from(local.x) - 1.).clamp(0., (window_size.0 - preview_size.0).max(0.));
+                let top =
+                    (f32::from(local.y) - 1.).clamp(0., (window_size.1 - preview_size.1).max(0.));
+                self.preview_geometry.interactive_epub = Some(Bounds::new(
+                    self.view_origin + gpui::point(px(left), px(top)),
+                    gpui::size(px(preview_size.0), px(preview_size.1)),
+                ));
+                (left, top)
+            }
             PreviewAnchor::Mouse(position) => {
                 image_hover_preview_origin(position - self.view_origin, preview_size, window_size)
             }
@@ -1754,6 +1823,14 @@ impl ExplorerView {
         Some(
             div()
                 .id("image-hover-preview")
+                .when(interactive, |el| {
+                    el.occlude()
+                        .on_hover(cx.listener(move |this, over: &bool, _, cx| {
+                            if !*over && this.clear_image_hover_preview_for_entry(&entry) {
+                                cx.notify();
+                            }
+                        }))
+                })
                 .debug_selector(|| "image-hover-preview".to_owned())
                 .absolute()
                 .left(px(left))
@@ -1811,6 +1888,14 @@ impl ExplorerView {
         alt: bool,
     ) -> bool {
         let mut changed = self.update_image_hover_preview_alt(alt);
+        if alt
+            && self
+                .preview_geometry
+                .interactive_epub
+                .is_some_and(|bounds| bounds.contains(&position))
+        {
+            return changed;
+        }
         if hover_preview_kind(entry).is_none() {
             return self.clear_image_hover_preview() || changed;
         }
@@ -3279,6 +3364,7 @@ impl ExplorerView {
             .filter(|kind| !self.file_columns.hidden.contains(kind))
             .map(|kind| {
                 let cell = file_column_cell(
+                    cx,
                     kind,
                     &entry,
                     self.file_column_width(kind),
@@ -5995,8 +6081,14 @@ fn add_entry_hover_preview(
                 cx.notify();
             }
         }))
-        .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-            if !*hovered && this.clear_image_hover_preview_for_entry(&entry) {
+        .on_hover(cx.listener(move |this, hovered: &bool, window, cx| {
+            if !*hovered
+                && !this
+                    .preview_geometry
+                    .interactive_epub
+                    .is_some_and(|bounds| bounds.contains(&window.mouse_position()))
+                && this.clear_image_hover_preview_for_entry(&entry)
+            {
                 this.cancel_video_hover_preview(cx);
                 this.cancel_text_hover_preview();
                 cx.notify();
@@ -7822,6 +7914,7 @@ fn file_column_sort_column(kind: FileColumnKind) -> Option<FileSortColumn> {
         FileColumnKind::DateModified => Some(FileSortColumn::DateModified),
         FileColumnKind::Type => Some(FileSortColumn::Type),
         FileColumnKind::Size => Some(FileSortColumn::Size),
+        FileColumnKind::ReadingProgress => None,
     }
 }
 
@@ -7830,6 +7923,7 @@ fn file_column_header_element_id(kind: FileColumnKind) -> &'static str {
         FileColumnKind::DateModified => "explorer-header-date-modified",
         FileColumnKind::Type => "explorer-header-type",
         FileColumnKind::Size => "explorer-header-size",
+        FileColumnKind::ReadingProgress => "explorer-header-reading",
     }
 }
 
@@ -7838,6 +7932,7 @@ fn file_column_entry_drag_element_id(kind: FileColumnKind) -> &'static str {
         FileColumnKind::DateModified => "explorer-entry-date-drag",
         FileColumnKind::Type => "explorer-entry-type-drag",
         FileColumnKind::Size => "explorer-entry-size-drag",
+        FileColumnKind::ReadingProgress => "explorer-entry-reading-drag",
     }
 }
 
@@ -7846,6 +7941,7 @@ fn file_column_resize_debug_selector(kind: FileColumnKind) -> &'static str {
         FileColumnKind::DateModified => "explorer-header-date-modified-resizer",
         FileColumnKind::Type => "explorer-header-type-resizer",
         FileColumnKind::Size => "explorer-header-size-resizer",
+        FileColumnKind::ReadingProgress => "explorer-header-reading-resizer",
     }
 }
 
@@ -8685,6 +8781,7 @@ fn text_cell_width(column_width: f32) -> f32 {
 }
 
 fn file_column_cell(
+    cx: &mut App,
     kind: FileColumnKind,
     entry: &FileEntry,
     width: f32,
@@ -8703,6 +8800,10 @@ fn file_column_cell(
         ),
         FileColumnKind::Type => (entry.type_label(), false),
         FileColumnKind::Size => (format_size(entry.size), true),
+        FileColumnKind::ReadingProgress => (
+            crate::epub_reader::progress_label(&entry.path, cx).unwrap_or_default(),
+            true,
+        ),
     };
 
     text_cell(text, width, right, font, window)
@@ -14272,6 +14373,46 @@ mod tests {
         run_until_image_hover_preview_size(cx, (400.0, 400.0));
         run_until_debug_bounds(cx, "image-hover-preview-loading-progress");
         assert!(cx.debug_bounds("epub-hover-preview-no-cover").is_none());
+    }
+
+    #[gpui::test]
+    fn epub_preview_stays_open_when_moving_to_continue_reading(cx: &mut gpui::TestAppContext) {
+        let temp = TempDir::new();
+        let path = temp.path().join("resume.epub");
+        crate::explorer::epub_hover_preview::test_support::write_epub(&path, "3.0", None, None);
+        cx.update(|app| crate::epub_reader::seed_progress_for_test(&path, app));
+        let (view, cx) =
+            add_hover_preview_test_view(cx, temp.path().to_path_buf(), FileViewMode::Details);
+        hover_selector(cx, "explorer-entry-0", alt_modifiers());
+        let button = run_until_debug_bounds(cx, "epub-continue");
+        cx.simulate_mouse_move(
+            button.center(),
+            Option::<MouseButton>::None,
+            alt_modifiers(),
+        );
+        cx.run_until_parked();
+        assert_eq!(cx.debug_bounds("epub-continue"), Some(button));
+        cx.read_entity(&view, |view, _| {
+            assert!(view.preview_enabled());
+            assert_eq!(view.image_hover_preview.as_ref().unwrap().entry.path, path);
+            assert!(
+                view.preview_geometry
+                    .interactive_epub
+                    .unwrap()
+                    .contains(&button.center())
+            );
+        });
+        cx.simulate_modifiers_change(Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|window, app| {
+            view.update(app, |view, cx| {
+                assert!(!view.image_hover_preview_alt);
+                assert!(
+                    view.render_image_hover_preview_overlay(window, cx)
+                        .is_none()
+                );
+            });
+        });
     }
 
     #[gpui::test]

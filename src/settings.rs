@@ -1075,6 +1075,7 @@ pub enum FileColumnKind {
     DateModified,
     Type,
     Size,
+    ReadingProgress,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -2886,7 +2887,7 @@ fn default_file_columns() -> FileColumnSettings {
         name_width: None,
         order: default_file_column_order().to_vec(),
         widths,
-        hidden: BTreeSet::new(),
+        hidden: BTreeSet::from([FileColumnKind::ReadingProgress]),
     }
 }
 
@@ -2902,6 +2903,7 @@ pub(crate) fn default_file_column_order() -> &'static [FileColumnKind] {
         FileColumnKind::DateModified,
         FileColumnKind::Type,
         FileColumnKind::Size,
+        FileColumnKind::ReadingProgress,
     ]
 }
 
@@ -2910,6 +2912,7 @@ pub(crate) fn default_file_column_width(kind: FileColumnKind) -> u32 {
         FileColumnKind::DateModified => crate::explorer::constants::COLUMN_DATE_WIDTH as u32,
         FileColumnKind::Type => crate::explorer::constants::COLUMN_TYPE_WIDTH as u32,
         FileColumnKind::Size => crate::explorer::constants::COLUMN_SIZE_WIDTH as u32,
+        FileColumnKind::ReadingProgress => 145,
     }
 }
 
@@ -3091,6 +3094,7 @@ fn file_column_kind_from_str(value: &str) -> Option<FileColumnKind> {
         "date_modified" => Some(FileColumnKind::DateModified),
         "type" => Some(FileColumnKind::Type),
         "size" => Some(FileColumnKind::Size),
+        "reading_progress" => Some(FileColumnKind::ReadingProgress),
         _ => None,
     }
 }
@@ -3166,6 +3170,11 @@ fn file_column_settings_from_value(value: Value) -> FileColumnSettings {
             .collect();
     }
 
+    let has_progress =
+        object.get("order").is_some() && settings.order.contains(&FileColumnKind::ReadingProgress);
+    if has_progress {
+        settings.hidden.clear();
+    }
     if let Some(widths) = object.get("widths").and_then(Value::as_object) {
         for (key, value) in widths {
             let Some(kind) = file_column_kind_from_str(key) else {
@@ -3187,6 +3196,9 @@ fn file_column_settings_from_value(value: Value) -> FileColumnSettings {
             .collect();
     }
 
+    if !has_progress {
+        settings.hidden.insert(FileColumnKind::ReadingProgress);
+    }
     settings.name_width = object
         .get("name_width")
         .and_then(Value::as_u64)
@@ -4565,6 +4577,19 @@ mod tests {
     }
 
     #[test]
+    fn reading_progress_is_opt_in_and_survives_a_round_trip() {
+        for value in [
+            serde_json::json!({}),
+            serde_json::json!({"order":["size"],"hidden":["type"]}),
+        ] {
+            let mut columns = file_column_settings_from_value(value);
+            assert!(columns.hidden.remove(&FileColumnKind::ReadingProgress));
+            let stored = serde_json::to_value(&columns).unwrap();
+            assert_eq!(file_column_settings_from_value(stored), columns);
+        }
+    }
+
+    #[test]
     fn file_column_settings_ignore_unknowns_dedupe_and_append_missing_defaults() {
         let settings: ExplorerSettings = serde_json::from_str(
             r#"{"view":{"file_columns":{"name_width":10,"order":["size","unknown","size"],"widths":{"size":10,"unknown":999}}}}"#,
@@ -4576,7 +4601,8 @@ mod tests {
             vec![
                 FileColumnKind::Size,
                 FileColumnKind::DateModified,
-                FileColumnKind::Type
+                FileColumnKind::Type,
+                FileColumnKind::ReadingProgress
             ]
         );
         assert_eq!(
@@ -4697,7 +4723,8 @@ mod tests {
             vec![
                 FileColumnKind::Size,
                 FileColumnKind::DateModified,
-                FileColumnKind::Type
+                FileColumnKind::Type,
+                FileColumnKind::ReadingProgress
             ]
         );
         let _ = fs::remove_dir_all(path.parent().unwrap());
@@ -4758,9 +4785,11 @@ mod tests {
         assert!(
             json.contains("\n  \"tabs\": {\"focus_new\": false, \"highlight_focused\": false},")
         );
-        assert!(json.contains("\n      \"order\": [\"date_modified\", \"type\", \"size\"],"));
         assert!(json.contains(
-            "\n      \"widths\": {\"date_modified\": 150, \"size\": 120, \"type\": 150}"
+            "\n      \"order\": [\"date_modified\", \"type\", \"size\", \"reading_progress\"],"
+        ));
+        assert!(json.contains(
+            "\n      \"widths\": {\"date_modified\": 150, \"reading_progress\": 145, \"size\": 120, \"type\": 150}"
         ));
         assert!(!json.contains("name_width"));
         assert!(json.contains("\n    \"font\": \"default\""));

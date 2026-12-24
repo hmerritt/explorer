@@ -1,3 +1,17 @@
+mod navigation;
+mod selection;
+use selection::{hit_point, link_at, word_selection};
+mod images;
+pub(crate) use images::raster_reader;
+use images::{decode_image, decode_sized, image_dimensions};
+#[cfg(not(test))]
+mod bridge;
+mod details;
+mod panels;
+mod reading;
+mod tools;
+use super::search::SearchOptions;
+use super::state::{Annotation, ReadingMode};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::{Component, Path, PathBuf},
@@ -7,6 +21,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
+use tools::{Panel, Tool};
 
 use gpui::{
     AnyElement, App, Bounds, ClipboardItem, Context, CursorStyle, DispatchPhase, Entity,
@@ -119,29 +134,36 @@ fn open_resolved_book(
         "{} — Explorer",
         path.file_name().unwrap_or_default().to_string_lossy()
     );
-    cx.open_window(
-        WindowOptions {
-            window_bounds: Some(bounds),
-            window_min_size: Some(size(px(360.0), px(240.0))),
-            titlebar: Some(TitlebarOptions {
-                title: Some(title.clone().into()),
-                appears_transparent: true,
-                traffic_light_position: cfg!(target_os = "macos")
-                    .then_some(point(px(12.0), px(11.0))),
+    let handle = cx
+        .open_window(
+            WindowOptions {
+                show: cfg!(test) || cfg!(target_os = "linux"),
+                window_bounds: Some(bounds),
+                window_min_size: Some(size(px(360.0), px(240.0))),
+                titlebar: Some(TitlebarOptions {
+                    title: Some(title.clone().into()),
+                    appears_transparent: true,
+                    traffic_light_position: cfg!(target_os = "macos")
+                        .then_some(point(px(12.0), px(11.0))),
+                    ..Default::default()
+                }),
+                window_decorations: Some(if cfg!(target_os = "linux") {
+                    WindowDecorations::Client
+                } else {
+                    WindowDecorations::Server
+                }),
+                app_id: Some(APP_ID.to_owned()),
+                focus: true,
                 ..Default::default()
-            }),
-            window_decorations: Some(if cfg!(target_os = "linux") {
-                WindowDecorations::Client
-            } else {
-                WindowDecorations::Server
-            }),
-            app_id: Some(APP_ID.to_owned()),
-            focus: true,
-            ..Default::default()
-        },
-        move |window, cx| cx.new(|cx| Reader::new_resolved(path, source_path, title, window, cx)),
-    )
-    .map_err(|error| format!("Could not open EPUB reader window: {error}"))?;
+            },
+            move |window, cx| {
+                cx.new(|cx| Reader::new_resolved(path, source_path, title, window, cx))
+            },
+        )
+        .map_err(|error| format!("Could not open EPUB reader window: {error}"))?;
+    handle
+        .update(cx, |_, window, _| window.activate_window())
+        .map_err(|e| e.to_string())?;
     cx.activate(true);
     Ok(())
 }
@@ -178,6 +200,7 @@ struct ChapterLayout {
     preferences: Preferences,
     starts: Vec<ContentPoint>,
     complete: bool,
+    persisted: bool,
     pages: VecDeque<(usize, Page)>,
 }
 
@@ -188,6 +211,7 @@ impl ChapterLayout {
             preferences,
             starts: vec![ContentPoint::default()],
             complete: false,
+            persisted: false,
             pages: VecDeque::new(),
         }
     }
@@ -201,6 +225,8 @@ impl ChapterLayout {
 }
 
 struct Reader {
+    #[cfg(not(test))]
+    bridge: Option<bridge::Bridge>,
     focus_handle: FocusHandle,
     title: String,
     source_path: PathBuf,
@@ -221,14 +247,43 @@ struct Reader {
     fragment: Option<String>,
     preferences: Preferences,
     font_family: String,
+    publisher_font: Option<String>,
+    font_loading: bool,
     error: Option<String>,
-    chapters_open: bool,
-    settings_open: bool,
+    active: Panel,
+    editor: Entity<ReaderInput>,
+    draft: Option<Annotation>,
+    editing: Option<usize>,
+    message: Option<String>,
+    forward: Vec<Location>,
+    search_options: SearchOptions,
+    total_matches: usize,
+    match_cursor: Option<usize>,
+    pending_match: Option<usize>,
+    search_scroll: gpui::UniformListScrollHandle,
+    toc_scroll: gpui::UniformListScrollHandle,
+    fonts: Vec<String>,
+    last_read: Instant,
+    active_page_words: u64,
+    last_check: Instant,
+    changed_file: bool,
+    zoom: f32,
+    pan: Point<Pixels>,
+    dragging_image: Option<Point<Pixels>>,
+    fullscreen_timer: Option<Task<()>>,
+    cursor_idle: bool,
+    last_drag_turn: Option<Instant>,
+    toolbar_height: f32,
+    scrub: Option<u8>,
+    scroll_y: f32,
+    scrolled: bool,
+    info_cover: Option<ImageAsset>,
+    cover_task: Option<Task<()>>,
+    spread: bool,
     contents_cursor: usize,
     contents_scroll: ScrollHandle,
     input: Entity<ReaderInput>,
     bookmark_input: Entity<ReaderInput>,
-    search_open: bool,
     search_results: Vec<SearchMatch>,
     search_busy: bool,
     search_highlight: Option<SearchMatch>,
@@ -237,7 +292,6 @@ struct Reader {
     index_task: Option<Task<()>>,
     search_task: Option<Task<()>>,
     search_cancel: Arc<AtomicBool>,
-    bookmark_open: bool,
     note: Option<(String, String)>,
     note_task: Option<Task<()>>,
     note_cancel: Arc<AtomicBool>,
@@ -319,6 +373,8 @@ impl Reader {
             .map(|family| (*family).to_owned())
             .unwrap_or_else(|| window.text_style().font_family.to_string());
         let mut reader = Self {
+            #[cfg(not(test))]
+            bridge: bridge::Bridge::new(window, cx),
             focus_handle,
             title,
             source_path,
@@ -339,14 +395,43 @@ impl Reader {
             fragment: None,
             preferences,
             font_family,
+            publisher_font: None,
+            font_loading: false,
             error: None,
-            chapters_open: false,
-            settings_open: false,
+            active: Panel::None,
+            editor: cx.new(|cx| ReaderInput::new("Enter a value", cx)),
+            draft: None,
+            editing: None,
+            message: None,
+            forward: vec![],
+            search_options: SearchOptions::default(),
+            total_matches: 0,
+            match_cursor: None,
+            pending_match: None,
+            search_scroll: gpui::UniformListScrollHandle::new(),
+            toc_scroll: gpui::UniformListScrollHandle::new(),
+            fonts: names.into_iter().map(|n| n.to_string()).collect(),
+            last_read: Instant::now(),
+            active_page_words: 0,
+            last_check: Instant::now(),
+            changed_file: false,
+            zoom: 1.,
+            pan: Point::default(),
+            dragging_image: None,
+            fullscreen_timer: None,
+            cursor_idle: false,
+            last_drag_turn: None,
+            toolbar_height: 0.,
+            scrub: None,
+            scroll_y: 0.,
+            scrolled: false,
+            info_cover: None,
+            cover_task: None,
+            spread: false,
             contents_cursor: 0,
             contents_scroll: ScrollHandle::new(),
             input: cx.new(|cx| ReaderInput::new("Search this book", cx)),
             bookmark_input: cx.new(|cx| ReaderInput::new("Bookmark name", cx)),
-            search_open: false,
             search_results: Vec::new(),
             search_busy: false,
             search_highlight: None,
@@ -355,7 +440,6 @@ impl Reader {
             index_task: None,
             search_task: None,
             search_cancel: Arc::new(AtomicBool::new(false)),
-            bookmark_open: false,
             note: None,
             note_task: None,
             note_cancel: Arc::new(AtomicBool::new(false)),
@@ -387,14 +471,47 @@ impl Reader {
             reader.note_cancel.store(true, Ordering::Relaxed);
         })
         .detach();
+        cx.observe_window_activation(window, |r, window, _| {
+            if !window.is_window_active() {
+                r.active_page_words = 0;
+            }
+        })
+        .detach();
+        reader.fonts.sort();
+        reader.fonts.dedup();
+        reader.resolve_preferences(window, cx);
+        cx.observe_window_appearance(window, |reader, window, cx| {
+            if reader.preferences.follow_system {
+                reader.resolve_preferences(window, cx);
+                reader.repaint(cx);
+            }
+        })
+        .detach();
+        cx.subscribe_in(
+            &reader.editor,
+            window,
+            |reader, _, event, window, cx| match event {
+                InputEvent::Submit => reader.submit_tool(window, cx),
+                InputEvent::Dismiss => reader.dismiss(window, cx),
+                InputEvent::Changed => {
+                    reader.message = None;
+                    cx.notify();
+                }
+            },
+        )
+        .detach();
         cx.subscribe_in(
             &reader.input,
             window,
             |reader, _, event: &InputEvent, window, cx| match event {
-                InputEvent::Changed => reader.search(cx),
+                InputEvent::Changed => {
+                    reader.search_options.offset = 0;
+                    reader.match_cursor = None;
+                    reader.search(cx);
+                }
                 InputEvent::Submit => {
                     if !reader.search_results.is_empty() {
-                        reader.open_search_result(0, window, cx);
+                        reader.step_match(false, window, cx);
                     }
                 }
                 InputEvent::Dismiss => reader.dismiss(window, cx),
@@ -440,8 +557,15 @@ impl Reader {
                     let fingerprint = Fingerprint::for_path(&path)
                         .map_err(|e| format!("Could not read book: {e}"))?;
                     let legacy = state::book_key(&path);
-                    let key = state::content_key(&path, &cancel)?;
-                    let book = Book::open(&path, &cancel)?;
+                    let (key, book) = rayon::join(
+                        || state::content_key(&path, &cancel),
+                        || Book::open(&path, &cancel),
+                    );
+                    let book = book?;
+                    let key = key?;
+                    if Fingerprint::for_path(&path).ok().as_ref() != Some(&fingerprint) {
+                        return Err("Book changed while opening. Reopen the file.".into());
+                    }
                     Ok::<_, String>((Arc::new(book), key, legacy, fingerprint))
                 })
                 .await;
@@ -462,8 +586,17 @@ impl Reader {
                         window.set_window_title(&reader.title);
                         reader.book = Some(book);
                         reader.key = key;
+                        if let Some(pref) = state::data(cx, &reader.key).and_then(|d| d.preferences)
+                        {
+                            reader.preferences = pref.validated();
+                            reader.resolve_preferences(window, cx);
+                        }
                         reader.fingerprint = Some(fingerprint);
-                        reader.build_index(cx);
+                        reader.load_publisher_font(cx);
+                        state::update_data(cx, &reader.key, |d| {
+                            d.last_opened = chrono::Utc::now().timestamp()
+                        });
+
                         let href = reader
                             .book
                             .as_ref()
@@ -472,6 +605,7 @@ impl Reader {
                             .to_owned();
                         reader.resume_location = Some(location.clone());
                         reader.open_section(href, PageRequest::Anchor(location.point), None, cx);
+                        reader.build_index(cx);
                     }
                     Err(error) => reader.error = Some(error),
                 }
@@ -546,6 +680,7 @@ impl Reader {
 
     fn clear_selection(&mut self) {
         self.selection = None;
+        self.last_drag_turn = None;
         self.selecting = false;
         self.mouse_down = None;
     }
@@ -562,6 +697,7 @@ impl Reader {
         self.chapter_task = None;
         self.prefetch_task = None;
         self.image_task = None;
+        self.scroll_y = 0.;
         self.href = href.clone();
         self.request = Some(request);
         self.anchor = match request {
@@ -593,7 +729,7 @@ impl Reader {
         self.chapter_task = Some(cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { book.chapter(&href, &cancel).map(Arc::new) })
+                .spawn(async move { book.shared_chapter(&href, &cancel) })
                 .await;
             let _ = this.update(cx, |reader, cx| {
                 if reader.href != expected_href {
@@ -660,9 +796,9 @@ impl Reader {
                     missing
                         .into_iter()
                         .filter_map(|href| {
-                            book.chapter(&href, &cancel)
+                            book.shared_chapter(&href, &cancel)
                                 .ok()
-                                .map(|chapter| (href, Arc::new(chapter)))
+                                .map(|chapter| (href, chapter))
                         })
                         .collect::<Vec<_>>()
                 })
@@ -682,7 +818,7 @@ impl Reader {
         }));
     }
 
-    fn load_images(&mut self, pending: &[usize], cx: &mut Context<Self>) {
+    fn load_images(&mut self, pending: &[usize], measure: bool, cx: &mut Context<Self>) {
         if self.image_task.is_some() || pending.is_empty() {
             return;
         }
@@ -692,6 +828,9 @@ impl Reader {
         let Some(book) = self.book.clone() else {
             return;
         };
+        // Share the 64 MiB pixel budget between simultaneous visible requests,
+        // including fixed-layout collages and two-page spreads.
+        let edge = ((4096.0 / (pending.len() as f32).sqrt()) as u32).clamp(64, 2048);
         let sources = pending
             .iter()
             .filter_map(|index| match chapter.blocks.get(*index) {
@@ -708,8 +847,24 @@ impl Reader {
                     sources
                         .into_iter()
                         .map(|(index, source)| {
-                            let asset = decode_image(&book, &source, &cancel).ok();
-                            (index, asset)
+                            let slot = if measure {
+                                image_dimensions(&book, &source, &cancel)
+                                    .map(|(width, height)| ImageSlot {
+                                        width,
+                                        height,
+                                        asset: None,
+                                        failed: false,
+                                    })
+                                    .unwrap_or_else(|_| ImageSlot::from_result(None))
+                            } else {
+                                let decoded = if edge == 2048 {
+                                    decode_image(&book, &source, &cancel)
+                                } else {
+                                    decode_sized(&book, &source, &cancel, edge)
+                                };
+                                ImageSlot::from_result(decoded.ok())
+                            };
+                            (index, slot)
                         })
                         .collect::<Vec<_>>()
                 })
@@ -720,12 +875,13 @@ impl Reader {
                     return;
                 }
                 let cache = reader.images.entry(href.clone()).or_default();
-                let mut dimensions_changed = false;
-                for (index, asset) in images {
-                    let slot = ImageSlot::from_result(asset);
-                    dimensions_changed |= cache.get(&index).is_none_or(|previous| {
+                let mut changed = None;
+                for (index, slot) in images {
+                    if cache.get(&index).is_none_or(|previous| {
                         previous.width != slot.width || previous.height != slot.height
-                    });
+                    }) {
+                        changed = Some(changed.map_or(index, |v: usize| v.min(index)));
+                    }
                     cache.insert(index, slot);
                 }
                 // A broken cover must never leave a reader stuck on a failed
@@ -751,150 +907,31 @@ impl Reader {
                 }
                 // Keep the content position while replacing image placeholders
                 // with their measured aspect ratios.
-                if dimensions_changed {
-                    reader.layouts.remove(&href);
-                    reader.request = Some(PageRequest::Anchor(reader.anchor));
-                } else if let Some(layout) = reader.layouts.get_mut(&href) {
-                    layout.pages.clear();
+                if let Some(layout) = reader.layouts.get_mut(&href) {
+                    if let Some(block) = changed {
+                        // The preceding page may now have room for this image.
+                        let from = layout
+                            .starts
+                            .partition_point(|p| p.block < block)
+                            .saturating_sub(1);
+                        layout.starts.truncate(from + 1);
+                        layout.pages.retain(|(index, _)| *index < from);
+                        layout.complete = false;
+                        if reader.page_index >= from && reader.request.is_none() {
+                            reader.request = Some(PageRequest::Anchor(reader.anchor));
+                        }
+                    } else {
+                        layout.pages.retain(|(_, p)| {
+                            !p.pending_images.iter().any(|i| {
+                                cache.get(i).is_some_and(|s| s.asset.is_some() || s.failed)
+                            })
+                        });
+                    }
                 }
                 reader.trim_images();
                 cx.notify();
             });
         }));
-    }
-
-    fn turn(&mut self, steps: isize, cx: &mut Context<Self>) {
-        if self.chapters_open
-            || self.settings_open
-            || self.search_open
-            || self.bookmark_open
-            || self.note.is_some()
-            || self.enlarged_image.is_some()
-            || self.copy_menu.is_some()
-        {
-            return;
-        }
-        if self.chapter_task.is_some() || self.current_page.is_none() || steps == 0 {
-            return;
-        }
-        if self.request.is_none() {
-            if self.at_boundary(steps > 0) {
-                return;
-            }
-        }
-        let index = match self.request {
-            Some(PageRequest::Index(index)) => index,
-            _ => self.page_index as isize,
-        };
-        self.request = Some(PageRequest::Index(index.saturating_add(steps)));
-        self.sync_loading_feedback(cx);
-        self.clear_selection();
-        cx.notify();
-    }
-
-    fn at_boundary(&self, end: bool) -> bool {
-        let Some(book) = &self.book else {
-            return true;
-        };
-        let Some(index) = book
-            .sections
-            .iter()
-            .position(|section| section.href == self.href)
-        else {
-            return false;
-        };
-        if end {
-            self.current_page.as_ref().is_some_and(|page| {
-                self.chapters
-                    .get(&self.href)
-                    .is_some_and(|chapter| page.end.block >= chapter.blocks.len())
-            }) && book.sections[index + 1..]
-                .iter()
-                .all(|section| self.empty_sections.contains(&section.href))
-        } else {
-            self.page_index == 0
-                && book.sections[..index]
-                    .iter()
-                    .all(|section| self.empty_sections.contains(&section.href))
-        }
-    }
-
-    fn adjacent_section(
-        &mut self,
-        forward: bool,
-        request: PageRequest,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let Some(book) = &self.book else {
-            return false;
-        };
-        let Some(index) = book
-            .sections
-            .iter()
-            .position(|section| section.href == self.href)
-        else {
-            return false;
-        };
-        let next = if forward {
-            (index + 1..book.sections.len())
-                .find(|index| !self.empty_sections.contains(&book.sections[*index].href))
-        } else {
-            (0..index)
-                .rev()
-                .find(|index| !self.empty_sections.contains(&book.sections[*index].href))
-        };
-        let Some(section) = next.and_then(|index| book.sections.get(index)) else {
-            return false;
-        };
-        self.open_section(section.href.clone(), request, None, cx);
-        true
-    }
-
-    fn boundary(&mut self, end: bool, cx: &mut Context<Self>) {
-        if self.chapters_open {
-            self.contents_cursor = if end {
-                self.book
-                    .as_ref()
-                    .map_or(0, |book| book.toc.len().saturating_sub(1))
-            } else {
-                0
-            };
-            self.contents_scroll.scroll_to_item(self.contents_cursor);
-            cx.notify();
-            return;
-        }
-        if self.settings_open
-            || self.search_open
-            || self.bookmark_open
-            || self.note.is_some()
-            || self.enlarged_image.is_some()
-        {
-            return;
-        }
-        let Some(book) = &self.book else {
-            return;
-        };
-        let mut sections = book
-            .sections
-            .iter()
-            .filter(|section| !self.empty_sections.contains(&section.href));
-        let Some(section) = (if end {
-            sections.next_back()
-        } else {
-            sections.next()
-        }) else {
-            return;
-        };
-        self.open_section(
-            section.href.clone(),
-            if end {
-                PageRequest::FromEnd(0)
-            } else {
-                PageRequest::Index(0)
-            },
-            None,
-            cx,
-        );
     }
 
     fn remember(&self, cx: &mut Context<Self>) {
@@ -925,8 +962,14 @@ impl Reader {
                 reader.index_task = None;
                 if let Ok(index) = index {
                     reader.index = Some(Arc::new(index));
+                    if reader.current_page.is_some() {
+                        reader.reading_event(cx);
+                    }
                 }
-                if reader.search_open {
+                if !reader.input.read(cx).text.content.trim().is_empty() {
+                    // Replace current-section preview results even when the
+                    // reader has already followed a match and closed Find.
+                    reader.search_options.offset = 0;
                     reader.search(cx);
                 }
                 cx.notify();
@@ -935,16 +978,23 @@ impl Reader {
     }
 
     fn search(&mut self, cx: &mut Context<Self>) {
+        self.pending_match = None;
         self.search_cancel.store(true, Ordering::Relaxed);
         self.search_cancel = Arc::new(AtomicBool::new(false));
         self.search_task = None;
         self.search_results.clear();
         let query = self.input.read(cx).text.content.clone();
         self.search_busy = !query.trim().is_empty();
-        let Some(index) = self.index.clone() else {
+        let index = self.index.clone();
+        let preview = self.chapters.get(&self.href).cloned();
+        let title = self.heading();
+        let href = self.href.clone();
+        let opts = self.search_options;
+        self.total_matches = 0;
+        if index.is_none() && preview.is_none() {
             cx.notify();
             return;
-        };
+        }
         if query.trim().is_empty() {
             self.search_busy = false;
             cx.notify();
@@ -958,16 +1008,39 @@ impl Reader {
                 .await;
             let results = cx
                 .background_executor()
-                .spawn(async move { index.search(&query, &worker_cancel) })
+                .spawn(async move {
+                    let index = index.unwrap_or_else(|| {
+                        Arc::new(BookIndex::preview(href, title, &preview.unwrap()))
+                    });
+                    index.find(&query, opts, &worker_cancel)
+                })
                 .await;
             if cancel.load(Ordering::Relaxed) {
                 return;
             }
             let _ = this.update(cx, |reader, cx| {
-                if let Ok(results) = results {
+                if let Ok((results, total)) = results {
+                    reader.total_matches = total;
+                    if reader.match_cursor.is_some() {
+                        reader.match_cursor =
+                            reader.search_highlight.as_ref().and_then(|current| {
+                                results.iter().position(|hit| {
+                                    hit.href == current.href && hit.start == current.start
+                                })
+                            });
+                    }
+                    reader.search_scroll.scroll_to_item(
+                        reader.match_cursor.unwrap_or(0),
+                        gpui::ScrollStrategy::Center,
+                    );
                     reader.search_results = results;
                     reader.search_busy = false;
                     reader.search_task = None;
+                    if let Some(i) = reader.pending_match.take()
+                        && let Some(hit) = reader.search_results.get(i).cloned()
+                    {
+                        reader.select_hit(i, hit, cx);
+                    }
                     cx.notify();
                 }
             });
@@ -979,11 +1052,20 @@ impl Reader {
         let Some(result) = self.search_results.get(index).cloned() else {
             return;
         };
-        self.history.push(self.location());
-        self.search_highlight = Some(result.clone());
-        self.search_open = false;
-        self.open_section(result.href, PageRequest::Anchor(result.start), None, cx);
+        self.select_hit(index, result, cx);
         self.focus_handle.focus(window);
+    }
+    fn select_hit(&mut self, index: usize, result: SearchMatch, cx: &mut Context<Self>) {
+        if self.search_return.is_none() {
+            self.search_return = Some(self.location());
+            self.record_jump();
+        }
+        self.match_cursor = Some(index);
+        self.search_highlight = Some(result.clone());
+        if self.active == Panel::Search {
+            self.active = Panel::None;
+        }
+        self.open_section(result.href, PageRequest::Anchor(result.start), None, cx);
     }
 
     fn current_toc(&self) -> Option<usize> {
@@ -1040,11 +1122,12 @@ impl Reader {
 
     fn toggle_contents(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.clear_previews();
-        self.chapters_open = !self.chapters_open;
-        self.settings_open = false;
-        self.search_open = false;
-        self.bookmark_open = false;
-        if self.chapters_open {
+        self.active = if self.active == Panel::Contents {
+            Panel::None
+        } else {
+            Panel::Contents
+        };
+        if self.active == Panel::Contents {
             self.contents_cursor = self.current_toc().unwrap_or(0);
             self.scroll_to_contents_cursor(cx);
         }
@@ -1054,31 +1137,30 @@ impl Reader {
 
     fn toggle_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.clear_previews();
-        if self.search_open {
-            self.search_open = false;
+        if self.active == Panel::Search {
+            self.active = Panel::None;
             self.focus_handle.focus(window);
         } else {
-            self.search_open = true;
-            self.settings_open = false;
-            self.chapters_open = false;
-            self.bookmark_open = false;
-            if self.search_return.is_none() {
-                self.search_return = Some(self.location());
-            }
+            self.active = Panel::Search;
             self.input.update(cx, |input, cx| {
                 input.light = self.preferences.light;
                 input.text.select_all();
                 cx.notify();
             });
             self.input.read(cx).focus_handle(cx).focus(window);
-            self.search(cx);
+            if self.search_results.is_empty() || self.index_task.is_some() {
+                self.search(cx);
+            } else {
+                self.search_scroll
+                    .scroll_to_item(self.match_cursor.unwrap_or(0), gpui::ScrollStrategy::Center);
+            }
         }
         cx.notify();
     }
 
     fn open_bookmark(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.bookmark_open {
-            self.bookmark_open = false;
+        if self.active == Panel::Bookmark {
+            self.active = Panel::None;
             self.focus_handle.focus(window);
             cx.notify();
             return;
@@ -1088,10 +1170,7 @@ impl Reader {
         }
         self.remember(cx);
         self.clear_previews();
-        self.bookmark_open = true;
-        self.search_open = false;
-        self.chapters_open = false;
-        self.settings_open = false;
+        self.active = Panel::Bookmark;
         let name = self.heading();
         self.bookmark_input.update(cx, |input, cx| {
             input.light = self.preferences.light;
@@ -1114,24 +1193,26 @@ impl Reader {
         });
         bookmarks.push(Bookmark { name, location });
         state::set_bookmarks(cx, &self.key, bookmarks);
-        self.bookmark_open = false;
+        if self.active == Panel::Bookmark {
+            self.active = Panel::None;
+        }
         self.focus_handle.focus(window);
         cx.notify();
     }
 
     fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let had_overlay = self.chapters_open
-            || self.settings_open
-            || self.search_open
-            || self.bookmark_open
+        self.pending_match = None;
+        let had_overlay = self.active != Panel::None
             || self.note.is_some()
             || self.enlarged_image.is_some()
             || self.copy_menu.is_some()
             || self.selection.is_some();
-        self.chapters_open = false;
-        self.settings_open = false;
-        self.search_open = false;
-        self.bookmark_open = false;
+        if self.active == Panel::Search && self.search_highlight.is_none() {
+            self.end_search();
+        }
+        self.active = Panel::None;
+        self.message = None;
+        self.scrub = None;
         self.note = None;
         self.enlarged_image = None;
         self.copy_menu = None;
@@ -1146,31 +1227,8 @@ impl Reader {
     }
 
     fn apply_preferences(&mut self, cx: &mut Context<Self>) {
-        let names = cx.text_system().all_font_names();
-        let families: &[&str] = if self.preferences.sans {
-            &[
-                "Segoe UI",
-                "Helvetica",
-                "Noto Sans",
-                "DejaVu Sans",
-                "Liberation Sans",
-            ]
-        } else {
-            &[
-                "Georgia",
-                "Noto Serif",
-                "DejaVu Serif",
-                "Liberation Serif",
-                "Times New Roman",
-            ]
-        };
-        if let Some(family) = families
-            .iter()
-            .find(|family| names.iter().any(|name| name == *family))
-        {
-            self.font_family = (*family).to_owned();
-        }
-        state::set_preferences(cx, self.preferences);
+        self.resolve_family();
+        self.save_preferences(cx);
         self.request = Some(PageRequest::Anchor(self.anchor));
         self.sync_loading_feedback(cx);
         self.clear_selection();
@@ -1178,7 +1236,7 @@ impl Reader {
     }
 
     fn contents_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.chapters_open {
+        if self.active != Panel::Contents {
             return;
         }
         let count = self.book.as_ref().map_or(0, |book| book.toc.len());
@@ -1207,6 +1265,11 @@ impl Reader {
     }
 
     fn scroll_to_contents_cursor(&self, cx: &App) {
+        if self.book.as_ref().is_some_and(|b| b.toc.len() > 128) {
+            self.toc_scroll
+                .scroll_to_item(self.contents_cursor, gpui::ScrollStrategy::Center);
+            return;
+        }
         let bookmarks = state::bookmarks(cx, &self.key);
         let preceding_rows = if bookmarks.is_empty() {
             0
@@ -1225,6 +1288,7 @@ impl Reader {
 
     fn control(&mut self, action: Control, window: &mut Window, cx: &mut Context<Self>) {
         match action {
+            Control::Tool(tool) => self.tool(tool, window, cx),
             Control::Previous => self.turn(-1, cx),
             Control::Next => self.turn(1, cx),
             Control::Chapters => self.toggle_contents(window, cx),
@@ -1253,10 +1317,11 @@ impl Reader {
             }
             Control::Settings => {
                 self.clear_previews();
-                self.settings_open = !self.settings_open;
-                self.chapters_open = false;
-                self.search_open = false;
-                self.bookmark_open = false;
+                self.active = if self.active == Panel::Settings {
+                    Panel::None
+                } else {
+                    Panel::Settings
+                };
                 self.focus_handle.focus(window);
                 cx.notify();
             }
@@ -1266,8 +1331,15 @@ impl Reader {
             Control::Return => {
                 if let Some(location) = self.search_return.take() {
                     self.resume_location = Some(location.clone());
-                    self.search_open = false;
-                    self.search_highlight = None;
+                    if self.active == Panel::Search {
+                        self.active = Panel::None;
+                    }
+                    self.end_search();
+                    if self.history.last() == Some(&location) {
+                        self.history.pop();
+                    }
+                    self.forward.push(self.location());
+                    self.match_cursor = None;
                     self.open_section(location.href, PageRequest::Anchor(location.point), None, cx);
                     self.focus_handle.focus(window);
                 }
@@ -1275,6 +1347,8 @@ impl Reader {
             Control::Fullscreen => {
                 window.toggle_fullscreen();
                 self.fullscreen = !self.fullscreen;
+                self.fullscreen_timer = None;
+                self.cursor_idle = false;
                 self.controls_revealed = false;
                 cx.notify();
             }
@@ -1285,6 +1359,7 @@ impl Reader {
                 cx.notify();
             }
             Control::Sans => {
+                self.preferences.font_id = None;
                 self.preferences.sans = !self.preferences.sans;
                 self.apply_preferences(cx);
             }
@@ -1322,6 +1397,11 @@ impl Reader {
             self.loading_visible,
         );
         let page = self.prepare_page_inner(bounds, window, cx);
+        #[cfg(not(test))]
+        if let Some(mut bridge) = self.bridge.take() {
+            bridge.update(self, page.as_ref(), bounds, window);
+            self.bridge = Some(bridge);
+        }
         self.sync_loading_feedback(cx);
         let after = (
             self.page_label(),
@@ -1374,18 +1454,15 @@ impl Reader {
                 return None;
             }
         }
-        let geometry = PageGeometry::with_width(
-            f32::from(bounds.size.width),
-            f32::from(bounds.size.height),
-            self.preferences.reading_width as f32,
-        );
+        let (geometry, spread) = self.geometry(bounds);
+        self.spread = spread.is_some();
         if self.layouts.get(&self.href).is_none_or(|layout| {
-            layout.geometry != geometry || layout.preferences != self.preferences
+            layout.geometry != geometry
+                || layout.preferences.layout_key() != self.preferences.layout_key()
         }) {
-            self.layouts.insert(
-                self.href.clone(),
-                ChapterLayout::new(geometry, self.preferences),
-            );
+            let layout = self.restore_layout(geometry, &chapter, cx);
+            self.layouts.insert(self.href.clone(), layout);
+            self.scroll_y = 0.;
             if self.request.is_none() {
                 self.request = Some(PageRequest::Anchor(self.anchor));
             }
@@ -1462,6 +1539,18 @@ impl Reader {
                         window,
                     ) {
                         Ok(page) => {
+                            if layout.persisted
+                                && layout
+                                    .starts
+                                    .get(index + 1)
+                                    .is_some_and(|next| *next != page.end)
+                            {
+                                // A platform font can change without its family name changing.
+                                layout.starts.truncate(index + 1);
+                                layout.complete = false;
+                                layout.persisted = false;
+                                layout.pages.clear();
+                            }
                             layout.cache(index, page.clone());
                             page
                         }
@@ -1473,7 +1562,7 @@ impl Reader {
                     }
                 };
             if index == layout.starts.len() - 1 && !layout.complete {
-                if page.end.block >= chapter.blocks.len() || page.end == page.start {
+                if page.end.block >= chapter.blocks.len() {
                     layout.complete = true;
                 } else {
                     layout.starts.push(page.end);
@@ -1526,26 +1615,55 @@ impl Reader {
             self.page_index = index;
             if let PageRequest::Anchor(point) = request {
                 self.anchor = normalize_point(&chapter, point);
+                if self.preferences.mode == ReadingMode::Continuous {
+                    self.scroll_y = reading::scroll_offset(&page, self.anchor);
+                }
             } else if self.request.is_some() || self.current_page.is_none() {
                 self.anchor = page.start;
             }
             self.request = None;
+            let page = self.compose(page, &chapter, spread, window, cx);
+            if std::mem::take(&mut self.scrolled)
+                && self.preferences.mode == ReadingMode::Continuous
+                && !matches!(request, PageRequest::Anchor(_))
+                && let Some(top) = reading::first_visible(&page, geometry.margin_y)
+                && top != self.anchor
+            {
+                self.anchor = top;
+                if !changed && !self.changed_file {
+                    self.remember(cx);
+                }
+            }
             self.current_page = Some(page.clone());
             if changed {
-                self.remember(cx);
+                self.reading_event(cx);
+                self.last_read = Instant::now();
+                self.active_page_words = selected_text(&chapter, page.start, page.end)
+                    .split_whitespace()
+                    .count() as u64;
                 cx.notify();
             }
-            self.load_images(&page.pending_images, cx);
+            self.load_images(&page.pending_images, false, cx);
             self.trim_images();
-            self.warm_pages(&chapter, window, cx);
+            if started.elapsed() < Duration::from_millis(4) {
+                self.warm_pages(&chapter, started, window, cx);
+            } else if self.layouts.get(&self.href).is_some_and(|l| !l.complete) {
+                self.refresh_after_frame(window, cx);
+            }
+            self.save_layout(&chapter, cx);
             Some(page)
         } else {
             None
         }
     }
 
-    fn warm_pages(&mut self, chapter: &Chapter, window: &mut Window, cx: &mut Context<Self>) {
-        let started = Instant::now();
+    fn warm_pages(
+        &mut self,
+        chapter: &Chapter,
+        started: Instant,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let color = self.color();
         let link_color = self.link_color();
         let Some(layout) = self.layouts.get_mut(&self.href) else {
@@ -1600,7 +1718,7 @@ impl Reader {
                 break;
             }
             if index == layout.starts.len() - 1 && !layout.complete {
-                if page.end.block >= chapter.blocks.len() || page.end == page.start {
+                if page.end.block >= chapter.blocks.len() {
                     layout.complete = true;
                 } else {
                     layout.starts.push(page.end);
@@ -1617,7 +1735,7 @@ impl Reader {
         if complete != was_complete || (!complete && pending_images.is_empty()) {
             self.refresh_after_frame(window, cx);
         }
-        self.load_images(&pending_images, cx);
+        self.load_images(&pending_images, true, cx);
     }
 
     fn trim_images(&mut self) {
@@ -1674,103 +1792,6 @@ impl Reader {
         }
     }
 
-    fn follow_link(&mut self, target: String, cx: &mut Context<Self>) {
-        if target.starts_with("http://") || target.starts_with("https://") {
-            cx.background_executor()
-                .spawn(async move {
-                    let _ = open::that(target);
-                })
-                .detach();
-            return;
-        }
-        let (href, fragment) = target
-            .split_once('#')
-            .map_or((target.as_str(), None), |(href, fragment)| {
-                (href, Some(fragment.to_owned()))
-            });
-        let Some(book) = &self.book else {
-            return;
-        };
-        if !book.readable_location(href) {
-            return;
-        }
-        let href = book.reading_href(href).to_owned();
-        self.history.push(self.location());
-        self.chapters_open = false;
-        self.open_section(href, PageRequest::Index(0), fragment, cx);
-    }
-
-    fn back(&mut self, cx: &mut Context<Self>) {
-        if let Some(location) = self.history.pop() {
-            self.resume_location = Some(location.clone());
-            self.open_section(location.href, PageRequest::Anchor(location.point), None, cx);
-        }
-    }
-
-    fn open_note(&mut self, target: String, cx: &mut Context<Self>) {
-        let Some((href, fragment)) = target.split_once('#') else {
-            self.follow_link(target, cx);
-            return;
-        };
-        let Some(book) = self
-            .book
-            .clone()
-            .filter(|book| book.readable_location(href))
-        else {
-            return;
-        };
-        let href = href.to_owned();
-        let fragment = percent_encoding::percent_decode_str(fragment)
-            .decode_utf8_lossy()
-            .into_owned();
-        self.note_cancel.store(true, Ordering::Relaxed);
-        self.note_cancel = Arc::new(AtomicBool::new(false));
-        let cancel = self.note_cancel.clone();
-        let worker_cancel = cancel.clone();
-        self.note = Some(("Footnote".into(), "Loading note…".into()));
-        self.note_task = Some(cx.spawn(async move |this, cx| {
-            let text = cx
-                .background_executor()
-                .spawn(async move {
-                    let chapter = book.note_chapter(&href, &worker_cancel)?;
-                    let range = chapter
-                        .notes
-                        .get(&fragment)
-                        .cloned()
-                        .or_else(|| {
-                            chapter
-                                .anchors
-                                .get(&fragment)
-                                .map(|point| point.block..point.block + 1)
-                        })
-                        .ok_or("This note could not be found.".to_owned())?;
-                    let text = chapter
-                        .blocks
-                        .get(range)
-                        .unwrap_or_default()
-                        .iter()
-                        .filter_map(|block| match block {
-                            Block::Text { text, .. } => Some(text.as_str()),
-                            Block::Image { alt, .. } => Some(alt.as_str()),
-                            _ => None,
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n\n");
-                    Ok::<_, String>(text)
-                })
-                .await;
-            if cancel.load(Ordering::Relaxed) {
-                return;
-            }
-            let _ = this.update(cx, |reader, cx| {
-                reader.note_task = None;
-                reader.note = Some(("Footnote".into(), text.unwrap_or_else(|error| error)));
-                cx.notify();
-            });
-        }));
-        cx.notify();
-    }
-
     fn copy(&self, cx: &mut Context<Self>) {
         if let (Some((a, b)), Some(chapter)) = (self.selection, self.chapters.get(&self.href)) {
             let text = selected_text(chapter, a, b);
@@ -1783,7 +1804,8 @@ impl Reader {
     fn change_font(&mut self, steps: i16, cx: &mut Context<Self>) {
         self.preferences.font_size =
             (self.preferences.font_size as i16 + steps).clamp(12, 36) as u8;
-        state::set_preferences(cx, self.preferences);
+        self.resolve_family();
+        self.save_preferences(cx);
         self.request = Some(PageRequest::Anchor(self.anchor));
         self.sync_loading_feedback(cx);
         self.clear_selection();
@@ -1791,8 +1813,10 @@ impl Reader {
     }
 
     fn toggle_theme(&mut self, cx: &mut Context<Self>) {
+        self.preferences.sepia = false;
+        self.preferences.follow_system = false;
         self.preferences.light = !self.preferences.light;
-        state::set_preferences(cx, self.preferences);
+        self.save_preferences(cx);
         for layout in self.layouts.values_mut() {
             layout.pages.clear();
         }
@@ -1859,19 +1883,9 @@ impl Reader {
                 entity.update(cx, |reader, cx| reader.prepare_page(bounds, window, cx))
             },
             move |bounds, page, window, cx| {
-                let geometry = PageGeometry::with_width(
-                    f32::from(bounds.size.width),
-                    f32::from(bounds.size.height),
-                    paint_entity.read(cx).preferences.reading_width as f32,
-                );
+                let (geometry, _) = paint_entity.read(cx).geometry(bounds);
                 let origin = bounds.origin + point(px(geometry.margin_x), px(geometry.margin_y));
-                let selection = paint_entity.read(cx).selection;
-                let search_selection = paint_entity
-                    .read(cx)
-                    .search_highlight
-                    .as_ref()
-                    .filter(|result| result.href == paint_entity.read(cx).href)
-                    .map(|result| (result.start, result.end));
+                let marks = paint_entity.read(cx).marks(cx);
                 let light = paint_entity.read(cx).preferences.light;
                 if let Some(page) = &page {
                     window.paint_layer(bounds, |window| {
@@ -1900,7 +1914,7 @@ impl Reader {
                                     height,
                                 } => {
                                     let position = origin + point(px(*x), px(*y));
-                                    if let Some((a, b)) = selection.or(search_selection) {
+                                    for &(a, b, color) in &marks {
                                         let (a, b) = (a.min(b), a.max(b));
                                         if *block >= a.block && *block <= b.block {
                                             let start = if *block == a.block {
@@ -1918,19 +1932,14 @@ impl Reader {
                                                 let right = line.x_for_index(end - range.start);
                                                 window.paint_quad(fill(
                                                     Bounds::new(
-                                                        position + point(left, px(0.0)),
+                                                        position + point(left.min(right), px(0.0)),
                                                         size(
-                                                            (right - left).max(px(1.0)),
+                                                            (right.max(left) - left.min(right))
+                                                                .max(px(1.0)),
                                                             px(*height),
                                                         ),
                                                     ),
-                                                    rgb(if selection.is_none() {
-                                                        if light { 0xffe8a3 } else { 0x6b5526 }
-                                                    } else if light {
-                                                        0xb6d8ff
-                                                    } else {
-                                                        0x334a70
-                                                    }),
+                                                    rgb(color),
                                                 ));
                                             }
                                         }
@@ -2006,13 +2015,21 @@ impl Reader {
                         return;
                     }
                     entity.update(cx, |reader, cx| {
+                        if reader.preferences.mode == ReadingMode::Continuous {
+                            reader.scroll(event.delta, cx);
+                            window.prevent_default();
+                            cx.stop_propagation();
+                            return;
+                        }
                         let turns = reader.wheel.turn(
                             normalized_wheel_delta(event.delta),
                             ordinary_lines_per_notch(),
                             Instant::now(),
                         );
                         if turns != 0 {
-                            reader.chapters_open = false;
+                            if reader.active == Panel::Contents {
+                                reader.active = Panel::None;
+                            }
                         }
                         reader.turn(turns, cx);
                         window.prevent_default();
@@ -2028,12 +2045,10 @@ impl Reader {
                         return;
                     }
                     entity.update(cx, |reader, cx| {
-                        if reader.chapters_open {
+                        if reader.active == Panel::Contents {
                             return;
                         }
-                        if reader.settings_open
-                            || reader.search_open
-                            || reader.bookmark_open
+                        if reader.active != Panel::None
                             || reader.note.is_some()
                             || reader.enlarged_image.is_some()
                         {
@@ -2064,7 +2079,11 @@ impl Reader {
                                     None
                                 })
                             }) {
+                                reader.zoom = 1.;
+                                reader.pan = Point::default();
+                                reader.dragging_image = None;
                                 reader.enlarged_image = Some(asset);
+                                reader.enhance_image(event.position - origin, cx);
                                 cx.notify();
                                 cx.stop_propagation();
                                 return;
@@ -2075,7 +2094,9 @@ impl Reader {
                             .as_ref()
                             .and_then(|page| hit_point(page, event.position - origin))
                         {
-                            reader.selection = if event.click_count >= 3 {
+                            reader.selection = if event.modifiers.shift {
+                                Some((reader.selection.map_or(reader.anchor, |s| s.0), point))
+                            } else if event.click_count >= 3 {
                                 reader
                                     .chapters
                                     .get(&reader.href)
@@ -2102,7 +2123,8 @@ impl Reader {
                                 Some((point, point))
                             };
                             reader.selecting = true;
-                            reader.mouse_down = (event.click_count == 1).then_some(event.position);
+                            reader.mouse_down = (event.click_count == 1 && !event.modifiers.shift)
+                                .then_some(event.position);
                             cx.stop_propagation();
                             cx.notify();
                         }
@@ -2115,6 +2137,35 @@ impl Reader {
                     }
                     entity.update(cx, |reader, cx| {
                         if reader.selecting && event.pressed_button == Some(MouseButton::Left) {
+                            let direction = if event.position.y >= bounds.bottom() - px(8.) {
+                                1
+                            } else if event.position.y <= bounds.top() + px(8.) {
+                                -1
+                            } else {
+                                0
+                            };
+                            let can_turn = reader.layouts.get(&reader.href).is_some_and(|layout| {
+                                if direction > 0 {
+                                    reader.page_index + if reader.spread { 2 } else { 1 }
+                                        < layout.starts.len()
+                                } else {
+                                    reader.page_index > 0
+                                }
+                            });
+                            if direction != 0
+                                && can_turn
+                                && reader.request.is_none()
+                                && reader
+                                    .last_drag_turn
+                                    .is_none_or(|t| t.elapsed() > Duration::from_millis(400))
+                            {
+                                let selection = reader.selection;
+                                reader.turn(direction, cx);
+                                reader.selection = selection;
+                                reader.selecting = true;
+                                reader.last_drag_turn = Some(Instant::now());
+                                return;
+                            }
                             if let Some(point) = reader
                                 .current_page
                                 .as_ref()
@@ -2198,7 +2249,13 @@ impl Reader {
             },
         )
         .size_full()
-        .cursor(CursorStyle::IBeam)
+        .cursor(
+            if self.cursor_idle && self.fullscreen && self.active == Panel::None {
+                CursorStyle::None
+            } else {
+                CursorStyle::IBeam
+            },
+        )
         .into_any_element()
     }
 
@@ -2212,10 +2269,10 @@ impl Reader {
     ) -> AnyElement {
         let palette = self.palette();
         let active = match action {
-            Control::Chapters => self.chapters_open,
-            Control::Settings => self.settings_open,
-            Control::Find => self.search_open,
-            Control::Bookmark => self.bookmark_open,
+            Control::Chapters => self.active == Panel::Contents,
+            Control::Settings => self.active == Panel::Settings,
+            Control::Find => self.active == Panel::Search,
+            Control::Bookmark => self.active == Panel::Bookmark,
             _ => false,
         };
         let setting = matches!(
@@ -2267,7 +2324,13 @@ impl Reader {
             })
             .when(enabled, |button| {
                 button
-                    .tab_index(0)
+                    .tab_index(
+                        if matches!(id, "epub-back" | "epub-forward" | "epub-more") {
+                            1
+                        } else {
+                            0
+                        },
+                    )
                     .focus(|style| style.bg(palette.selected).border_color(palette.accent))
             })
             .tooltip(reader_tooltip(control_tooltip(action)))
@@ -2328,6 +2391,9 @@ impl Reader {
         let label_selector = format!("epub-page-label: {page_label}");
         div()
             .id("epub-toolbar")
+            .when(self.fullscreen, |bar| {
+                bar.absolute().bottom_0().left_0().occlude()
+            })
             .debug_selector(|| "epub-toolbar".to_owned())
             .w_full()
             .flex()
@@ -2350,6 +2416,20 @@ impl Reader {
                     .px(px(10.0))
                     .min_h(px(20.0))
                     .text_color(palette.muted)
+                    .child(self.button(
+                        "epub-back",
+                        "←".into(),
+                        !self.history.is_empty(),
+                        Control::Back,
+                        cx,
+                    ))
+                    .child(self.button(
+                        "epub-forward",
+                        "→".into(),
+                        !self.forward.is_empty(),
+                        Control::Tool(Tool::Forward),
+                        cx,
+                    ))
                     .child(
                         div()
                             .id("epub-progress-title")
@@ -2363,11 +2443,20 @@ impl Reader {
                                 self.heading()
                             }),
                     )
+                    .child(self.button(
+                        "epub-more",
+                        "•••".into(),
+                        ready,
+                        Control::Tool(Tool::More),
+                        cx,
+                    ))
                     .when(!cover, |row| {
                         row.when_some(percentage, |row, percentage| {
                             row.child(
                                 div()
                                     .id("epub-progress-percentage")
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|r, _, w, cx| r.tool(Tool::Go, w, cx)))
                                     .debug_selector(|| "epub-progress-percentage".to_owned())
                                     .flex_shrink_0()
                                     .child(format!("{percentage}% read")),
@@ -2458,6 +2547,8 @@ impl Reader {
                             .child(
                                 div()
                                     .id("epub-progress-pages")
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|r, _, w, cx| r.tool(Tool::Go, w, cx)))
                                     .debug_selector(|| "epub-progress-pages".to_owned())
                                     .min_w(px(100.0))
                                     .text_center()
@@ -2479,533 +2570,11 @@ impl Reader {
             )
             .into_any_element()
     }
-
-    fn render_chapters(&self, cx: &mut Context<Self>) -> AnyElement {
-        let palette = self.palette();
-        let mut rows = Vec::new();
-        let bookmarks = state::bookmarks(cx, &self.key);
-        if !bookmarks.is_empty() {
-            rows.push(
-                div()
-                    .px(px(12.0))
-                    .py(px(8.0))
-                    .child("Bookmarks")
-                    .into_any_element(),
-            );
-            for (index, bookmark) in bookmarks.into_iter().enumerate() {
-                let location = bookmark.location;
-                let key_location = location.clone();
-                rows.push(
-                    div()
-                        .id(("epub-bookmark-row", index))
-                        .debug_selector(move || format!("epub-bookmark-row-{index}"))
-                        .key_context("EpubControl")
-                        .tab_index(0)
-                        .focus(|style| {
-                            style.bg(rgb(if self.preferences.light {
-                                0xdce9f5
-                            } else {
-                                0x335a80
-                            }))
-                        })
-                        .flex()
-                        .items_center()
-                        .px(px(12.0))
-                        .py(px(6.0))
-                        .cursor(CursorStyle::PointingHand)
-                        .on_click(cx.listener(move |reader, _, window, cx| {
-                            reader.history.push(reader.location());
-                            reader.resume_location = Some(location.clone());
-                            reader.chapters_open = false;
-                            reader.open_section(
-                                location.href.clone(),
-                                PageRequest::Anchor(location.point),
-                                None,
-                                cx,
-                            );
-                            reader.focus_handle.focus(window);
-                        }))
-                        .on_action(cx.listener(move |reader, _: &EpubActivate, window, cx| {
-                            reader.history.push(reader.location());
-                            reader.resume_location = Some(key_location.clone());
-                            reader.chapters_open = false;
-                            reader.open_section(
-                                key_location.href.clone(),
-                                PageRequest::Anchor(key_location.point),
-                                None,
-                                cx,
-                            );
-                            reader.focus_handle.focus(window);
-                            cx.stop_propagation();
-                        }))
-                        .child(div().flex_1().child(bookmark.name))
-                        .child(
-                            div()
-                                .id(("epub-delete-bookmark", index))
-                                .debug_selector(move || format!("epub-delete-bookmark-{index}"))
-                                .key_context("EpubControl")
-                                .tab_index(0)
-                                .focus(|style| {
-                                    style.bg(rgb(if self.preferences.light {
-                                        0xdce9f5
-                                    } else {
-                                        0x335a80
-                                    }))
-                                })
-                                .px(px(8.0))
-                                .child("×")
-                                .tooltip(reader_tooltip("Remove bookmark"))
-                                .on_action(cx.listener(move |reader, _: &EpubActivate, _, cx| {
-                                    let mut bookmarks = state::bookmarks(cx, &reader.key);
-                                    if index < bookmarks.len() {
-                                        bookmarks.remove(index);
-                                        state::set_bookmarks(cx, &reader.key, bookmarks);
-                                    }
-                                    cx.stop_propagation();
-                                    cx.notify();
-                                }))
-                                .on_click(cx.listener(move |reader, _, _, cx| {
-                                    let mut bookmarks = state::bookmarks(cx, &reader.key);
-                                    if index < bookmarks.len() {
-                                        bookmarks.remove(index);
-                                        state::set_bookmarks(cx, &reader.key, bookmarks);
-                                    }
-                                    cx.stop_propagation();
-                                    cx.notify();
-                                })),
-                        )
-                        .into_any_element(),
-                );
-            }
-            rows.push(
-                div()
-                    .id("epub-contents-separator")
-                    .debug_selector(|| "epub-contents-separator".to_owned())
-                    .h(px(1.0))
-                    .flex_shrink_0()
-                    .mx(px(12.0))
-                    .my(px(8.0))
-                    .bg(palette.border)
-                    .into_any_element(),
-            );
-        }
-        if let Some(book) = &self.book {
-            for (index, item) in book.toc.iter().enumerate() {
-                let target = item.target.clone();
-                rows.push(
-                    div()
-                        .id(("epub-toc", index))
-                        .debug_selector(move || format!("epub-toc-{index}"))
-                        .key_context("EpubControl")
-                        .tab_index(0)
-                        .focus(|style| {
-                            style.bg(rgb(if self.preferences.light {
-                                0xdce9f5
-                            } else {
-                                0x335a80
-                            }))
-                        })
-                        .when(self.current_toc() == Some(index), |row| {
-                            row.bg(rgb(if self.preferences.light {
-                                0xdce9f5
-                            } else {
-                                0x293b4c
-                            }))
-                        })
-                        .when(self.contents_cursor == index, |row| {
-                            row.border_l_2().border_color(palette.accent)
-                        })
-                        .w_full()
-                        .min_h(px(30.0))
-                        .pl(px(12.0 + item.depth.min(12) as f32 * 16.0))
-                        .pr(px(12.0))
-                        .py(px(6.0))
-                        .cursor(if target.is_some() {
-                            CursorStyle::PointingHand
-                        } else {
-                            CursorStyle::Arrow
-                        })
-                        .hover(|style| {
-                            style.bg(rgb(if self.preferences.light {
-                                0xdadada
-                            } else {
-                                0x383838
-                            }))
-                        })
-                        .on_click(cx.listener(move |reader, _, window, cx| {
-                            if let Some(target) = &target {
-                                reader.follow_link(target.clone(), cx);
-                                reader.focus_handle.focus(window);
-                            }
-                        }))
-                        .on_action(cx.listener(move |reader, _: &EpubActivate, window, cx| {
-                            if let Some(target) = reader
-                                .book
-                                .as_ref()
-                                .and_then(|book| book.toc.get(index))
-                                .and_then(|item| item.target.clone())
-                            {
-                                reader.follow_link(target, cx);
-                                reader.focus_handle.focus(window);
-                            }
-                            cx.stop_propagation();
-                        }))
-                        .child(item.title.clone())
-                        .into_any_element(),
-                );
-            }
-        }
-        div()
-            .id("epub-chapter-popup")
-            .debug_selector(|| "epub-chapter-popup".to_owned())
-            .w_full()
-            .min_h(px(0.0))
-            .max_h_full()
-            .flex()
-            .flex_col()
-            .occlude()
-            .bg(palette.surface)
-            .text_color(self.color())
-            .text_size(px(14.0))
-            .border_1()
-            .border_color(palette.border)
-            .rounded(px(8.0))
-            .overflow_hidden()
-            .on_mouse_down_out(cx.listener(|reader, event, window, cx| {
-                if reader.is_panel_trigger(event) {
-                    return;
-                }
-                reader.chapters_open = false;
-                reader.focus_handle.focus(window);
-                cx.notify();
-            }))
-            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .flex_shrink_0()
-                    .px(px(12.0))
-                    .py(px(8.0))
-                    .border_b_1()
-                    .border_color(palette.border)
-                    .child(div().flex_1().child("Contents"))
-                    .child(self.button(
-                        "epub-contents-close",
-                        "×".into(),
-                        true,
-                        Control::Dismiss,
-                        cx,
-                    )),
-            )
-            .child(
-                div()
-                    .id("epub-contents-list")
-                    .min_h(px(0.0))
-                    .overflow_y_scroll()
-                    .track_scroll(&self.contents_scroll)
-                    .children(rows),
-            )
-            .into_any_element()
-    }
-
-    fn panel_overlay(&self, panel: AnyElement) -> AnyElement {
-        div()
-            .absolute()
-            .top(px(PANEL_INSET))
-            .bottom(px(PANEL_INSET))
-            .left(px(PANEL_INSET))
-            .right(px(PANEL_INSET))
-            .max_w(px(PANEL_WIDTH))
-            .flex()
-            .flex_col()
-            .justify_end()
-            .child(panel)
-            .into_any_element()
-    }
-
-    fn panel(&self, id: &'static str) -> gpui::Stateful<gpui::Div> {
-        div()
-            .id(id)
-            .debug_selector(move || id.to_owned())
-            .w_full()
-            .min_h(px(0.0))
-            .max_h(px(320.0))
-            .overflow_y_scroll()
-            .occlude()
-            .p(px(12.0))
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .bg(self.palette().surface)
-            .text_color(self.color())
-            .text_size(px(14.0))
-            .border_1()
-            .border_color(self.palette().border)
-            .rounded(px(8.0))
-            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
-    }
-
-    fn render_settings(&self, cx: &mut Context<Self>) -> AnyElement {
-        self.panel("epub-reading-settings")
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .child(div().flex_1().child("Reading settings"))
-                    .child(self.button(
-                        "epub-settings-close",
-                        "×".into(),
-                        true,
-                        Control::Dismiss,
-                        cx,
-                    )),
-            )
-            .child(
-                self.button(
-                    "epub-family",
-                    if self.preferences.sans {
-                        "Font: Sans serif"
-                    } else {
-                        "Font: Serif"
-                    }
-                    .into(),
-                    true,
-                    Control::Sans,
-                    cx,
-                ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .child(
-                        div()
-                            .flex_1()
-                            .child(format!("Font size: {}", self.preferences.font_size)),
-                    )
-                    .child(self.button(
-                        "epub-smaller",
-                        "A−".into(),
-                        self.preferences.font_size > 12,
-                        Control::Smaller,
-                        cx,
-                    ))
-                    .child(self.button(
-                        "epub-larger",
-                        "A+".into(),
-                        self.preferences.font_size < 36,
-                        Control::Larger,
-                        cx,
-                    )),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .child(div().flex_1().child(format!(
-                        "Line spacing: {:.1}",
-                        self.preferences.line_spacing as f32 / 10.0
-                    )))
-                    .child(self.button(
-                        "epub-spacing-less",
-                        "−".into(),
-                        self.preferences.line_spacing > 12,
-                        Control::Spacing(-1),
-                        cx,
-                    ))
-                    .child(self.button(
-                        "epub-spacing-more",
-                        "+".into(),
-                        self.preferences.line_spacing < 22,
-                        Control::Spacing(1),
-                        cx,
-                    )),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .child(
-                        div()
-                            .flex_1()
-                            .child(format!("Reading width: {}", self.preferences.reading_width)),
-                    )
-                    .child(self.button(
-                        "epub-width-less",
-                        "−".into(),
-                        self.preferences.reading_width > 400,
-                        Control::Width(-100),
-                        cx,
-                    ))
-                    .child(self.button(
-                        "epub-width-more",
-                        "+".into(),
-                        self.preferences.reading_width < 1000,
-                        Control::Width(100),
-                        cx,
-                    )),
-            )
-            .child(
-                self.button(
-                    "epub-alignment",
-                    if self.preferences.justify {
-                        "Alignment: Justified"
-                    } else {
-                        "Alignment: Left"
-                    }
-                    .into(),
-                    true,
-                    Control::Alignment,
-                    cx,
-                ),
-            )
-            .child(
-                self.button(
-                    "epub-publisher",
-                    if self.preferences.publisher_styles {
-                        "Publisher layout: On"
-                    } else {
-                        "Publisher layout: Reader settings"
-                    }
-                    .into(),
-                    true,
-                    Control::Publisher,
-                    cx,
-                ),
-            )
-            .child(
-                self.button(
-                    "epub-theme",
-                    if self.preferences.light {
-                        "Theme: Light"
-                    } else {
-                        "Theme: Dark"
-                    }
-                    .into(),
-                    true,
-                    Control::Theme,
-                    cx,
-                ),
-            )
-            .on_mouse_down_out(cx.listener(|reader, event, _, cx| {
-                if reader.is_panel_trigger(event) {
-                    return;
-                }
-                reader.settings_open = false;
-                cx.notify();
-            }))
-            .into_any_element()
-    }
-
-    fn render_search(&self, cx: &mut Context<Self>) -> AnyElement {
-        let status = if self.index_task.is_some() {
-            "Preparing book search…".to_owned()
-        } else if self.search_busy {
-            "Searching…".to_owned()
-        } else if self.input.read(cx).text.content.trim().is_empty() {
-            String::new()
-        } else if self.search_results.len() == 200 {
-            "First 200 matches".to_owned()
-        } else {
-            format!("{} matches", self.search_results.len())
-        };
-        self.panel("epub-search-panel")
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .child(div().flex_1().child("Search book"))
-                    .child(self.button(
-                        "epub-search-close",
-                        "×".into(),
-                        true,
-                        Control::Dismiss,
-                        cx,
-                    )),
-            )
-            .child(self.input.clone())
-            .when(!status.is_empty(), |panel| panel.child(status))
-            .when(
-                self.index.as_ref().is_some_and(|index| index.incomplete),
-                |panel| panel.child("Some sections could not be searched."),
-            )
-            .children(
-                self.search_results
-                    .iter()
-                    .enumerate()
-                    .map(|(index, result)| {
-                        div()
-                            .id(("epub-search-result", index))
-                            .key_context("EpubControl")
-                            .tab_index(0)
-                            .focus(|style| {
-                                style.bg(rgb(if self.preferences.light {
-                                    0xdce9f5
-                                } else {
-                                    0x335a80
-                                }))
-                            })
-                            .cursor(CursorStyle::PointingHand)
-                            .py(px(6.0))
-                            .flex()
-                            .flex_col()
-                            .gap(px(4.0))
-                            .child(result.title.clone())
-                            .child(result.excerpt.clone())
-                            .on_click(cx.listener(move |reader, _, window, cx| {
-                                reader.open_search_result(index, window, cx)
-                            }))
-                            .on_action(cx.listener(move |reader, _: &EpubActivate, window, cx| {
-                                reader.open_search_result(index, window, cx);
-                                cx.stop_propagation();
-                            }))
-                    }),
-            )
-            .on_mouse_down_out(cx.listener(|reader, event, window, cx| {
-                if reader.is_panel_trigger(event) {
-                    return;
-                }
-                reader.search_open = false;
-                reader.focus_handle.focus(window);
-                cx.notify();
-            }))
-            .into_any_element()
-    }
-
-    fn render_bookmark_input(&self, cx: &mut Context<Self>) -> AnyElement {
-        self.panel("epub-bookmark-panel")
-            .child("Name this bookmark")
-            .child(self.bookmark_input.clone())
-            .child(
-                div()
-                    .flex()
-                    .child(self.button(
-                        "epub-bookmark-save",
-                        "Save".into(),
-                        !self.bookmark_input.read(cx).text.content.trim().is_empty(),
-                        Control::SaveBookmark,
-                        cx,
-                    ))
-                    .child(self.button(
-                        "epub-bookmark-cancel",
-                        "Cancel".into(),
-                        true,
-                        Control::Dismiss,
-                        cx,
-                    )),
-            )
-            .on_mouse_down_out(cx.listener(|reader, event, window, cx| {
-                if !reader.is_panel_trigger(event) {
-                    reader.dismiss(window, cx);
-                }
-            }))
-            .into_any_element()
-    }
 }
 
 #[derive(Clone, Copy)]
 enum Control {
+    Tool(Tool),
     Previous,
     Next,
     Chapters,
@@ -3032,6 +2601,7 @@ enum Control {
 
 fn control_tooltip(action: Control) -> &'static str {
     match action {
+        Control::Tool(tool) => tool.label(),
         Control::Previous => "Previous page (Left / Page Up)",
         Control::Next => "Next page (Right / Page Down)",
         Control::Chapters => "Contents and bookmarks (Ctrl/Cmd+T)",
@@ -3184,16 +2754,38 @@ impl Render for Reader {
                     )
                 },
             )
-            .when(self.chapters_open, |content| {
+            .when_some(
+                state::warning(cx).or_else(|| {
+                    self.changed_file.then(|| {
+                        "File changed on disk. Close and reopen to read the new version.".into()
+                    })
+                }),
+                |body, msg| {
+                    body.child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .w_full()
+                            .p_2()
+                            .bg(self.palette().surface)
+                            .text_sm()
+                            .child(msg),
+                    )
+                },
+            )
+            .when(matches!(self.active, Panel::Extra(_)), |content| {
+                content.child(self.panel_overlay(self.render_extra(cx)))
+            })
+            .when(self.active == Panel::Contents, |content| {
                 content.child(self.panel_overlay(self.render_chapters(cx)))
             })
-            .when(self.settings_open, |content| {
+            .when(self.active == Panel::Settings, |content| {
                 content.child(self.panel_overlay(self.render_settings(cx)))
             })
-            .when(self.search_open, |content| {
+            .when(self.active == Panel::Search, |content| {
                 content.child(self.panel_overlay(self.render_search(cx)))
             })
-            .when(self.bookmark_open, |content| {
+            .when(self.active == Panel::Bookmark, |content| {
                 content.child(self.panel_overlay(self.render_bookmark_input(cx)))
             })
             .when(self.note.is_some(), |content| {
@@ -3224,13 +2816,54 @@ impl Render for Reader {
             });
         let content = div()
             .key_context("EpubReader")
+            .on_action(cx.listener(|reader, _: &super::EpubForward, window, cx| {
+                reader.tool(Tool::Forward, window, cx)
+            }))
+            .on_action(cx.listener(|reader, _: &super::EpubGo, window, cx| {
+                reader.tool(Tool::Go, window, cx)
+            }))
+            .on_action(cx.listener(|reader, _: &super::EpubFindNext, window, cx| {
+                reader.step_match(false, window, cx)
+            }))
+            .on_action(cx.listener(|reader, _: &super::EpubFindPrev, window, cx| {
+                reader.step_match(true, window, cx)
+            }))
+            .on_action(
+                cx.listener(|reader, _: &super::EpubChapterNext, window, cx| {
+                    reader.tool(Tool::Chapter(true), window, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|reader, _: &super::EpubChapterPrev, window, cx| {
+                    reader.tool(Tool::Chapter(false), window, cx)
+                }),
+            )
+            .on_action(cx.listener(|reader, _: &super::EpubSelectAll, window, cx| {
+                reader.tool(Tool::SelectAll, window, cx)
+            }))
+            .on_action(cx.listener(|reader, _: &super::EpubExtendLeft, _, cx| {
+                reader.extend_selection(false, cx)
+            }))
+            .on_action(cx.listener(|reader, _: &super::EpubExtendRight, _, cx| {
+                reader.extend_selection(true, cx)
+            }))
+            .on_mouse_down(
+                MouseButton::Navigate(gpui::NavigationDirection::Back),
+                cx.listener(|reader, _, _, cx| reader.back(cx)),
+            )
+            .on_mouse_down(
+                MouseButton::Navigate(gpui::NavigationDirection::Forward),
+                cx.listener(|reader, _, window, cx| reader.tool(Tool::Forward, window, cx)),
+            )
             .track_focus(&self.focus_handle)
             .size_full()
             .relative()
             .flex()
             .flex_col()
             .overflow_hidden()
-            .bg(rgb(if self.preferences.light {
+            .bg(rgb(if self.preferences.sepia {
+                0xf2e6cc
+            } else if self.preferences.light {
                 0xfaf9f6
             } else {
                 0x1c1c1c
@@ -3270,9 +2903,22 @@ impl Render for Reader {
                 window.focus_prev();
                 cx.stop_propagation();
             }))
-            .on_key_down(cx.listener(Self::contents_key))
+            .on_key_down(cx.listener(|reader, event: &KeyDownEvent, window, cx| {
+                if (reader.active == Panel::Search
+                    || reader.active == Panel::None && reader.search_highlight.is_some())
+                    && event.keystroke.key == "enter"
+                    && event.keystroke.modifiers.shift
+                {
+                    reader.step_match(true, window, cx);
+                    cx.stop_propagation();
+                } else {
+                    reader.contents_key(event, window, cx);
+                }
+            }))
             .on_action(cx.listener(|reader, _: &EpubActivate, window, cx| {
-                if reader.chapters_open {
+                if reader.active == Panel::None && reader.search_highlight.is_some() {
+                    reader.step_match(false, window, cx);
+                } else if reader.active == Panel::Contents {
                     if let Some(target) = reader
                         .book
                         .as_ref()
@@ -3285,9 +2931,36 @@ impl Render for Reader {
                 }
                 cx.stop_propagation();
             }))
+            .on_children_prepainted({
+                let entity = cx.entity();
+                move |bounds, window, cx| {
+                    entity.update(cx, |reader, cx| {
+                        if reader.fullscreen && bounds.len() > 1 {
+                            let h = f32::from(bounds[1].size.height);
+                            if reader.toolbar_height != h {
+                                reader.toolbar_height = h;
+                                reader.refresh_after_frame(window, cx);
+                            }
+                        }
+                    });
+                }
+            })
             .on_mouse_move(cx.listener(|reader, event: &MouseMoveEvent, window, cx| {
                 if reader.fullscreen {
-                    let revealed = event.position.y >= window.viewport_size().height - px(90.0);
+                    let revealed = event.position.y
+                        >= window.viewport_size().height - px(reader.toolbar_height.max(90.));
+                    if reader.cursor_idle {
+                        reader.cursor_idle = false;
+                        cx.notify();
+                    }
+                    reader.fullscreen_timer = Some(cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(Duration::from_secs(3)).await;
+                        let _ = this.update(cx, |r, cx| {
+                            r.controls_revealed = false;
+                            r.cursor_idle = true;
+                            cx.notify();
+                        });
+                    }));
                     if reader.controls_revealed != revealed {
                         reader.controls_revealed = revealed;
                         cx.notify();
@@ -3299,44 +2972,11 @@ impl Render for Reader {
             })
             .child(body)
             .when(
-                !self.fullscreen
-                    || self.controls_revealed
-                    || self.chapters_open
-                    || self.settings_open
-                    || self.search_open
-                    || self.bookmark_open,
+                !self.fullscreen || self.controls_revealed || self.active != Panel::None,
                 |content| content.child(self.render_toolbar(cx)),
             )
             .when(self.enlarged_image.is_some(), |content| {
-                content.child(
-                    div()
-                        .id("epub-enlarged-image")
-                        .absolute()
-                        .inset_0()
-                        .occlude()
-                        .bg(rgb(if self.preferences.light {
-                            0xfaf9f6
-                        } else {
-                            0x1c1c1c
-                        }))
-                        .p(px(32.0))
-                        .flex()
-                        .flex_col()
-                        .child(self.button(
-                            "epub-image-close",
-                            "Close image (Escape)".into(),
-                            true,
-                            Control::Dismiss,
-                            cx,
-                        ))
-                        .child(
-                            gpui::img(self.enlarged_image.as_ref().unwrap().image.clone())
-                                .object_fit(gpui::ObjectFit::Contain)
-                                .w_full()
-                                .flex_1()
-                                .min_h(px(0.0)),
-                        ),
-                )
+                content.child(self.image_view(window, cx))
             })
             .when(self.copy_menu.is_some(), |content| {
                 content.child(
@@ -3356,7 +2996,7 @@ impl Render for Reader {
                             })
                         .clamp(
                             0.0,
-                            (f32::from(window.viewport_size().height) - 40.0).max(0.0),
+                            (f32::from(window.viewport_size().height) - 104.0).max(0.0),
                         )))
                         .bg(rgb(if self.preferences.light {
                             0xf5f5f5
@@ -3366,6 +3006,20 @@ impl Render for Reader {
                         .border_1()
                         .border_color(rgb(0x808080))
                         .w(px(180.0))
+                        .flex()
+                        .flex_col()
+                        .child(self.tool_button(
+                            "epub-highlight",
+                            "Highlight / Note",
+                            Tool::Annotate,
+                            cx,
+                        ))
+                        .child(self.tool_button(
+                            "epub-find-selection",
+                            "Search selection",
+                            Tool::FindSelection,
+                            cx,
+                        ))
                         .child(self.button(
                             "epub-copy-selection",
                             "Copy".into(),
@@ -3382,233 +3036,6 @@ impl Render for Reader {
             .into_any_element();
         render_platform_window_frame(content, window)
     }
-}
-
-fn word_selection(chapter: &Chapter, point: ContentPoint) -> Option<(ContentPoint, ContentPoint)> {
-    let Block::Text { text, .. } = chapter.blocks.get(point.block)? else {
-        return None;
-    };
-    if text.is_empty() {
-        return None;
-    }
-    let point = normalize_point(chapter, point);
-    let mut selected = point.offset.min(text.len());
-    if selected == text.len() {
-        selected = text.char_indices().last()?.0;
-    }
-    let ch = text[selected..].chars().next()?;
-    let word = ch.is_alphanumeric() || ch == '_';
-    let same = |ch: char| {
-        if word {
-            ch.is_alphanumeric() || ch == '_' || ch == '\'' || ch == '’'
-        } else {
-            ch == text[selected..].chars().next().unwrap()
-        }
-    };
-    let mut start = selected;
-    for (offset, ch) in text[..selected].char_indices().rev() {
-        if !same(ch) {
-            break;
-        }
-        start = offset;
-    }
-    let mut end = selected;
-    for (offset, ch) in text[selected..].char_indices() {
-        if !same(ch) {
-            break;
-        }
-        end = selected + offset + ch.len_utf8();
-    }
-    Some((
-        ContentPoint {
-            block: point.block,
-            offset: start,
-        },
-        ContentPoint {
-            block: point.block,
-            offset: end,
-        },
-    ))
-}
-
-fn hit_point(page: &Page, position: Point<Pixels>) -> Option<ContentPoint> {
-    let mut nearest = None;
-    let mut distance = f32::MAX;
-    for item in &page.items {
-        if let PageItem::Text {
-            block,
-            range,
-            line,
-            x,
-            y,
-            height,
-        } = item
-        {
-            let py = f32::from(position.y);
-            let delta = if py < *y {
-                *y - py
-            } else if py > y + height {
-                py - y - height
-            } else {
-                0.0
-            };
-            if delta < distance {
-                distance = delta;
-                let offset = line
-                    .closest_index_for_x(position.x - px(*x))
-                    .min(range.len());
-                nearest = Some(ContentPoint {
-                    block: *block,
-                    offset: range.start + offset,
-                });
-            }
-        }
-    }
-    nearest
-}
-
-fn link_at(page: &Page, chapter: &Chapter, position: Point<Pixels>) -> Option<String> {
-    for item in &page.items {
-        if let PageItem::Text {
-            block,
-            range,
-            line,
-            x,
-            y,
-            height,
-        } = item
-        {
-            if position.y < px(*y)
-                || position.y >= px(y + height)
-                || position.x < px(*x)
-                || position.x > px(*x) + line.width
-            {
-                continue;
-            }
-            let index = range.start + line.index_for_x(position.x - px(*x))?;
-            if let Block::Text { spans, .. } = &chapter.blocks[*block] {
-                return spans
-                    .iter()
-                    .find(|span| span.range.contains(&index))
-                    .and_then(|span| span.style.link.clone());
-            }
-        }
-    }
-    None
-}
-
-fn decode_image(
-    book: &Book,
-    source: &ImageSource,
-    cancel: &AtomicBool,
-) -> Result<ImageAsset, String> {
-    super::book::check_cancel(cancel)?;
-    let (bytes, svg, base_href) = match source {
-        ImageSource::Resource(href) => {
-            let (bytes, svg) = book.image_data(href)?;
-            (bytes, svg, href.as_str())
-        }
-        ImageSource::Svg { bytes, base_href } => (bytes.clone(), true, base_href.as_str()),
-    };
-    let (rgba, width, height) = if svg {
-        // Raster resolution is independent of the SVG's intended display size.
-        let tree = decode_svg_tree(book, &bytes, base_href, cancel)?;
-        let width = tree.size().width();
-        let height = tree.size().height();
-        let raster_size = width.max(height).ceil().clamp(1.0, 2048.0) as u32;
-        (
-            crate::explorer::load_svg_rgba_from_tree(&tree, raster_size, cancel)?,
-            width,
-            height,
-        )
-    } else {
-        let image = image::ImageReader::new(std::io::Cursor::new(bytes))
-            .with_guessed_format()
-            .map_err(|e| e.to_string())?
-            .decode()
-            .map_err(|e| e.to_string())?;
-        let width = image.width() as f32;
-        let height = image.height() as f32;
-        (image.thumbnail(2048, 2048).into_rgba8(), width, height)
-    };
-    super::book::check_cancel(cancel)?;
-    Ok(ImageAsset {
-        width,
-        height,
-        image: crate::image_viewer::render_image_from_rgba(rgba),
-    })
-}
-
-fn decode_svg_tree(
-    book: &Book,
-    bytes: &[u8],
-    base_href: &str,
-    cancel: &AtomicBool,
-) -> Result<usvg::Tree, String> {
-    // usvg normally treats image hrefs as local filesystem paths. EPUB images
-    // must instead be resolved inside the archive, relative to this document.
-    let failure = std::sync::Mutex::new(None);
-    let resolve_data =
-        |mime: &str, data: Arc<Vec<u8>>, options: &usvg::Options, resolvers: &usvg::Resolvers| {
-            let result = (|| {
-                super::book::check_cancel(cancel)?;
-                let kind = usvg::ImageHrefResolver::default_data_resolver()(
-                    mime, data, options, resolvers,
-                )
-                .ok_or_else(|| "Unsupported SVG image resource.".to_owned())?;
-                // usvg can discard broken images without failing the whole SVG.
-                // Validate raster bytes so a broken cover reaches the reader's
-                // existing fallback rather than becoming a successful blank image.
-                match &kind {
-                    usvg::ImageKind::JPEG(data)
-                    | usvg::ImageKind::PNG(data)
-                    | usvg::ImageKind::GIF(data)
-                    | usvg::ImageKind::WEBP(data) => {
-                        image::load_from_memory(data).map_err(|error| error.to_string())?;
-                    }
-                    usvg::ImageKind::SVG(_) => {}
-                }
-                super::book::check_cancel(cancel)?;
-                Ok::<_, String>(kind)
-            })();
-            match result {
-                Ok(kind) => Some(kind),
-                Err(error) => {
-                    *failure.lock().unwrap() = Some(error);
-                    None
-                }
-            }
-        };
-    let resolvers = usvg::Resolvers {
-        image_href: usvg::ImageHrefResolver {
-            resolve_data: Box::new(&resolve_data),
-            resolve_string: Box::new(|reference, options, resolvers| {
-                let result = super::book::resolve_href(base_href, reference)
-                    .ok_or_else(|| "SVG image reference is outside the EPUB.".to_owned())
-                    .and_then(|href| book.image_data(&href));
-                match result {
-                    Ok((bytes, svg)) => resolve_data(
-                        if svg { "image/svg+xml" } else { "text/plain" },
-                        Arc::new(bytes),
-                        options,
-                        resolvers,
-                    ),
-                    Err(error) => {
-                        *failure.lock().unwrap() = Some(error);
-                        None
-                    }
-                }
-            }),
-        },
-        font: &*crate::image_viewer::SVG_FONTS,
-    };
-    let tree = usvg::Tree::from_data(bytes, &usvg::Options::default(), &resolvers)
-        .map_err(|error| error.to_string())?;
-    super::book::check_cancel(cancel)?;
-    if let Some(error) = failure.lock().unwrap().take() {
-        return Err(error);
-    }
-    Ok(tree)
 }
 
 #[cfg(target_os = "windows")]
@@ -3649,1992 +3076,4 @@ fn normalized_wheel_delta(delta: gpui::ScrollDelta) -> gpui::ScrollDelta {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use gpui::{Modifiers, ScrollDelta, TestAppContext};
-
-    fn open_test_book(path: PathBuf, cx: &mut App) -> Result<(), String> {
-        let source = normalized_source_path(&path);
-        state::initialize(cx);
-        open_resolved_book(path, source, None, cx)
-    }
-
-    #[gpui::test]
-    fn concurrent_opens_resolve_before_reusing_the_reader(cx: &mut TestAppContext) {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("book.epub");
-        fixture(&path);
-        cx.update(|app| {
-            open_epub_window(path.clone(), app).unwrap();
-            open_epub_window(path, app).unwrap();
-        });
-        cx.run_until_parked();
-        assert_eq!(cx.windows().len(), 1);
-    }
-
-    #[gpui::test]
-    fn repeated_epub_opens_reuse_loading_and_loaded_reader(cx: &mut TestAppContext) {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("book.epub");
-        fixture(&path);
-        cx.update(|cx| open_test_book(path.clone(), cx).unwrap());
-        let handle = cx.windows()[0].downcast::<Reader>().unwrap();
-        let reader = handle.root(cx).unwrap();
-        // Do not run the executor between opens: the book is still loading.
-        assert!(reader.read_with(cx, |reader, _| reader.book.is_none()));
-        cx.update(|cx| open_test_book(path.clone(), cx).unwrap());
-        assert!(cx.windows() == vec![handle.into()]);
-        assert_eq!(handle.root(cx).unwrap(), reader);
-
-        let mut visual = gpui::VisualTestContext::from_window(handle.into(), cx);
-        settle(&reader, &mut visual);
-        reader.update(cx, |reader, cx| reader.turn(1, cx));
-        settle(&reader, &mut visual);
-        let location = reader.read_with(cx, |reader, _| {
-            assert!(reader.book.is_some());
-            assert_ne!(reader.anchor, ContentPoint::default());
-            (reader.href.clone(), reader.anchor, reader.page_index)
-        });
-        cx.update(|cx| open_test_book(path, cx).unwrap());
-        assert!(cx.windows() == vec![handle.into()]);
-        assert_eq!(handle.root(cx).unwrap(), reader);
-        reader.read_with(cx, |reader, _| {
-            assert_eq!(
-                (reader.href.clone(), reader.anchor, reader.page_index),
-                location
-            );
-            assert!(reader.load_task.is_none());
-        });
-    }
-
-    #[gpui::test]
-    fn distinct_epub_files_keep_separate_windows_and_focus_the_requested_file(
-        cx: &mut TestAppContext,
-    ) {
-        let dir = tempfile::tempdir().unwrap();
-        let first = dir.path().join("book.epub");
-        let copy = dir.path().join("copy.epub");
-        let other = dir.path().join("other.epub");
-        fixture(&first);
-        std::fs::copy(&first, &copy).unwrap();
-        super::super::tests::write_book(
-            &other,
-            "3.0",
-            "",
-            &[(
-                "other.xhtml",
-                "<html><body><p>Another book.</p></body></html>",
-            )],
-            &[],
-        );
-        // Include a non-reader window to exercise root-type filtering.
-        cx.add_empty_window();
-        let unrelated = cx.windows()[0];
-        let mut handles = Vec::new();
-        for path in [&first, &copy, &other] {
-            cx.update(|cx| open_test_book(path.clone(), cx).unwrap());
-            let handle = cx
-                .windows()
-                .into_iter()
-                .find(|handle| *handle != unrelated && !handles.contains(handle))
-                .unwrap();
-            handles.push(handle);
-        }
-        assert_eq!(cx.windows().len(), 4);
-        for (path, handle) in [&first, &copy, &other].into_iter().zip(handles) {
-            unrelated
-                .update(cx, |_, window, _| window.activate_window())
-                .unwrap();
-            cx.update(|cx| open_test_book(path.clone(), cx).unwrap());
-            assert_eq!(cx.windows().len(), 4);
-            assert!(cx.update(|cx| cx.active_window()) == Some(handle));
-        }
-    }
-
-    #[gpui::test]
-    fn epub_path_aliases_reuse_the_same_window(cx: &mut TestAppContext) {
-        let cwd = std::env::current_dir().unwrap();
-        let dir = tempfile::tempdir_in(&cwd).unwrap();
-        let path = dir.path().join("book.epub");
-        fixture(&path);
-        std::fs::create_dir(dir.path().join("subdir")).unwrap();
-        cx.update(|cx| open_test_book(path.clone(), cx).unwrap());
-        let handle = cx.windows()[0];
-        for alias in [
-            path.strip_prefix(&cwd).unwrap().to_path_buf(),
-            dir.path().join("subdir/.././book.epub"),
-            std::fs::canonicalize(&path).unwrap(),
-        ] {
-            cx.update(|cx| open_test_book(alias, cx).unwrap());
-            assert!(cx.windows() == vec![handle]);
-        }
-    }
-
-    #[cfg(unix)]
-    #[gpui::test]
-    fn epub_symlink_alias_reuses_the_same_window(cx: &mut TestAppContext) {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("book.epub");
-        let alias = dir.path().join("alias.epub");
-        fixture(&path);
-        std::os::unix::fs::symlink(&path, &alias).unwrap();
-        cx.update(|cx| open_test_book(alias, cx).unwrap());
-        let handle = cx.windows()[0];
-        cx.update(|cx| open_test_book(path, cx).unwrap());
-        assert!(cx.windows() == vec![handle]);
-    }
-
-    #[gpui::test]
-    fn errored_epub_reuses_its_window_and_can_reopen_after_close(cx: &mut TestAppContext) {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("missing.epub");
-        cx.update(|cx| open_test_book(path.clone(), cx).unwrap());
-        let handle = cx.windows()[0].downcast::<Reader>().unwrap();
-        cx.run_until_parked();
-        let error = handle
-            .read_with(cx, |reader, _| reader.error.clone())
-            .unwrap();
-        assert!(error.is_some());
-        cx.update(|cx| open_test_book(dir.path().join("absent/../missing.epub"), cx).unwrap());
-        assert!(cx.windows() == vec![handle.into()]);
-        assert_eq!(
-            handle
-                .read_with(cx, |reader, _| reader.error.clone())
-                .unwrap(),
-            error
-        );
-        handle
-            .update(cx, |_, window, _| window.remove_window())
-            .unwrap();
-        assert!(cx.windows().is_empty());
-        cx.update(|cx| open_test_book(path, cx).unwrap());
-        assert_eq!(cx.windows().len(), 1);
-        assert!(cx.windows()[0] != handle.into());
-    }
-
-    #[gpui::test]
-    fn epub_windows_respect_case_sensitive_filesystems(cx: &mut TestAppContext) {
-        let dir = tempfile::tempdir().unwrap();
-        let lower = dir.path().join("book.epub");
-        let upper = dir.path().join("BOOK.EPUB");
-        fixture(&lower);
-        let case_sensitive = !upper.exists();
-        if case_sensitive {
-            std::fs::copy(&lower, &upper).unwrap();
-        }
-        cx.update(|cx| {
-            open_test_book(lower, cx).unwrap();
-            open_test_book(upper, cx).unwrap();
-        });
-        assert_eq!(cx.windows().len(), if case_sensitive { 2 } else { 1 });
-    }
-
-    fn svg_cover(reference: &str) -> String {
-        format!(
-            r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="100%" height="100%" viewBox="0 0 800 1224" preserveAspectRatio="xMidYMid meet"><image width="800" height="1224" xlink:href="{reference}"/></svg>"#
-        )
-    }
-
-    fn write_svg_cover_book(
-        path: &std::path::Path,
-        reference: &str,
-        images: &[(&str, &str, &[u8])],
-    ) {
-        super::super::tests::write_book_with_guide(
-            path,
-            "2.0",
-            "",
-            &[
-                (
-                    "front/cover.xhtml",
-                    &format!("<html><body>{}</body></html>", svg_cover(reference)),
-                ),
-                ("title.xhtml", "<html><body><p>Title page</p></body></html>"),
-                ("text.xhtml", "<html><body><p>Main text</p></body></html>"),
-            ],
-            images,
-            "<guide><reference type='cover' title='Cover' href='front/cover.xhtml'/></guide>",
-        );
-    }
-
-    fn assert_red_cover(asset: &ImageAsset) {
-        assert!((asset.width / asset.height - 800.0 / 1224.0).abs() < 0.001);
-        let dimensions = asset.image.size(0);
-        assert!(dimensions.width.0 <= 2048 && dimensions.height.0 <= 2048);
-        let pixels = asset.image.as_bytes(0).unwrap();
-        let offset =
-            ((dimensions.height.0 / 2 * dimensions.width.0 + dimensions.width.0 / 2) * 4) as usize;
-        let center = &pixels[offset..offset + 4];
-        // RenderImage stores BGRA. Checking color and opacity catches successful
-        // SVG decodes whose referenced raster image was silently discarded.
-        assert!(center[0] < 60 && center[1] < 60 && center[2] > 180);
-        assert_eq!(center[3], 255);
-    }
-
-    #[test]
-    fn svg_wrapped_jpeg_cover_renders_pixels_and_preserves_its_location() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("book.epub");
-        let mut jpeg = std::io::Cursor::new(Vec::new());
-        image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
-            200,
-            306,
-            image::Rgb([200, 40, 40]),
-        ))
-        .write_to(&mut jpeg, image::ImageFormat::Jpeg)
-        .unwrap();
-        write_svg_cover_book(
-            &path,
-            "../images/cover.jpg",
-            &[("images/cover.jpg", "image/jpeg", jpeg.get_ref())],
-        );
-        let cancel = AtomicBool::new(false);
-        let book = Book::open(&path, &cancel).unwrap();
-        assert_eq!(book.cover_href.as_deref(), Some("/book/front/cover.xhtml"));
-        assert_eq!(book.sections.len(), 3);
-        assert_eq!(book.sections[1].href, "/book/title.xhtml");
-        assert_eq!(
-            book.toc.iter().filter(|item| item.title == "Cover").count(),
-            1
-        );
-        let chapter = book
-            .chapter(book.cover_href.as_ref().unwrap(), &cancel)
-            .unwrap();
-        let [Block::Image { source, .. }] = chapter.blocks.as_slice() else {
-            panic!("Expected the inline SVG cover")
-        };
-        assert_red_cover(&decode_image(&book, source, &cancel).unwrap());
-        cancel.store(true, Ordering::Relaxed);
-        assert!(decode_image(&book, source, &cancel).is_err());
-    }
-
-    #[test]
-    fn svg_png_images_resolve_from_inline_and_standalone_document_locations() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("book.epub");
-        let png = super::super::tests::cover_png();
-        let standalone = svg_cover("../images/cover.png#image");
-        write_svg_cover_book(
-            &path,
-            "../images/cover.png",
-            &[
-                ("images/cover.png", "image/png", &png),
-                ("graphics/wrapper", "image/svg+xml", standalone.as_bytes()),
-            ],
-        );
-        let cancel = AtomicBool::new(false);
-        let book = Book::open(&path, &cancel).unwrap();
-        let chapter = book
-            .chapter(book.cover_href.as_ref().unwrap(), &cancel)
-            .unwrap();
-        let Block::Image { source, .. } = &chapter.blocks[0] else {
-            panic!()
-        };
-        assert_red_cover(&decode_image(&book, source, &cancel).unwrap());
-        assert_red_cover(
-            &decode_image(
-                &book,
-                &ImageSource::Resource("/book/graphics/wrapper#view".into()),
-                &cancel,
-            )
-            .unwrap(),
-        );
-        let data_url = format!(
-            "data:image/png,{}",
-            percent_encoding::percent_encode(&png, percent_encoding::NON_ALPHANUMERIC)
-        );
-        assert_red_cover(
-            &decode_image(
-                &book,
-                &ImageSource::Svg {
-                    bytes: svg_cover(&data_url).into_bytes(),
-                    base_href: "/book/front/cover.xhtml".into(),
-                },
-                &cancel,
-            )
-            .unwrap(),
-        );
-    }
-
-    #[test]
-    fn svg_images_fail_for_missing_corrupt_and_external_resources() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("book.epub");
-        let png = super::super::tests::cover_png();
-        let local_image = dir.path().join("local.png");
-        std::fs::write(&local_image, &png).unwrap();
-        let local_url = reqwest::Url::from_file_path(&local_image).unwrap();
-        // Keep a valid PNG header and truncate the pixel data, so the parser's
-        // format/dimension checks alone cannot diagnose the corruption.
-        write_svg_cover_book(
-            &path,
-            "missing.png",
-            &[("broken.png", "image/png", &png[..33])],
-        );
-        let cancel = AtomicBool::new(false);
-        let book = Book::open(&path, &cancel).unwrap();
-        for reference in [
-            "missing.png",
-            "../broken.png",
-            "https://example.com/cover.png",
-            local_url.as_str(),
-            local_image.to_str().unwrap(),
-        ] {
-            let source = ImageSource::Svg {
-                bytes: svg_cover(reference).into_bytes(),
-                base_href: "/book/front/cover.xhtml".into(),
-            };
-            assert!(
-                decode_image(&book, &source, &cancel).is_err(),
-                "{reference}"
-            );
-        }
-    }
-
-    #[test]
-    fn svg_images_use_manifest_types_and_allow_fragment_identifiers() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("book.epub");
-        super::super::tests::write_book(
-            &path,
-            "3.0",
-            "",
-            &[("c.xhtml", "<html><body><img src='diagram#view'/></body></html>")],
-            &[("diagram", "image/svg+xml", br#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20"><rect width="40" height="20"/></svg>"#)],
-        );
-        let cancel = AtomicBool::new(false);
-        let book = Book::open(&path, &cancel).unwrap();
-        let asset = decode_image(
-            &book,
-            &ImageSource::Resource("/book/diagram#view".into()),
-            &cancel,
-        )
-        .unwrap();
-        assert_eq!(asset.width / asset.height, 2.0);
-        assert!(
-            decode_image(
-                &book,
-                &ImageSource::Resource("/book/missing.png".into()),
-                &cancel
-            )
-            .is_err()
-        );
-    }
-
-    fn settle(reader: &gpui::Entity<Reader>, cx: &mut gpui::VisualTestContext) {
-        // The test platform has no native frame callback. Draw the successive
-        // frames used for incremental layout and transitions through empty sections.
-        for _ in 0..256 {
-            cx.run_until_parked();
-            let ready = reader.update(cx, |reader, _| {
-                reader.request.is_none()
-                    && reader.chapter_task.is_none()
-                    && reader.load_task.is_none()
-                    && reader.image_task.is_none()
-            });
-            if ready {
-                return;
-            }
-            cx.update(|window, app| {
-                window.refresh();
-                let _ = window.draw(app);
-            });
-        }
-        panic!("Reader did not finish navigation");
-    }
-
-    fn fixture(path: &std::path::Path) {
-        let first = format!(
-            "<html><body><p>{}</p><p id='finish'>Chapter end</p></body></html>",
-            "A readable sentence with café and 字. ".repeat(800)
-        );
-        let second = format!(
-            "<html><body><p>{}</p></body></html>",
-            "Second chapter text. ".repeat(200)
-        );
-        super::super::tests::write_book(
-            path,
-            "3.0",
-            "",
-            &[
-                ("first.xhtml", &first),
-                ("empty.xhtml", "<html><body/></html>"),
-                ("second.xhtml", &second),
-            ],
-            &[(
-                "notes.xhtml",
-                "application/xhtml+xml",
-                b"<html><body><p id='note'>A note</p></body></html>",
-            )],
-        );
-    }
-
-    fn finish_page_count(reader: &Entity<Reader>, cx: &mut gpui::VisualTestContext) -> usize {
-        for _ in 0..512 {
-            settle(reader, cx);
-            let total = reader.update(cx, |reader, _| {
-                assert!(reader.error.is_none(), "{:?}", reader.error);
-                reader
-                    .layouts
-                    .get(&reader.href)
-                    .filter(|layout| layout.complete)
-                    .map(|layout| layout.starts.len())
-            });
-            if let Some(total) = total {
-                return total;
-            }
-            cx.update(|window, app| {
-                window.refresh();
-                let _ = window.draw(app);
-            });
-        }
-        panic!("Chapter page count did not finish");
-    }
-
-    #[gpui::test]
-    fn toolbar_panels_toggle_on_full_clicks_and_keyboard_actions(cx: &mut TestAppContext) {
-        cx.update(state::initialize);
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("book.epub");
-        fixture(&path);
-        let (reader, visual) =
-            cx.add_window_view(|window, cx| Reader::new(path, "Panels".into(), window, cx));
-        settle(&reader, visual);
-        assert!(visual.debug_bounds("epub-back").is_none());
-        let panels = [
-            ("epub-chapters", "epub-chapter-popup"),
-            ("epub-settings", "epub-reading-settings"),
-            ("epub-find", "epub-search-panel"),
-            ("epub-bookmark", "epub-bookmark-panel"),
-        ];
-        for (index, (button, panel)) in panels.into_iter().enumerate() {
-            let position = visual.debug_bounds(button).unwrap().center();
-            visual.simulate_click(position, Modifiers::default());
-            reader.update(visual, |reader, _| {
-                assert!(
-                    [
-                        reader.chapters_open,
-                        reader.settings_open,
-                        reader.search_open,
-                        reader.bookmark_open
-                    ][index]
-                );
-            });
-            assert!(visual.debug_bounds(panel).is_some(), "{button} should open");
-            visual.simulate_mouse_down(position, MouseButton::Left, Modifiers::default());
-            assert!(
-                visual.debug_bounds(panel).is_some(),
-                "{button} must stay open on mouse down"
-            );
-            visual.simulate_mouse_up(position, MouseButton::Left, Modifiers::default());
-            reader.update(visual, |reader, _| {
-                assert!(
-                    !reader.chapters_open
-                        && !reader.settings_open
-                        && !reader.search_open
-                        && !reader.bookmark_open,
-                    "{button} state should close"
-                )
-            });
-        }
-        for (index, (button, _)) in panels.into_iter().enumerate() {
-            let position = visual.debug_bounds(button).unwrap().center();
-            visual.simulate_click(position, Modifiers::default());
-            reader.update(visual, |reader, _| {
-                let open = [
-                    reader.chapters_open,
-                    reader.settings_open,
-                    reader.search_open,
-                    reader.bookmark_open,
-                ];
-                assert!(open[index]);
-                assert_eq!(open.into_iter().filter(|open| *open).count(), 1);
-            });
-        }
-        let body = visual.debug_bounds("epub-body").unwrap();
-        visual.simulate_click(
-            body.top_right() + point(px(-16.0), px(16.0)),
-            Modifiers::default(),
-        );
-        reader.update(visual, |reader, _| assert!(!reader.bookmark_open));
-        // The same actions used by keyboard shortcuts must toggle both ways,
-        // including actions dispatched while an input owns focus.
-        for _ in 0..2 {
-            visual.dispatch_action(EpubContents);
-        }
-        for _ in 0..2 {
-            visual.dispatch_action(EpubSettings);
-        }
-        for _ in 0..2 {
-            visual.dispatch_action(EpubFind);
-        }
-        for _ in 0..2 {
-            visual.dispatch_action(EpubBookmark);
-        }
-        reader.update(visual, |reader, _| {
-            assert!(
-                !reader.chapters_open
-                    && !reader.settings_open
-                    && !reader.search_open
-                    && !reader.bookmark_open
-            );
-        });
-        let previous = visual.debug_bounds("epub-previous").unwrap();
-        let next = visual.debug_bounds("epub-next").unwrap();
-        let pages = visual.debug_bounds("epub-progress-pages").unwrap();
-        assert!(previous.right() < pages.left());
-        assert!(pages.right() < next.left());
-        assert_eq!(previous.center().y, pages.center().y);
-        assert_eq!(pages.center().y, next.center().y);
-    }
-
-    #[gpui::test]
-    fn reading_controls_fit_narrow_windows_and_keep_panel_triggers_working(
-        cx: &mut TestAppContext,
-    ) {
-        cx.update(state::initialize);
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("controls.epub");
-        fixture(&path);
-        let (reader, visual) =
-            cx.add_window_view(|window, cx| Reader::new(path, "Controls".into(), window, cx));
-        settle(&reader, visual);
-        for (width, height, light, fullscreen) in [
-            (900.0, 820.0, false, false),
-            (360.0, 240.0, true, false),
-            (360.0, 600.0, false, true),
-        ] {
-            reader.update(visual, |reader, cx| {
-                reader.preferences.light = light;
-                reader.fullscreen = fullscreen;
-                reader.controls_revealed = true;
-                cx.notify();
-            });
-            visual.simulate_resize(size(px(width), px(height)));
-            settle(&reader, visual);
-            let toolbar = visual.debug_bounds("epub-toolbar").unwrap();
-            let body = visual.debug_bounds("epub-body").unwrap();
-            assert!(body.size.height > px(0.0));
-            for id in [
-                "epub-previous",
-                "epub-next",
-                "epub-chapters",
-                "epub-settings",
-                "epub-find",
-                "epub-bookmark",
-                "epub-fullscreen",
-            ] {
-                let bounds = visual.debug_bounds(id).unwrap();
-                assert!(
-                    bounds.left() >= toolbar.left() && bounds.right() <= toolbar.right(),
-                    "{id}: {bounds:?} {toolbar:?}"
-                );
-                assert!(
-                    bounds.top() >= toolbar.top() && bounds.bottom() <= toolbar.bottom(),
-                    "{id}: {bounds:?} {toolbar:?}"
-                );
-                assert!(bounds.size.width >= px(32.0) && bounds.size.height >= px(32.0));
-            }
-            let position = visual.debug_bounds("epub-chapters").unwrap().center();
-            visual.simulate_click(position, Modifiers::default());
-            let close = visual.debug_bounds("epub-contents-close").unwrap().center();
-            visual.simulate_click(close, Modifiers::default());
-            reader.update(visual, |reader, _| assert!(!reader.chapters_open));
-            // The grouped tools must still prevent outside-click dismissal on
-            // mouse down, so a second click on the trigger closes the panel.
-            let position = visual.debug_bounds("epub-settings").unwrap().center();
-            visual.simulate_click(position, Modifiers::default());
-            visual.simulate_click(position, Modifiers::default());
-            reader.update(visual, |reader, _| assert!(!reader.settings_open));
-        }
-    }
-
-    #[gpui::test]
-    fn menus_share_insets_and_toolbar_keeps_tools_left_and_navigation_right(
-        cx: &mut TestAppContext,
-    ) {
-        cx.update(state::initialize);
-        cx.update(|cx| cx.bind_keys(crate::app::platform_key_bindings()));
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("menus.epub");
-        fixture(&path);
-        let (reader, visual) =
-            cx.add_window_view(|window, cx| Reader::new(path, "Menus".into(), window, cx));
-        settle(&reader, visual);
-        for (width, height, fullscreen) in [
-            (900.0, 820.0, false),
-            (360.0, 240.0, false),
-            (360.0, 600.0, true),
-        ] {
-            reader.update(visual, |reader, cx| {
-                reader.fullscreen = fullscreen;
-                reader.controls_revealed = true;
-                cx.notify();
-            });
-            visual.simulate_resize(size(px(width), px(height)));
-            settle(&reader, visual);
-            let toolbar = visual.debug_bounds("epub-toolbar").unwrap();
-            let contents = visual.debug_bounds("epub-chapters").unwrap();
-            let next = visual.debug_bounds("epub-next").unwrap();
-            assert_eq!(contents.left(), toolbar.left() + px(PANEL_INSET));
-            assert_eq!(
-                next.right(),
-                toolbar.right() - px(PANEL_INSET),
-                "tools={:?} navigation={:?} next={next:?}",
-                visual.debug_bounds("epub-reading-tools"),
-                visual.debug_bounds("epub-page-controls")
-            );
-            let ids = [
-                "epub-chapters",
-                "epub-settings",
-                "epub-find",
-                "epub-bookmark",
-                "epub-fullscreen",
-            ];
-            let mut previous = None;
-            for id in ids {
-                let bounds = visual.debug_bounds(id).unwrap();
-                if let Some(previous) = previous {
-                    let previous: Bounds<Pixels> = previous;
-                    assert!(bounds.top() > previous.top() || bounds.left() > previous.left());
-                }
-                previous = Some(bounds);
-            }
-            let fullscreen_bounds = visual.debug_bounds("epub-fullscreen").unwrap();
-            reader.update(visual, |reader, _| {
-                assert_eq!(reader.panel_trigger_bounds.len(), 4);
-                assert!(
-                    !reader
-                        .panel_trigger_bounds
-                        .iter()
-                        .any(|bounds| bounds.contains(&fullscreen_bounds.center()))
-                );
-            });
-            for (action, selector) in [
-                (Control::Chapters, "epub-chapter-popup"),
-                (Control::Settings, "epub-reading-settings"),
-                (Control::Find, "epub-search-panel"),
-                (Control::Bookmark, "epub-bookmark-panel"),
-            ] {
-                visual.update(|window, cx| {
-                    reader.update(cx, |reader, cx| reader.control(action, window, cx))
-                });
-                let panel = visual.debug_bounds(selector).unwrap();
-                let body = visual.debug_bounds("epub-body").unwrap();
-                assert_eq!(panel.left() - body.left(), px(PANEL_INSET));
-                assert_eq!(body.bottom() - panel.bottom(), px(PANEL_INSET));
-                assert!(panel.top() >= body.top() + px(PANEL_INSET) - px(0.01));
-                assert!(panel.right() <= body.right() - px(PANEL_INSET));
-                assert!(panel.size.width <= px(PANEL_WIDTH));
-                visual.dispatch_action(EpubDismiss);
-            }
-        }
-        visual.simulate_keystrokes("tab enter");
-        reader.update(visual, |reader, _| assert!(reader.chapters_open));
-    }
-
-    #[gpui::test]
-    fn completed_pagination_notifies_and_updates_the_rendered_label_without_input(
-        cx: &mut TestAppContext,
-    ) {
-        cx.update(state::initialize);
-        // Exercise completion in both the visible page and background warming.
-        for long in [false, true] {
-            let dir = tempfile::tempdir().unwrap();
-            let path = dir.path().join("total.epub");
-            if long {
-                fixture(&path);
-            } else {
-                super::super::tests::write_book(
-                    &path,
-                    "3.0",
-                    "",
-                    &[("c.xhtml", "<html><body><p>One page.</p></body></html>")],
-                    &[],
-                );
-            }
-            let (reader, visual) =
-                cx.add_window_view(|window, cx| Reader::new(path, "Total".into(), window, cx));
-            let expected_total = finish_page_count(&reader, visual);
-            assert_eq!(expected_total > 1, long);
-            let notifications = std::rc::Rc::new(std::cell::Cell::new(0));
-            let observed = notifications.clone();
-            visual.update(|_, cx| {
-                cx.observe(&reader, move |_, _| observed.set(observed.get() + 1))
-                    .detach();
-            });
-            reader.update(visual, |reader, cx| {
-                let layout = reader.layouts.get_mut(&reader.href).unwrap();
-                layout.complete = false;
-                // Keep the requested page boundary known. Discovering it can
-                // exceed the 4 ms budget and yield to a native frame callback,
-                // which the test platform does not provide. Background warming
-                // still has to discover the remaining boundaries and completion.
-                layout.starts.truncate(if long { 2 } else { 1 });
-                layout.pages.clear();
-                // The long chapter's second-page label has never been drawn,
-                // so stale debug bounds cannot satisfy the rendered-label check.
-                reader.request = Some(PageRequest::Index(if long { 1 } else { 0 }));
-                cx.notify(); // Start one normal frame; completion must schedule its own follow-up.
-            });
-            visual.run_until_parked();
-            assert!(
-                notifications.get() >= 2,
-                "completion must notify after prepaint"
-            );
-            let selector = Box::leak(
-                format!(
-                    "epub-page-label: Page {} of {expected_total}",
-                    if long { 2 } else { 1 }
-                )
-                .into_boxed_str(),
-            );
-            assert!(visual.debug_bounds(selector).is_some());
-            reader.update(visual, |reader, _| {
-                assert!(!reader.loading_visible && reader.loading_delay_task.is_none())
-            });
-            let count = notifications.get();
-            visual.run_until_parked();
-            assert_eq!(
-                notifications.get(),
-                count,
-                "completed pagination must become idle"
-            );
-        }
-    }
-
-    #[gpui::test]
-    fn loading_feedback_waits_for_200ms_and_spans_book_and_chapter_loading(
-        cx: &mut TestAppContext,
-    ) {
-        cx.update(state::initialize);
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("delayed.epub");
-        fixture(&path);
-        let (reader, visual) =
-            cx.add_window_view(|window, cx| Reader::new(path, "Loading".into(), window, cx));
-        settle(&reader, visual);
-        reader.update(visual, |reader, cx| {
-            reader.chapters.clear();
-            reader.current_page = None;
-            reader.request = None;
-            reader.load_task = Some(cx.spawn(async |_, _| futures::future::pending::<()>().await));
-            reader.sync_loading_feedback(cx);
-            cx.notify();
-        });
-        visual.run_until_parked();
-        visual
-            .background_executor
-            .advance_clock(Duration::from_millis(100));
-        reader.update(visual, |reader, cx| {
-            let generation = reader.loading_generation;
-            reader.load_task = None;
-            reader.chapter_task =
-                Some(cx.spawn(async |_, _| futures::future::pending::<()>().await));
-            reader.sync_loading_feedback(cx);
-            assert_eq!(reader.loading_generation, generation);
-            cx.notify();
-        });
-        visual
-            .background_executor
-            .advance_clock(Duration::from_millis(99));
-        visual.run_until_parked();
-        reader.update(visual, |reader, _| assert!(!reader.loading_visible));
-        assert!(visual.debug_bounds("epub-loading").is_none());
-        assert!(visual.debug_bounds("epub-loading-message").is_none());
-        visual
-            .background_executor
-            .advance_clock(Duration::from_millis(2));
-        visual.run_until_parked();
-        reader.update(visual, |reader, _| assert!(reader.loading_visible));
-        assert!(visual.debug_bounds("epub-loading").is_some());
-        assert!(visual.debug_bounds("epub-loading-message").is_some());
-        reader.update(visual, |reader, cx| {
-            reader.error = Some("Loading failed".into());
-            reader.sync_loading_feedback(cx);
-            assert!(!reader.loading_visible && reader.loading_delay_task.is_none());
-            cx.notify();
-        });
-        // Debug selectors can retain old bounds after nodes disappear; the
-        // presentation gate and cancellation state verify feedback removal.
-        reader.update(visual, |reader, _| assert!(!reader.page_pending()));
-    }
-
-    #[gpui::test]
-    fn quick_loads_cancel_feedback_and_successive_requests_get_a_fresh_delay(
-        cx: &mut TestAppContext,
-    ) {
-        cx.update(state::initialize);
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("quick.epub");
-        fixture(&path);
-        let (reader, visual) =
-            cx.add_window_view(|window, cx| Reader::new(path, "Quick".into(), window, cx));
-        settle(&reader, visual);
-        reader.update(visual, |reader, cx| {
-            reader.chapters.clear();
-            reader.current_page = None;
-            reader.request = Some(PageRequest::Index(0));
-            reader.sync_loading_feedback(cx);
-            cx.notify();
-        });
-        visual.run_until_parked();
-        visual
-            .background_executor
-            .advance_clock(Duration::from_millis(100));
-        let old_generation = reader.update(visual, |reader, cx| {
-            let generation = reader.loading_generation;
-            reader.request = None;
-            reader.sync_loading_feedback(cx);
-            assert!(!reader.loading_visible && reader.loading_delay_task.is_none());
-            reader.request = Some(PageRequest::Index(1));
-            reader.sync_loading_feedback(cx);
-            assert_ne!(reader.loading_generation, generation);
-            cx.notify();
-            generation
-        });
-        visual.run_until_parked();
-        visual
-            .background_executor
-            .advance_clock(Duration::from_millis(101));
-        visual.run_until_parked();
-        reader.update(visual, |reader, _| {
-            assert!(!reader.loading_visible);
-            assert_ne!(reader.loading_generation, old_generation);
-        });
-        visual
-            .background_executor
-            .advance_clock(Duration::from_millis(100));
-        visual.run_until_parked();
-        reader.update(visual, |reader, cx| {
-            assert!(reader.loading_visible);
-            reader.request = None;
-            reader.sync_loading_feedback(cx);
-            assert!(!reader.loading_visible && reader.loading_delay_task.is_none());
-            cx.notify();
-        });
-        visual
-            .background_executor
-            .advance_clock(Duration::from_secs(1));
-        visual.run_until_parked();
-        reader.update(visual, |reader, _| assert!(!reader.loading_visible));
-    }
-
-    #[gpui::test]
-    fn contents_bookmarks_precede_chapters_and_keep_navigation_and_deletion(
-        cx: &mut TestAppContext,
-    ) {
-        cx.update(state::initialize);
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("book.epub");
-        fixture(&path);
-        let (reader, visual) =
-            cx.add_window_view(|window, cx| Reader::new(path, "Bookmarks".into(), window, cx));
-        settle(&reader, visual);
-        reader.update(visual, |reader, cx| {
-            let mut location = reader.location();
-            location.href = "/book/second.xhtml".into();
-            location.point = ContentPoint::default();
-            state::set_bookmarks(
-                cx,
-                &reader.key,
-                vec![Bookmark {
-                    name: "Saved passage".into(),
-                    location,
-                }],
-            );
-        });
-        visual.dispatch_action(EpubContents);
-        let bookmark = visual.debug_bounds("epub-bookmark-row-0").unwrap();
-        let separator = visual.debug_bounds("epub-contents-separator").unwrap();
-        let chapter = visual.debug_bounds("epub-toc-0").unwrap();
-        assert!(bookmark.bottom() < separator.top());
-        assert!(separator.bottom() < chapter.top());
-        let popup = visual.debug_bounds("epub-chapter-popup").unwrap();
-        let body = visual.debug_bounds("epub-body").unwrap();
-        assert!(
-            popup.size.height < body.size.height - px(16.0),
-            "short contents should retain natural height"
-        );
-        visual.simulate_click(
-            bookmark.origin + point(px(20.0), px(10.0)),
-            Modifiers::default(),
-        );
-        settle(&reader, visual);
-        reader.update(visual, |reader, _| {
-            assert_eq!(reader.href, "/book/second.xhtml")
-        });
-        visual.dispatch_action(EpubContents);
-        let delete = visual
-            .debug_bounds("epub-delete-bookmark-0")
-            .unwrap()
-            .center();
-        visual.simulate_click(delete, Modifiers::default());
-        reader.update(visual, |reader, cx| {
-            assert!(
-                state::bookmarks(cx, &reader.key).is_empty(),
-                "delete should remove bookmark"
-            )
-        });
-        reader.update(visual, |reader, cx| {
-            assert!(reader.chapters_open);
-            assert!(state::bookmarks(cx, &reader.key).is_empty());
-            // GPUI keeps old debug selectors after removing nodes; inspect the
-            // actual scroll children to check that the heading and divider left.
-            assert_eq!(
-                reader.contents_scroll.children_count(),
-                reader.book.as_ref().unwrap().toc.len()
-            );
-        });
-    }
-
-    #[gpui::test]
-    fn long_contents_fill_the_reading_area_above_wrapped_and_fullscreen_toolbars(
-        cx: &mut TestAppContext,
-    ) {
-        cx.update(state::initialize);
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("book.epub");
-        let links = (0..80)
-            .map(|index| format!("<li><a href='c.xhtml#p{index}'>Chapter {index}</a></li>"))
-            .collect::<String>();
-        let nav = format!(
-            "<html xmlns:epub='http://www.idpf.org/2007/ops'><body><nav epub:type='toc'><ol>{links}</ol></nav></body></html>"
-        );
-        super::super::tests::write_book(
-            &path,
-            "3.0",
-            "",
-            &[("c.xhtml", "<html><body><p>Readable</p></body></html>")],
-            &[("nav.xhtml", "application/xhtml+xml", nav.as_bytes())],
-        );
-        let (reader, visual) =
-            cx.add_window_view(|window, cx| Reader::new(path, "Contents".into(), window, cx));
-        settle(&reader, visual);
-        reader.update(visual, |reader, cx| {
-            state::set_bookmarks(
-                cx,
-                &reader.key,
-                vec![Bookmark {
-                    name: "Saved".into(),
-                    location: reader.location(),
-                }],
-            );
-        });
-        visual.dispatch_action(EpubContents);
-        for (width, height, fullscreen) in [
-            (900.0, 820.0, false),
-            (360.0, 240.0, false),
-            (360.0, 600.0, false),
-            (900.0, 820.0, true),
-        ] {
-            reader.update(visual, |reader, cx| {
-                reader.fullscreen = fullscreen;
-                cx.notify();
-            });
-            visual.simulate_resize(size(px(width), px(height)));
-            settle(&reader, visual);
-            let popup = visual.debug_bounds("epub-chapter-popup").unwrap();
-            let body = visual.debug_bounds("epub-body").unwrap();
-            let toolbar = visual.debug_bounds("epub-toolbar").unwrap();
-            assert!(
-                popup.top() >= body.top() + px(PANEL_INSET - 1.0),
-                "{popup:?} {body:?}"
-            );
-            assert!(popup.bottom() <= toolbar.top() - px(PANEL_INSET - 1.0));
-            assert!(
-                (f32::from(popup.size.height) - f32::from(body.size.height) + PANEL_INSET * 2.0)
-                    .abs()
-                    < 1.0
-            );
-            if height == 820.0 {
-                assert!(popup.size.height > px(320.0));
-            }
-        }
-        // The bookmark heading, bookmark, and separator precede TOC index 79.
-        reader.update(visual, |reader, cx| {
-            reader.contents_cursor = 79;
-            reader.scroll_to_contents_cursor(cx);
-            cx.notify();
-        });
-        visual.run_until_parked();
-        visual.update(|window, app| {
-            window.refresh();
-            let _ = window.draw(app);
-        });
-        let chapter = visual.debug_bounds("epub-toc-79").unwrap();
-        let popup = visual.debug_bounds("epub-chapter-popup").unwrap();
-        // ScrollHandle includes the panel border in its viewport calculation.
-        assert!(
-            chapter.top() >= popup.top() && chapter.bottom() <= popup.bottom() + px(1.0),
-            "{chapter:?} {popup:?}"
-        );
-    }
-
-    #[gpui::test]
-    fn chapter_totals_finish_without_turning_and_recalculate_after_reflow(cx: &mut TestAppContext) {
-        cx.update(state::initialize);
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("book.epub");
-        fixture(&path);
-        let (reader, visual) =
-            cx.add_window_view(|window, cx| Reader::new(path, "Page counts".into(), window, cx));
-        settle(&reader, visual);
-        let selection = (
-            ContentPoint::default(),
-            ContentPoint {
-                block: 0,
-                offset: 8,
-            },
-        );
-        reader.update(visual, |reader, _| reader.selection = Some(selection));
-        let total = finish_page_count(&reader, visual);
-        assert!(total > 2);
-        reader.update(visual, |reader, _| {
-            assert_eq!(reader.page_index, 0);
-            assert_eq!(reader.anchor, ContentPoint::default());
-            assert_eq!(reader.selection, Some(selection));
-            assert_eq!(reader.page_label(), format!("Page 1 of {total}"));
-            assert!(reader.layouts[&reader.href].pages.len() <= PAGE_CACHE_SIZE);
-        });
-        visual.simulate_resize(size(px(500.0), px(400.0)));
-        let resized_total = finish_page_count(&reader, visual);
-        assert!(resized_total > total);
-        visual.update(|window, cx| {
-            reader.update(cx, |reader, cx| reader.control(Control::Larger, window, cx))
-        });
-        let larger_total = finish_page_count(&reader, visual);
-        assert!(larger_total > resized_total);
-        // Restart counting and navigate while the layout is incomplete.
-        reader.update(visual, |reader, cx| {
-            let layout = reader.layouts.get_mut(&reader.href).unwrap();
-            layout.starts.truncate(1);
-            layout.complete = false;
-            layout.pages.clear();
-            assert_eq!(reader.page_label(), "Page 1 of …");
-            reader.turn(1, cx);
-        });
-        assert_eq!(finish_page_count(&reader, visual), larger_total);
-        reader.update(visual, |reader, _| {
-            assert_eq!(reader.page_index, 1);
-            assert_eq!(reader.page_label(), format!("Page 2 of {larger_total}"));
-            assert!(reader.layouts[&reader.href].pages.len() <= PAGE_CACHE_SIZE);
-        });
-    }
-
-    #[gpui::test]
-    fn counting_resolves_images_beyond_the_reading_page(cx: &mut TestAppContext) {
-        cx.update(state::initialize);
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("book.epub");
-        let text = format!(
-            "<html><body><p>{}</p><img src='tall.png'/><p>After image</p></body></html>",
-            "A readable sentence. ".repeat(800)
-        );
-        let mut png = std::io::Cursor::new(Vec::new());
-        image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
-            80,
-            800,
-            image::Rgb([40, 80, 120]),
-        ))
-        .write_to(&mut png, image::ImageFormat::Png)
-        .unwrap();
-        super::super::tests::write_book(
-            &path,
-            "3.0",
-            "",
-            &[("c.xhtml", &text)],
-            &[("tall.png", "image/png", png.get_ref())],
-        );
-        let (reader, visual) =
-            cx.add_window_view(|window, cx| Reader::new(path, "Images".into(), window, cx));
-        let total = finish_page_count(&reader, visual);
-        assert!(total > 2);
-        reader.update(visual, |reader, _| {
-            assert_eq!(reader.page_index, 0);
-            assert_eq!(reader.anchor, ContentPoint::default());
-            let chapter = &reader.chapters[&reader.href];
-            let image = chapter
-                .blocks
-                .iter()
-                .position(|block| matches!(block, Block::Image { .. }))
-                .unwrap();
-            let slot = &reader.images[&reader.href][&image];
-            assert_eq!(slot.width, 80.0);
-            assert_eq!(slot.height, 800.0);
-            assert!(!slot.failed);
-        });
-    }
-
-    #[gpui::test]
-    fn empty_edge_sections_do_not_add_blank_pages(cx: &mut TestAppContext) {
-        cx.update(state::initialize);
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("book.epub");
-        super::super::tests::write_book(
-            &path,
-            "3.0",
-            "",
-            &[
-                ("first.xhtml", "<html><body/></html>"),
-                (
-                    "c.xhtml",
-                    "<html><body><p>The only readable page.</p></body></html>",
-                ),
-                ("last.xhtml", "<html><body/></html>"),
-            ],
-            &[],
-        );
-        let (reader, cx) =
-            cx.add_window_view(|window, cx| Reader::new(path, "fixture".into(), window, cx));
-        settle(&reader, cx);
-        let location = reader.update(cx, |reader, _| {
-            assert_eq!(reader.href, "/book/c.xhtml");
-            reader.selection = Some((
-                ContentPoint::default(),
-                ContentPoint {
-                    block: 0,
-                    offset: 3,
-                },
-            ));
-            reader.anchor
-        });
-        cx.dispatch_action(EpubPrevious);
-        settle(&reader, cx);
-        cx.dispatch_action(EpubNext);
-        settle(&reader, cx);
-        reader.update(cx, |reader, _| {
-            assert_eq!(reader.href, "/book/c.xhtml");
-            assert_eq!(reader.anchor, location);
-            assert!(reader.selection.is_some());
-        });
-        cx.dispatch_action(EpubEnd);
-        settle(&reader, cx);
-        reader.update(cx, |reader, _| assert_eq!(reader.href, "/book/c.xhtml"));
-        cx.dispatch_action(EpubBeginning);
-        settle(&reader, cx);
-        reader.update(cx, |reader, _| assert_eq!(reader.href, "/book/c.xhtml"));
-    }
-
-    #[gpui::test]
-    fn window_wheel_paging_clamps_boundaries_and_skips_empty_sections(cx: &mut TestAppContext) {
-        cx.update(state::initialize);
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("book.epub");
-        fixture(&path);
-        let (reader, cx) =
-            cx.add_window_view(|window, cx| Reader::new(path, "fixture".into(), window, cx));
-        // Incremental navigation may need successive frames, which the test
-        // platform does not schedule through run_until_parked alone.
-        settle(&reader, cx);
-        assert_eq!(
-            cx.window_title().as_deref(),
-            Some("Reader fixture — Explorer")
-        );
-        let body = cx.debug_bounds("epub-body").unwrap();
-        let start = reader.update(cx, |reader, _| {
-            assert!(reader.error.is_none(), "{:?}", reader.error);
-            reader.anchor
-        });
-        cx.simulate_event(ScrollWheelEvent {
-            position: body.center(),
-            delta: ScrollDelta::Lines(point(0.0, -ordinary_lines_per_notch())),
-            ..Default::default()
-        });
-        settle(&reader, cx);
-        reader.update(cx, |reader, _| {
-            assert_eq!(reader.page_index, 1);
-            assert!(reader.anchor > start);
-        });
-        reader.update(cx, |reader, cx| {
-            reader.chapters_open = true;
-            cx.notify();
-        });
-        cx.run_until_parked();
-        cx.update(|window, app| {
-            window.refresh();
-            let _ = window.draw(app);
-        });
-        let popup = cx.debug_bounds("epub-chapter-popup").unwrap();
-        cx.simulate_event(ScrollWheelEvent {
-            position: popup.center(),
-            delta: ScrollDelta::Lines(point(0.0, -ordinary_lines_per_notch())),
-            ..Default::default()
-        });
-        settle(&reader, cx);
-        reader.update(cx, |reader, _| assert_eq!(reader.page_index, 1));
-        cx.simulate_event(ScrollWheelEvent {
-            position: body.origin + point(body.size.width - px(20.0), px(20.0)),
-            delta: ScrollDelta::Lines(point(0.0, -ordinary_lines_per_notch())),
-            ..Default::default()
-        });
-        settle(&reader, cx);
-        reader.update(cx, |reader, cx| {
-            assert_eq!(reader.page_index, 2);
-            reader.chapters_open = false;
-            cx.notify();
-        });
-        cx.dispatch_action(EpubBeginning);
-        settle(&reader, cx);
-        reader.update(cx, |reader, _| {
-            assert_eq!(reader.page_index, 0);
-            reader.selection = Some((
-                ContentPoint::default(),
-                ContentPoint {
-                    block: 0,
-                    offset: 4,
-                },
-            ));
-        });
-        cx.dispatch_action(EpubPrevious);
-        settle(&reader, cx);
-        reader.update(cx, |reader, _| {
-            assert_eq!(reader.anchor, start);
-            assert!(reader.selection.is_some(), "boundary must do nothing");
-        });
-        cx.dispatch_action(EpubEnd);
-        settle(&reader, cx);
-        let last = reader.update(cx, |reader, _| {
-            assert_eq!(reader.href, "/book/second.xhtml");
-            let page = reader.current_page.as_ref().unwrap();
-            assert_eq!(page.end.block, reader.chapters[&reader.href].blocks.len());
-            reader.anchor
-        });
-        cx.dispatch_action(EpubNext);
-        settle(&reader, cx);
-        reader.update(cx, |reader, _| assert_eq!(reader.anchor, last));
-        reader.update(cx, |reader, cx| {
-            reader.open_section("/book/second.xhtml".into(), PageRequest::Index(0), None, cx)
-        });
-        settle(&reader, cx);
-        reader.update(cx, |reader, cx| reader.turn(-3, cx));
-        settle(&reader, cx);
-        reader.update(cx, |reader, _| {
-            assert_eq!(reader.href, "/book/first.xhtml");
-            let count = reader.layouts[&reader.href].starts.len();
-            assert_eq!(reader.page_index, count - 3);
-        });
-    }
-
-    #[gpui::test]
-    fn links_reflow_themes_and_cached_page_turns_preserve_locations(cx: &mut TestAppContext) {
-        cx.update(state::initialize);
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("book.epub");
-        fixture(&path);
-        let (reader, cx) =
-            cx.add_window_view(|window, cx| Reader::new(path, "fixture".into(), window, cx));
-        // Incremental pagination can span native frames, which the test platform
-        // does not schedule. Finish each operation before inspecting its page.
-        settle(&reader, cx);
-        cx.dispatch_action(EpubNext);
-        settle(&reader, cx);
-        let location = reader.update(cx, |reader, _| Location {
-            href: reader.href.clone(),
-            point: reader.anchor,
-            ..Location::default()
-        });
-        reader.update(cx, |reader, cx| {
-            reader.follow_link("/book/notes.xhtml#note".into(), cx)
-        });
-        settle(&reader, cx);
-        reader.update(cx, |reader, _| assert_eq!(reader.href, "/book/notes.xhtml"));
-        cx.dispatch_action(EpubBack);
-        settle(&reader, cx);
-        reader.update(cx, |reader, _| {
-            assert_eq!(reader.href, location.href);
-            assert_eq!(reader.anchor, location.point);
-        });
-        reader.update(cx, |reader, cx| reader.change_font(2, cx));
-        settle(&reader, cx);
-        reader.update(cx, |reader, _| assert_eq!(reader.anchor, location.point));
-        cx.simulate_resize(size(px(480.0), px(400.0)));
-        settle(&reader, cx);
-        reader.update(cx, |reader, _| assert_eq!(reader.anchor, location.point));
-        cx.simulate_resize(size(px(1200.0), px(900.0)));
-        settle(&reader, cx);
-        reader.update(cx, |reader, _| assert_eq!(reader.anchor, location.point));
-        let old_page = reader.update(cx, |reader, cx| {
-            assert!(reader.error.is_none(), "{:?}", reader.error);
-            assert!(reader.request.is_none());
-            let page = reader.current_page.clone().unwrap();
-            let layout = &reader.layouts[&reader.href];
-            assert_eq!(layout.preferences, reader.preferences);
-            assert_eq!(layout.starts[reader.page_index], page.start);
-            reader.toggle_theme(cx);
-            page
-        });
-        settle(&reader, cx);
-        reader.update(cx, |reader, _| {
-            assert_eq!(reader.current_page.as_ref().unwrap().start, old_page.start);
-            assert_eq!(reader.current_page.as_ref().unwrap().end, old_page.end);
-        });
-        // A page turn must work after the archive is removed: no file read or
-        // chapter parse is needed for cached content.
-        std::fs::remove_file(dir.path().join("book.epub")).unwrap_or(());
-        cx.dispatch_action(EpubNext);
-        settle(&reader, cx);
-        reader.update(cx, |reader, _| {
-            assert!(reader.error.is_none());
-            assert_eq!(reader.current_page.as_ref().unwrap().start, old_page.end);
-        });
-    }
-
-    #[gpui::test]
-    fn reopening_and_multiple_windows_share_saved_positions_and_preferences(
-        cx: &mut TestAppContext,
-    ) {
-        cx.update(state::initialize);
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("book.epub");
-        fixture(&path);
-        let other_path = dir.path().join("other.epub");
-        super::super::tests::write_book(
-            &other_path,
-            "3.0",
-            "",
-            &[(
-                "other.xhtml",
-                "<html><body><p>A different book.</p></body></html>",
-            )],
-            &[],
-        );
-        let location = {
-            let (reader, visual_cx) = cx.add_window_view(|window, cx| {
-                Reader::new(path.clone(), "fixture".into(), window, cx)
-            });
-            visual_cx.dispatch_action(EpubNext);
-            settle(&reader, visual_cx);
-            reader.update(visual_cx, |reader, cx| {
-                reader.change_font(2, cx);
-                reader.toggle_theme(cx);
-            });
-            settle(&reader, visual_cx);
-            let location = reader.update(visual_cx, |reader, _| Location {
-                href: reader.href.clone(),
-                point: reader.anchor,
-                ..Location::default()
-            });
-            visual_cx.update(|window, _| window.remove_window());
-            location
-        };
-        {
-            let (reader, visual_cx) = cx
-                .add_window_view(|window, cx| Reader::new(other_path, "other".into(), window, cx));
-            settle(&reader, visual_cx);
-            reader.update(visual_cx, |reader, _| {
-                assert_eq!(reader.anchor, ContentPoint::default());
-                assert_eq!(reader.preferences.font_size, 22);
-                assert!(reader.preferences.light);
-            });
-            visual_cx.dispatch_action(EpubEnd);
-            settle(&reader, visual_cx);
-        }
-        let (reader, visual_cx) =
-            cx.add_window_view(|window, cx| Reader::new(path, "reopened".into(), window, cx));
-        visual_cx.simulate_resize(size(px(480.0), px(400.0)));
-        settle(&reader, visual_cx);
-        reader.update(visual_cx, |reader, _| {
-            assert_eq!(reader.href, location.href);
-            assert_eq!(reader.anchor, location.point);
-            assert_eq!(reader.preferences.font_size, 22);
-            assert!(reader.preferences.light);
-        });
-    }
-
-    #[gpui::test]
-    fn dragging_selects_visible_text_and_copy_uses_the_clipboard(cx: &mut TestAppContext) {
-        cx.update(state::initialize);
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("book.epub");
-        fixture(&path);
-        let (reader, cx) =
-            cx.add_window_view(|window, cx| Reader::new(path, "fixture".into(), window, cx));
-        let bounds = cx.debug_bounds("epub-body").unwrap();
-        let geometry = PageGeometry::with_width(
-            f32::from(bounds.size.width),
-            f32::from(bounds.size.height),
-            900.0,
-        );
-        let (a, b) = reader.update(cx, |reader, _| {
-            let PageItem::Text { line, x, y, .. } = &reader.current_page.as_ref().unwrap().items[0]
-            else {
-                panic!()
-            };
-            let origin =
-                bounds.origin + point(px(geometry.margin_x + x), px(geometry.margin_y + y + 8.0));
-            (origin, origin + point(line.x_for_index(10), px(0.0)))
-        });
-        cx.simulate_mouse_down(a, MouseButton::Left, Modifiers::default());
-        cx.simulate_mouse_move(b, MouseButton::Left, Modifiers::default());
-        cx.simulate_mouse_up(b, MouseButton::Left, Modifiers::default());
-        cx.dispatch_action(EpubCopy);
-        cx.run_until_parked();
-        assert_eq!(
-            cx.read_from_clipboard().unwrap().text().as_deref(),
-            Some("A readable")
-        );
-        cx.dispatch_action(EpubNext);
-        cx.run_until_parked();
-        reader.update(cx, |reader, _| assert!(reader.selection.is_none()));
-    }
-
-    #[gpui::test]
-    fn cover_pages_fit_navigate_and_resume_without_skipping_front_matter(cx: &mut TestAppContext) {
-        cx.update(state::initialize);
-        let dir = tempfile::tempdir().unwrap();
-        for (name, mime, bytes) in [
-            (
-                "cover.svg",
-                "image/svg+xml",
-                super::super::tests::COVER_SVG.to_vec(),
-            ),
-            ("cover.png", "image/png", super::super::tests::cover_png()),
-        ] {
-            let path = dir.path().join(format!("{name}.epub"));
-            super::super::tests::write_book(
-                &path,
-                "3.0",
-                "",
-                &[
-                    ("title.xhtml", "<html><body><p>Title page</p></body></html>"),
-                    ("text.xhtml", "<html><body><p>Main text</p></body></html>"),
-                ],
-                &[(name, mime, &bytes)],
-            );
-            {
-                let (reader, visual_cx) = cx.add_window_view(|window, cx| {
-                    Reader::new(path.clone(), "cover".into(), window, cx)
-                });
-                visual_cx.simulate_resize(size(px(1600.0), px(900.0)));
-                settle(&reader, visual_cx);
-                let body = visual_cx.debug_bounds("epub-body").unwrap();
-                let geometry =
-                    PageGeometry::new(f32::from(body.size.width), f32::from(body.size.height));
-                reader.update(visual_cx, |reader, _| {
-                    assert_eq!(reader.href, "explorer:epub-cover");
-                    assert!(reader.at_boundary(false));
-                    assert!(!reader.at_boundary(true));
-                    let PageItem::Image {
-                        x,
-                        y,
-                        width,
-                        height,
-                        asset,
-                        ..
-                    } = &reader.current_page.as_ref().unwrap().items[0]
-                    else {
-                        panic!()
-                    };
-                    assert!(asset.is_some());
-                    assert!((*width / *height - 2.0 / 3.0).abs() < 0.001);
-                    assert_eq!(*width, 400.0);
-                    assert_eq!(*height, 600.0);
-                    assert_eq!(*x, (geometry.width - width) * 0.5);
-                    assert_eq!(*y, (geometry.height - height) * 0.5);
-                });
-                visual_cx.update(|window, _| window.remove_window());
-            }
-            {
-                let (reader, visual_cx) = cx.add_window_view(|window, cx| {
-                    Reader::new(path.clone(), "reopened".into(), window, cx)
-                });
-                settle(&reader, visual_cx);
-                reader.update(visual_cx, |reader, _| {
-                    assert_eq!(reader.href, "explorer:epub-cover")
-                });
-                let body = visual_cx.debug_bounds("epub-body").unwrap();
-                visual_cx.simulate_event(ScrollWheelEvent {
-                    position: body.center(),
-                    delta: ScrollDelta::Lines(point(0.0, -ordinary_lines_per_notch())),
-                    ..Default::default()
-                });
-                settle(&reader, visual_cx);
-                reader.update(visual_cx, |reader, _| {
-                    assert_eq!(reader.href, "/book/title.xhtml")
-                });
-                visual_cx.dispatch_action(EpubPrevious);
-                settle(&reader, visual_cx);
-                reader.update(visual_cx, |reader, _| {
-                    assert_eq!(reader.href, "explorer:epub-cover")
-                });
-                visual_cx.dispatch_action(EpubNext);
-                settle(&reader, visual_cx);
-                visual_cx.dispatch_action(EpubNext);
-                settle(&reader, visual_cx);
-                reader.update(visual_cx, |reader, _| {
-                    assert_eq!(reader.href, "/book/text.xhtml")
-                });
-                visual_cx.dispatch_action(EpubBeginning);
-                settle(&reader, visual_cx);
-                reader.update(visual_cx, |reader, _| {
-                    assert_eq!(reader.href, "explorer:epub-cover")
-                });
-                visual_cx.dispatch_action(EpubEnd);
-                settle(&reader, visual_cx);
-                reader.update(visual_cx, |reader, cx| {
-                    assert_eq!(reader.href, "/book/text.xhtml");
-                    let href = reader.book.as_ref().unwrap().toc[0].target.clone().unwrap();
-                    reader.follow_link(href, cx);
-                });
-                settle(&reader, visual_cx);
-                reader.update(visual_cx, |reader, _| {
-                    assert_eq!(reader.href, "explorer:epub-cover")
-                });
-                visual_cx.dispatch_action(EpubBack);
-                settle(&reader, visual_cx);
-                reader.update(visual_cx, |reader, _| {
-                    assert_eq!(reader.href, "/book/text.xhtml")
-                });
-                visual_cx.update(|window, _| window.remove_window());
-            }
-            let (reader, visual_cx) =
-                cx.add_window_view(|window, cx| Reader::new(path, "resumed".into(), window, cx));
-            settle(&reader, visual_cx);
-            reader.update(visual_cx, |reader, _| {
-                assert_eq!(reader.href, "/book/text.xhtml")
-            });
-            visual_cx.update(|window, _| window.remove_window());
-        }
-    }
-
-    #[gpui::test]
-    fn svg_wrapped_covers_fit_resize_navigate_and_resume(cx: &mut TestAppContext) {
-        cx.update(state::initialize);
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("book.epub");
-        let png = super::super::tests::cover_png();
-        write_svg_cover_book(
-            &path,
-            "../images/cover.png",
-            &[("images/cover.png", "image/png", &png)],
-        );
-        let (reader, visual_cx) = cx.add_window_view(|window, cx| {
-            Reader::new(path.clone(), "SVG cover".into(), window, cx)
-        });
-        for dimensions in [size(px(1600.0), px(900.0)), size(px(480.0), px(400.0))] {
-            visual_cx.simulate_resize(dimensions);
-            settle(&reader, visual_cx);
-            let body = visual_cx.debug_bounds("epub-body").unwrap();
-            let geometry =
-                PageGeometry::new(f32::from(body.size.width), f32::from(body.size.height));
-            reader.update(visual_cx, |reader, _| {
-                assert_eq!(reader.href, "/book/front/cover.xhtml");
-                let PageItem::Image {
-                    width,
-                    height,
-                    asset,
-                    ..
-                } = &reader.current_page.as_ref().unwrap().items[0]
-                else {
-                    panic!()
-                };
-                assert!(
-                    *width <= geometry.width && *height <= geometry.height,
-                    "image {width}x{height}, geometry {geometry:?}, cached {:?}",
-                    reader
-                        .layouts
-                        .get(&reader.href)
-                        .map(|layout| layout.geometry)
-                );
-                assert!((*width / *height - 800.0 / 1224.0).abs() < 0.001);
-                assert_red_cover(asset.as_ref().unwrap());
-            });
-        }
-        visual_cx.dispatch_action(EpubNext);
-        settle(&reader, visual_cx);
-        reader.update(visual_cx, |reader, _| {
-            assert_eq!(reader.href, "/book/title.xhtml")
-        });
-        visual_cx.dispatch_action(EpubPrevious);
-        settle(&reader, visual_cx);
-        reader.update(visual_cx, |reader, _| {
-            assert_eq!(reader.href, "/book/front/cover.xhtml")
-        });
-        visual_cx.dispatch_action(EpubNext);
-        settle(&reader, visual_cx);
-        visual_cx.update(|window, _| window.remove_window());
-        let (reader, visual_cx) = cx.add_window_view(|window, cx| {
-            Reader::new(path, "Resumed SVG cover".into(), window, cx)
-        });
-        settle(&reader, visual_cx);
-        reader.update(visual_cx, |reader, _| {
-            assert_eq!(reader.href, "/book/title.xhtml")
-        });
-        visual_cx.dispatch_action(EpubBeginning);
-        settle(&reader, visual_cx);
-        reader.update(visual_cx, |reader, _| {
-            assert_eq!(reader.href, "/book/front/cover.xhtml")
-        });
-        visual_cx.update(|window, _| window.remove_window());
-    }
-
-    #[gpui::test]
-    fn broken_cover_images_fall_through_to_text_and_home_stays_usable(cx: &mut TestAppContext) {
-        cx.update(state::initialize);
-        let dir = tempfile::tempdir().unwrap();
-        let missing = svg_cover("missing.png");
-        let corrupt = svg_cover("broken.png");
-        let png = super::super::tests::cover_png();
-        for (name, mime, bytes) in [
-            ("cover.png", "image/png", b"broken image".as_slice()),
-            ("cover.svg", "image/svg+xml", b"broken image".as_slice()),
-            ("cover.svg", "image/svg+xml", missing.as_bytes()),
-            ("cover.svg", "image/svg+xml", corrupt.as_bytes()),
-        ] {
-            let path = dir.path().join(format!("{name}.epub"));
-            super::super::tests::write_book(
-                &path,
-                "3.0",
-                "",
-                &[("text.xhtml", "<html><body><p>Main text</p></body></html>")],
-                &[(name, mime, bytes), ("broken.png", "image/png", &png[..33])],
-            );
-            let (reader, visual_cx) = cx
-                .add_window_view(|window, cx| Reader::new(path, "broken cover".into(), window, cx));
-            settle(&reader, visual_cx);
-            reader.update(visual_cx, |reader, _| {
-                assert_eq!(reader.href, "/book/text.xhtml");
-                assert!(reader.error.is_none());
-                assert!(reader.at_boundary(false));
-            });
-            visual_cx.dispatch_action(EpubBeginning);
-            settle(&reader, visual_cx);
-            reader.update(visual_cx, |reader, cx| {
-                assert_eq!(reader.href, "/book/text.xhtml");
-                reader.follow_link("explorer:epub-cover".into(), cx);
-            });
-            settle(&reader, visual_cx);
-            reader.update(visual_cx, |reader, _| {
-                assert_eq!(reader.href, "/book/text.xhtml");
-                assert!(reader.error.is_none());
-            });
-            visual_cx.update(|window, _| window.remove_window());
-        }
-    }
-
-    #[gpui::test]
-    fn justified_selection_and_links_follow_expanded_glyph_positions(cx: &mut TestAppContext) {
-        cx.update(state::initialize);
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("book.epub");
-        let prose = format!(
-            "<html><body><p>café <b>bold</b> <a href='notes.xhtml#note'>linked words</a> {}</p></body></html>",
-            "More readable prose. ".repeat(100)
-        );
-        super::super::tests::write_book(
-            &path,
-            "3.0",
-            "",
-            &[("text.xhtml", &prose)],
-            &[(
-                "notes.xhtml",
-                "application/xhtml+xml",
-                b"<html><body><p id='note'>A note</p></body></html>",
-            )],
-        );
-        let (reader, visual_cx) =
-            cx.add_window_view(|window, cx| Reader::new(path, "justified".into(), window, cx));
-        visual_cx.simulate_resize(size(px(1600.0), px(900.0)));
-        settle(&reader, visual_cx);
-        let bounds = visual_cx.debug_bounds("epub-body").unwrap();
-        let geometry = PageGeometry::with_width(
-            f32::from(bounds.size.width),
-            f32::from(bounds.size.height),
-            900.0,
-        );
-        let (a, b, link) = reader.update(visual_cx, |reader, _| {
-            let page = reader.current_page.as_ref().unwrap();
-            let PageItem::Text { line, x, y, .. } = &page.items[0] else {
-                panic!()
-            };
-            assert_eq!(line.width, px(900.0));
-            let origin =
-                bounds.origin + point(px(geometry.margin_x + x), px(geometry.margin_y + y + 8.0));
-            let end = "café bold linked words".len();
-            let link = origin + point(line.x_for_index("café bold ".len()) + px(1.0), px(0.0));
-            assert_eq!(
-                link_at(
-                    page,
-                    &reader.chapters[&reader.href],
-                    link - bounds.origin - point(px(geometry.margin_x), px(geometry.margin_y))
-                ),
-                Some("/book/notes.xhtml#note".into())
-            );
-            (origin, origin + point(line.x_for_index(end), px(0.0)), link)
-        });
-        visual_cx.simulate_mouse_down(a, MouseButton::Left, Modifiers::default());
-        visual_cx.simulate_mouse_move(b, MouseButton::Left, Modifiers::default());
-        visual_cx.simulate_mouse_up(b, MouseButton::Left, Modifiers::default());
-        visual_cx.dispatch_action(EpubCopy);
-        visual_cx.run_until_parked();
-        assert_eq!(
-            visual_cx.read_from_clipboard().unwrap().text().as_deref(),
-            Some("café bold linked words")
-        );
-        visual_cx.simulate_click(link, Modifiers::default());
-        settle(&reader, visual_cx);
-        reader.update(visual_cx, |reader, _| {
-            assert_eq!(reader.href, "/book/notes.xhtml")
-        });
-    }
-
-    #[gpui::test]
-    fn settings_and_keyboard_contents_preserve_reading_positions(cx: &mut TestAppContext) {
-        cx.update(state::initialize);
-        cx.update(|cx| cx.bind_keys(crate::app::platform_key_bindings()));
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("book.epub");
-        fixture(&path);
-        let (reader, visual) =
-            cx.add_window_view(|window, cx| Reader::new(path, "Settings".into(), window, cx));
-        settle(&reader, visual);
-        visual.dispatch_action(EpubNext);
-        settle(&reader, visual);
-        let original = reader.update(visual, |reader, _| reader.anchor);
-        visual.update(|window, cx| {
-            reader.update(cx, |reader, cx| {
-                reader.control(Control::Sans, window, cx);
-                reader.control(Control::Spacing(2), window, cx);
-                reader.control(Control::Width(-200), window, cx);
-                reader.control(Control::Alignment, window, cx);
-            })
-        });
-        settle(&reader, visual);
-        reader.update(visual, |reader, _| {
-            assert_eq!(reader.anchor, original);
-            assert!(!reader.preferences.sans);
-            assert_eq!(reader.preferences.line_spacing, 18);
-            assert_eq!(reader.preferences.reading_width, 700);
-            assert!(!reader.preferences.justify);
-        });
-        visual.dispatch_action(EpubContents);
-        visual.run_until_parked();
-        assert!(visual.debug_bounds("epub-chapter-popup").is_some());
-        visual.simulate_keystrokes("down enter");
-        settle(&reader, visual);
-        reader.update(visual, |reader, _| {
-            assert!(!reader.chapters_open);
-            assert!(!reader.history.is_empty());
-        });
-        visual.dispatch_action(EpubBack);
-        settle(&reader, visual);
-        reader.update(visual, |reader, _| assert_eq!(reader.anchor, original));
-        visual.dispatch_action(EpubSettings);
-        visual.simulate_resize(size(px(360.0), px(240.0)));
-        settle(&reader, visual);
-        let popup = visual.debug_bounds("epub-reading-settings").unwrap();
-        assert!(popup.top() >= px(0.0));
-        assert!(popup.left() >= px(0.0));
-        assert!(popup.right() <= px(360.0));
-        visual.dispatch_action(EpubDismiss);
-        reader.update(visual, |reader, _| assert!(!reader.settings_open));
-    }
-
-    #[gpui::test]
-    fn native_search_input_results_and_return_keep_the_original_passage(cx: &mut TestAppContext) {
-        cx.update(state::initialize);
-        cx.update(|cx| cx.bind_keys(crate::app::platform_key_bindings()));
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("search.epub");
-        super::super::tests::write_book(
-            &path,
-            "3.0",
-            "",
-            &[
-                (
-                    "a.xhtml",
-                    "<html><body><p>Original passage.</p></body></html>",
-                ),
-                (
-                    "b.xhtml",
-                    "<html><body><p>A café in a different chapter.</p></body></html>",
-                ),
-            ],
-            &[],
-        );
-        let (reader, visual) =
-            cx.add_window_view(|window, cx| Reader::new(path, "Search".into(), window, cx));
-        settle(&reader, visual);
-        visual.run_until_parked();
-        let original = reader.update(visual, |reader, _| reader.location());
-        visual.dispatch_action(EpubFind);
-        visual.simulate_input("CAFÉ");
-        visual.run_until_parked();
-        visual
-            .executor()
-            .advance_clock(std::time::Duration::from_millis(150));
-        visual.run_until_parked();
-        reader.update(visual, |reader, cx| {
-            assert_eq!(reader.input.read(cx).text.content, "CAFÉ");
-        });
-        reader.update(visual, |reader, _| {
-            assert_eq!(reader.search_results.len(), 1)
-        });
-        visual.simulate_keystrokes("enter");
-        settle(&reader, visual);
-        reader.update(visual, |reader, _| {
-            assert_eq!(reader.href, "/book/b.xhtml");
-            assert!(reader.search_highlight.is_some());
-        });
-        visual.update(|window, cx| {
-            reader.update(cx, |reader, cx| reader.control(Control::Return, window, cx))
-        });
-        settle(&reader, visual);
-        reader.update(visual, |reader, _| {
-            assert_eq!(reader.href, original.href);
-            assert_eq!(reader.anchor, original.point);
-            assert!(reader.search_highlight.is_none());
-        });
-    }
-
-    #[gpui::test]
-    fn named_bookmarks_and_note_previews_keep_the_reader_at_its_passage(cx: &mut TestAppContext) {
-        cx.update(state::initialize);
-        cx.update(|cx| cx.bind_keys(crate::app::platform_key_bindings()));
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("notes.epub");
-        super::super::tests::write_book(&path,"3.0","",&[("c.xhtml",r##"<html xmlns:epub="http://www.idpf.org/2007/ops"><body><p>Read <a epub:type="noteref" href="notes.xhtml#n">1</a> here.</p><p>More prose.</p></body></html>"##)],&[("notes.xhtml","application/xhtml+xml",br#"<html xmlns:epub="http://www.idpf.org/2007/ops"><body><aside epub:type="footnote" id="n" style="display:none"><p>The full note.</p><p>Second paragraph.</p></aside></body></html>"#)]);
-        let (reader, visual) =
-            cx.add_window_view(|window, cx| Reader::new(path.clone(), "Notes".into(), window, cx));
-        settle(&reader, visual);
-        let original = reader.update(visual, |reader, _| reader.location());
-        visual.dispatch_action(EpubBookmark);
-        visual.simulate_input("My passage");
-        visual.simulate_keystrokes("enter");
-        reader.update(visual, |reader, cx| {
-            let bookmarks = state::bookmarks(cx, &reader.key);
-            assert_eq!(bookmarks.len(), 1);
-            assert_eq!(bookmarks[0].name, "My passage");
-            assert!(!bookmarks[0].location.quote.is_empty());
-        });
-        visual.run_until_parked();
-        let bounds = visual.debug_bounds("epub-body").unwrap();
-        let link = reader.update(visual, |reader, _| {
-            let geometry = reader.layouts[&reader.href].geometry;
-            let PageItem::Text { line, x, y, .. } = &reader.current_page.as_ref().unwrap().items[0]
-            else {
-                panic!()
-            };
-            bounds.origin
-                + point(
-                    px(geometry.margin_x + x) + line.x_for_index(5) + px(1.0),
-                    px(geometry.margin_y + y + 8.0),
-                )
-        });
-        visual.simulate_click(link, Modifiers::default());
-        visual.run_until_parked();
-        reader.update(visual, |reader, _| {
-            assert_eq!(reader.href, original.href);
-            assert_eq!(reader.anchor, original.point);
-            let text = &reader.note.as_ref().unwrap().1;
-            assert!(text.contains("The full note.") && text.contains("Second paragraph."));
-        });
-        visual.dispatch_action(EpubDismiss);
-        visual.update(|window, _| window.remove_window());
-        let (reopened, visual) =
-            cx.add_window_view(|window, cx| Reader::new(path, "Reopened".into(), window, cx));
-        settle(&reopened, visual);
-        reopened.update(visual, |reader, cx| {
-            assert_eq!(state::bookmarks(cx, &reader.key).len(), 1);
-            assert_eq!(reader.anchor, original.point);
-        });
-    }
-
-    #[test]
-    fn double_click_selection_handles_unicode_and_word_boundaries() {
-        let chapter = super::super::book::parse_chapter(
-            "<html><body><p>one café two</p></body></html>",
-            "c",
-            &AtomicBool::new(false),
-        )
-        .unwrap();
-        let (a, b) = word_selection(
-            &chapter,
-            ContentPoint {
-                block: 0,
-                offset: 6,
-            },
-        )
-        .unwrap();
-        assert_eq!(selected_text(&chapter, a, b), "café");
-    }
-    #[gpui::test]
-    fn tab_enter_and_space_activate_controls_without_turning_twice(cx: &mut TestAppContext) {
-        cx.update(state::initialize);
-        cx.update(|cx| cx.bind_keys(crate::app::platform_key_bindings()));
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("keyboard.epub");
-        fixture(&path);
-        let (reader, visual) =
-            cx.add_window_view(|window, cx| Reader::new(path, "Keyboard".into(), window, cx));
-        settle(&reader, visual);
-        visual.simulate_keystrokes("tab tab tab tab tab tab enter");
-        settle(&reader, visual);
-        reader.update(visual, |reader, _| assert_eq!(reader.page_index, 1));
-        visual.simulate_keystrokes("space");
-        settle(&reader, visual);
-        reader.update(visual, |reader, _| assert_eq!(reader.page_index, 2));
-        visual
-            .update(|window, cx| reader.update(cx, |reader, _| reader.focus_handle.focus(window)));
-        visual.dispatch_action(EpubFullscreen);
-        visual.run_until_parked();
-        reader.update(visual, |reader, _| assert!(reader.fullscreen));
-        visual.simulate_keystrokes("escape");
-        visual.run_until_parked();
-        reader.update(visual, |reader, _| assert!(!reader.fullscreen));
-    }
-
-    #[gpui::test]
-    fn broken_sections_can_retry_skip_and_return_to_reading(cx: &mut TestAppContext) {
-        cx.update(state::initialize);
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("broken.epub");
-        super::super::tests::write_book(
-            &path,
-            "3.0",
-            "",
-            &[
-                ("a.xhtml", "<html><body><p>Before</p></body></html>"),
-                ("b.xhtml", "<html><body><p>Broken"),
-                ("c.xhtml", "<html><body><p>After</p></body></html>"),
-            ],
-            &[],
-        );
-        let (reader, visual) =
-            cx.add_window_view(|window, cx| Reader::new(path, "Recovery".into(), window, cx));
-        settle(&reader, visual);
-        reader.update(visual, |reader, cx| {
-            reader.follow_link("/book/b.xhtml".into(), cx)
-        });
-        visual.run_until_parked();
-        reader.update(visual, |reader, _| {
-            assert!(reader.error.is_some());
-            assert_eq!(reader.heading(), "Section 2");
-        });
-        visual.update(|window, cx| {
-            reader.update(cx, |reader, cx| {
-                reader.control(Control::Retry, window, cx);
-                assert!(reader.error.is_none());
-            })
-        });
-        visual.run_until_parked();
-        reader.update(visual, |reader, _| assert!(reader.error.is_some()));
-        visual.update(|window, cx| {
-            reader.update(cx, |reader, cx| reader.control(Control::Skip, window, cx))
-        });
-        settle(&reader, visual);
-        reader.update(visual, |reader, _| {
-            assert_eq!(reader.href, "/book/c.xhtml");
-            assert!(reader.error.is_none());
-        });
-        visual.update(|window, cx| {
-            reader.update(cx, |reader, cx| reader.control(Control::Back, window, cx))
-        });
-        settle(&reader, visual);
-        reader.update(visual, |reader, _| {
-            assert_eq!(reader.href, "/book/a.xhtml");
-            assert!(reader.error.is_none());
-        });
-    }
-}
+mod tests;

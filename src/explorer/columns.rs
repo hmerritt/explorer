@@ -8,6 +8,7 @@ pub(super) fn file_column_label(kind: FileColumnKind) -> &'static str {
         FileColumnKind::DateModified => "Date modified",
         FileColumnKind::Type => "Type",
         FileColumnKind::Size => "Size",
+        FileColumnKind::ReadingProgress => "Reading progress",
     }
 }
 

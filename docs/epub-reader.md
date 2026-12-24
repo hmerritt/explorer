@@ -1,162 +1,176 @@
 # EPUB reader
 
-Explorer's reader uses local EPUB files and native GPUI pagination. The three
-quality milestones extend the existing renderer and persistence format.
+Open a local EPUB in Explorer or pass its path on the command line. Reopening
+the same file brings its existing window forward. Different paths can have
+separate windows. The reader stores your position, bookmarks and notes outside
+the original file.
 
-Each EPUB file has at most one reader window. Opening it again brings the
-existing window forward without resetting its reading position. Different files,
-including identical copies at different paths, can be open in separate windows.
+## Reading and navigation
 
-## Milestone 1: content and reliability
+- **Aa** controls the reading mode, installed fonts, optional publisher font,
+  size, line and paragraph spacing, margins, maximum width, justification,
+  publisher layout and optional US English hyphenation. Choose dark, light,
+  sepia or system appearance. Settings can apply to one book or to the reader
+  generally. Reset restores the defaults.
+- The default is a single page with 20px sans serif text, 1.6 line spacing,
+  900px maximum width, justified body text and a dark background. Continuous
+  scrolling moves through adjacent pages within a chapter. Chapter transitions
+  are discrete. Two-page mode uses one page for the cover and whenever the
+  reading area is narrower than 850 logical pixels.
+- **Contents** follows the current heading and lists named bookmarks. Use
+  Up, Down, Home, End and Enter to navigate. The Back and Forward arrows
+  retrace deliberate jumps. Ordinary page turns leave this history intact.
+- Click the page counter or choose **Go to**. Enter a page within the chapter
+  or a book percentage such as `35%`. Drag the progress bar to preview a
+  chapter and release to jump. Chapter totals appear after pagination.
+  Whole-book progress uses the amount of indexed text, excluding the cover
+  and supplementary sections. Missing or oversized sections can reduce coverage.
+- **Search** supports case and whole-word options, Unicode normalization,
+  result counts and batches of 200. The current chapter can be searched while
+  the full index builds. Search includes linked readable supplements.
+  **Return to reading** restores the passage before a search jump.
+- Double-click a word, triple-click a block or drag to select text.
+  Shift-click extends a selection. Drag past the page edge to continue
+  within a chapter. Right-click for Copy, search and annotation actions.
+- Marked footnote links open a preview. Other internal links jump to the
+  referenced passage. Double-click an image to enlarge it. Use the wheel
+  to zoom, drag to pan, or select fit or actual size.
+- In fullscreen, move the pointer near the bottom to reveal the floating
+  toolbar. The toolbar and pointer hide after inactivity.
 
-- Scene separators, explicit verse line breaks, preformatted text, monospace
-  code, raised/lowered superscript and subscript markers, and marked note links.
-- Tables retain rows, cells, empty cells, headers, and column spans. Rows that
-  fit are rendered as a grid. Oversized rows flow as individual cells across
-  pages to avoid dropping text.
-- Inline styles and linked stylesheets inside the archive support simple
-  tag/class/ID selectors, compound selectors, descendant selectors, specificity,
-  source order, inline overrides, and `!important`.
-- Supported properties: `text-align`, `text-indent`, `margin-top`,
-  `margin-bottom`, `white-space`, `display: none`, `visibility: hidden/collapse`,
-  `break-before/after`, and `page-break-before/after` at text block boundaries.
-  Lengths support `em`, `px`, `pt`, and zero; pixel/point lengths are normalized
-  against a 20px base and scale with the reader font size.
-- Book identity uses a streamed SHA-256 digest of the archive on a worker.
-  Byte-identical files share progress and bookmarks after moves, renames, or
-  timestamp changes. Repacking or editing the archive creates a new identity.
-  Legacy path-based positions migrate when the original fingerprint still
-  matches; open an unchanged original once before moving it to migrate.
-- Section failures identify the section and provide Retry, Back, and Skip.
-  Retry reloads that section; persistent malformed markup still needs a
-  repaired EPUB. Fixed-layout and encrypted text produce explicit messages.
+## Reading tools and Explorer
 
-## Milestone 2: comfort and navigation
+Use the More menu for reading history, chapter jumps, highlights, book
+information, the containing folder and an HTML reading copy.
 
-Reading settings offer serif/sans-serif, 12–36px font size, 1.2–2.2 line
-spacing, 400–1000px maximum reading width, left/justified alignment, theme,
-and publisher layout overrides. Explicitly saved preferences remain intact;
-fresh or missing settings use 20px sans serif, 1.6 line spacing, 900px maximum
-width, justified body text, reader-controlled layout, and the dark theme.
-Reduced motion is always off; its former setting is ignored in older saved
-state and is no longer shown or saved.
+**Highlights and notes** groups saved passages by chapter. Choose a colour,
+attach or edit a note, filter by text, revisit a passage, delete an annotation
+or export to Markdown. Exports use a new file. Neither annotations nor exports
+modify the EPUB.
 
-Publisher layout controls alignment, indentation, paragraph spacing, and page
-breaks. Font family, font size, and line spacing always come from reader
-settings. Structural whitespace and hidden content remain respected when
-publisher layout overrides are disabled. Justification leaves a line at natural
-spacing when expansion would exceed 0.6em per word space.
+**Book information** shows available cover and publication metadata, file
+details, word count, time estimates and last opening time. Estimates start
+at 225 words per minute. Speed measurement is opt-in per book and uses
+forward turns between 2 and 180 seconds apart. Turning it off clears the
+sample. Marking a book read or unread and resetting the reading position are
+separate actions.
 
-The toolbar uses the current applicable Contents heading, local page number,
-and approximate whole-book progress based on visible text character counts.
-Chapter page totals appear when measured pagination is complete. Covers and
-supplements do not count toward whole-book progress. Search/progress indexing
-runs in the background; progress is independent of typography. If sections
-cannot be parsed, the percentage reflects the successfully indexed text.
-
-The footer separates page navigation from reading tools. The local page count
-sits between Previous and Next, while the current heading and whole-book
-percentage sit above the controls. Contents, Aa, Search, Bookmark, and Fullscreen
-appear on the left in that order; page navigation stays on the right. Tools wrap
-in narrow windows while Previous, the page count, and Next stay together.
-Menus share a 12px left inset and gap above the toolbar, with 12px top clearance
-for tall menus. Their width is capped at 320px and constrained to the reading
-area. Open panels highlight their toolbar button; Contents also has an explicit
-close button above its scrollable chapter and bookmark list.
-
-Chapter totals update automatically when pagination finishes, including after
-resizing or changing typography. Both loading text and the animated loading bar
-are delayed by 200ms, disappear when the page is ready or fails, and do not
-appear for background chapter counting alone.
-
-Contents highlights the current heading, scrolls it into view, supports
-Up/Down/Home/End/Enter, and closes with Escape or an outside click. Back restores
-the passage preceding a Contents, bookmark, or internal link jump. Controls have
-Tab focus, visible focus states, Enter/Space activation, and shortcut tooltips.
-
-## Milestone 3: returning to passages
-
-- Whole-book case-insensitive Unicode search runs on workers with cancellation
-  and a short typing debounce. Results include section titles and excerpts;
-  selecting a result highlights its range. Enter chooses the first result.
-  Return to reading restores the passage where search began. At most 200
-  matches are displayed. Linked readable supplements are included.
-- Named bookmarks appear in Contents and can be removed there. Locations include
-  surrounding text and use it to recover anchors after parser changes, falling
-  back to a valid content offset if the excerpt cannot be found.
-- Marked EPUB note references open a dismissible preview of the note's complete
-  text without navigating away, including notes hidden from the main reading
-  flow. Other internal links navigate with Back history.
-- Double-click selects a word; triple-click selects a text block. Drag selection,
-  copy shortcuts, and a selection Copy context menu use semantic UTF-8 ranges.
-- F11 toggles fullscreen with hidden chrome. Moving the pointer near the bottom
-  reveals controls; shortcuts open panels while fullscreen. Escape exits
-  fullscreen after dismissing active overlays or selections.
-- Double-click an image to enlarge it; Close or Escape returns to the passage.
-- Page changes and panels are immediate. Loading feedback uses the animated
-  indicator after the delay described above.
+Explorer supports EPUB cover thumbnails in icon views. Enable **Reading
+progress** in Details to show the last recorded progress for a file path.
+The column is hidden by default. Hold Alt over an EPUB to see its preview,
+title and author when available. **Continue reading** appears for books with
+saved progress. File source and preview policies still apply.
 
 ## Shortcuts
+
+Use Cmd in place of Ctrl on macOS.
 
 | Action | Shortcut |
 | --- | --- |
 | Next / previous page | Right / Left, Page Down / Page Up, Space / Shift+Space |
+| Next / previous chapter | Ctrl+Page Down / Ctrl+Page Up |
 | Beginning / end of book | Home / End |
-| Back after a jump | Alt+Left |
-| Contents and bookmarks | Ctrl+T / Cmd+T |
-| Reading settings | Ctrl+, / Cmd+, |
-| Search | Ctrl+F / Cmd+F |
-| Add a bookmark | Ctrl+D / Cmd+D |
-| Copy selection | Ctrl+C / Cmd+C |
+| Back / forward after a jump | Alt+Left / Alt+Right, mouse Back / Forward |
+| Go to chapter page or book percentage | Ctrl+G |
+| Contents and bookmarks | Ctrl+T |
+| Reading settings | Ctrl+, |
+| Search | Ctrl+F |
+| Next / previous match | Enter / Shift+Enter in search, F3 / Shift+F3 |
+| Add a bookmark | Ctrl+D |
+| Select chapter | Ctrl+A |
+| Extend selection | Shift+Left / Shift+Right |
+| Copy selection | Ctrl+C |
 | Fullscreen | F11 |
 | Focus next / previous control | Tab / Shift+Tab |
 | Activate focused control | Enter / Space |
-| Dismiss panel, preview, or selection | Escape |
+| Dismiss panel, preview or selection | Escape |
 
-Native text inputs support selection, clipboard, undo/redo, and IME composition.
-Page shortcuts yield to input editing and focused control activation.
+Text inputs support clipboard operations, undo/redo and IME composition.
 
-## Compatibility and accessibility limits
+## Storage and recovery
 
-This is a defined subset of EPUB formatting, not full EPUB reading-system
-conformance. Embedded publisher fonts, arbitrary CSS, media queries, imports,
-complex selectors, vertical writing, fixed layout, and scripts are unsupported.
-External styles/images are not fetched. Tables currently lack row spans, nested
-table layout, and full CSS border/sizing behavior; text inside cells retains
-paragraph breaks, but images in cells can become separate content blocks.
-Preformatted text wraps to keep it readable in narrow windows. Screen-reader
-exposure and native bidirectional/vertical-layout behavior need further work.
+The reader identifies an archive by SHA-256. Byte-identical copies share
+progress, bookmarks, annotations and book-specific preferences. Editing or
+repacking a file changes its identity. Legacy path-based positions migrate
+when the original fingerprint still matches. If the file changes while open,
+close the reader and reopen it to load the new version.
 
-The page is a custom canvas containing shaped glyphs. The vendored GPUI source
-currently exposes no semantic accessibility tree or platform bridge for these
-passages. Keyboard access and native text input improve operation but do not
-make the book text accessible to NVDA, VoiceOver, or Orca. A separate platform
-accessibility implementation must expose document order, headings, links,
-selection, images, and table/note relationships before claiming accessible
-reading. Font fallback alone is not proof of full mixed-language support.
+Explorer keeps versioned `epub-reader-state.json` in its configuration
+directory. It saves after a short delay and keeps the previous valid copy in
+`epub-reader-state.bak`. If loading fails, the reader attempts to recover
+valid records and pauses saving to preserve the original. Changes during
+that session will not persist. Export important notes before closing Explorer.
+Keep a copy of both files before restoring a known-good JSON file and
+restarting Explorer.
 
-## Validation
+## Rendering and compatibility
 
-Regression fixtures are generated inside tests for scene breaks, poetry,
-marked notes, hidden content, empty/spanned/oversized table cells, long chapters,
-Unicode text, content identity, and recovered passage anchors. GPUI interaction
-tests cover native input and key dispatch, selection/link hit testing, resized
-pages, typography changes, image loading, Contents, search return, bookmarks,
-note previews, fullscreen state, and section error recovery.
+The native GPUI renderer supports EPUB 2 and 3 reflowable text, scene breaks,
+verse, code, superscripts, subscripts, images, internal links and marked notes.
+It applies a subset of local stylesheets and inline CSS, including basic
+selectors, specificity, emphasis, alignment, indentation, paragraph margins,
+whitespace, visibility and page breaks. Publisher layout controls spacing,
+alignment, indentation, page breaks and simple vertical columns.
+The reader tries to keep headings with following text and avoid lone lines.
 
-Run:
+- Right-to-left direction, mixed scripts and vertical grapheme columns rely
+  on system shaping and available fonts. Complex bidirectional runs and mixed
+  writing modes can differ from the publisher's layout. Embedded font support
+  selects one usable regular TTF or OTF.
+- Tables preserve cells, headers and column placement with basic span handling.
+  Oversized rows flow across pages. Nested grids, row heights and CSS borders
+  are approximate. Ruby and common MathML constructs use text equivalents.
+- With publisher layout enabled, simple fixed pages use their declared
+  viewport and pixel-based absolute positions for text blocks and images.
+  Small text, overflowing blocks or incomplete placement trigger reflow.
+  Transforms and complex overlays are unsupported. Scripts, remote resources and encrypted book text are
+  unsupported. Missing sections can be skipped. Section errors offer Retry,
+  Back and Skip.
+- AccessKit adapters expose visible text, headings, images, links, table cells,
+  notes, selection descriptions and basic controls to native accessibility
+  services. Full text-range navigation, complex table relationships and some
+  panel controls remain incomplete. The semantic HTML export provides another
+  way to read the book with assistive technology.
+
+## Resource use and validation
+
+Decompressed resources have per-item limits of 16 MiB for chapter text,
+2 MiB for stylesheets, 32 MiB for images and 8 MiB for fonts. Parsing also
+limits nesting, block count and CSS complexity. The search index uses a
+96 MiB estimated budget. The reader measures images for page counting and
+decodes visible images separately. It retains up to eight shaped pages per
+cached chapter and can restore up to 4,096 page starts for a matching text
+chapter, geometry and typography.
 
 ```sh
-cargo check --locked
+cargo check --locked --all-targets
 cargo test --locked --all-targets
-cargo test --locked epub_reader -- --test-threads=1
+cargo test --locked --lib epub_reader -- --test-threads=1
+cargo test --locked --release --lib benchmark_epub_ -- --ignored --nocapture --test-threads=1
 cargo run --locked -- /path/to/book.epub
 ```
 
-The CI platform matrix includes EPUB tests on macOS, Linux, and Windows.
-Automated GPUI tests do not replace live usability validation. Before release,
-manually check each platform with narrow and large windows, high DPI, mouse and
-trackpad paging, keyboard-only use, IME input, fullscreen, and real publisher
-books. Resize or alter typography after opening images, searching, or jumping
-through Contents, and confirm that the intended passage stays visible. Test
-NVDA, VoiceOver, and Orca separately when an accessibility bridge is added.
+Generated fixtures cover long paragraphs, one and 1,000 sections, illustrated
+chapters, multilingual text, tables, corrupt state, missing resources, rapid
+resizing, panel changes, search, bookmarks, annotations and recovery.
+
+The index benchmark reports package parsing, indexing and query time separately.
+The GPUI benchmark reports elapsed time to a settled test window and median
+and p95 timings over 21 iterations. Its restore case rebuilds an in-memory
+layout from saved page starts. These measurements exclude native display
+latency. Use a release build and representative local books for the following
+performance goals.
+
+| Operation | Target |
+| --- | --- |
+| Open an ordinary novel to readable text | Under 300 ms |
+| Cached / uncached text page turn | Under 16 / 50 ms |
+| Theme change | Under 16 ms |
+| Indexed search excluding typing delay | Under 100 ms |
+| Resume a long chapter | Under 300 ms |
+| Background pagination per frame | 4 ms soft budget, checked between pages |
+| Idle reading | No sustained work after indexing and pagination |
+
+Before release, check real books, high DPI, narrow windows, IME input,
+keyboard and trackpad navigation and fullscreen on macOS, Linux and Windows.
+Check the document, controls and focus with VoiceOver, Orca and NVDA.

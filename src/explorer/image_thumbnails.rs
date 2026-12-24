@@ -1750,6 +1750,8 @@ fn hover_image_preview_request_for_entry(
 fn image_thumbnail_kind_for_path(path: &Path) -> Option<ImageThumbnailKind> {
     if path_may_have_image_preview(path) {
         Some(ImageThumbnailKind::Image)
+    } else if path_may_have_epub_preview(path) {
+        Some(ImageThumbnailKind::Epub)
     } else if path_may_have_video_metadata(path) {
         Some(ImageThumbnailKind::Video)
     } else {
@@ -2767,7 +2769,7 @@ mod tests {
     }
 
     #[test]
-    fn epub_preview_requests_are_hover_only_and_exclude_directories() {
+    fn epub_requests_include_icon_thumbnails_and_exclude_directories() {
         let entry = FileEntry::test("book.EPUB", false, Some(1), Some(UNIX_EPOCH));
         let request = hover_image_preview_request_for_entry(
             &entry,
@@ -2789,7 +2791,8 @@ mod tests {
                 Path::new("folder"),
                 ThumbnailSourcePolicy::ReadSource,
             )
-            .is_none()
+            .is_some_and(|request| request.kind == ImageThumbnailKind::Epub
+                && request.usage == ImageThumbnailUsage::Standard)
         );
         let directory = FileEntry::test("folder.epub", true, None, None);
         assert!(!entry_may_have_hover_epub_preview(&directory));

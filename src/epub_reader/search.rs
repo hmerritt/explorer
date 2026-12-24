@@ -2,7 +2,67 @@ use super::book::{Block, Book, ContentPoint, check_cancel};
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::AtomicBool;
 
+use unicode_normalization::UnicodeNormalization;
+use unicode_segmentation::UnicodeSegmentation;
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+pub(super) struct SearchOptions {
+    pub case_sensitive: bool,
+    pub whole_word: bool,
+    pub offset: usize,
+}
+
+struct Folded {
+    text: String,
+    // Only graphemes whose byte length changed need a mapping.
+    changes: Vec<(usize, usize, usize, usize)>,
+}
+
+impl Folded {
+    fn new(source: &str, case_sensitive: bool) -> Self {
+        if source.is_ascii() {
+            return Self {
+                text: if case_sensitive {
+                    source.into()
+                } else {
+                    source.to_ascii_lowercase()
+                },
+                changes: vec![],
+            };
+        }
+        let mut text = String::with_capacity(source.len());
+        let mut changes = Vec::new();
+        for (i, g) in source.grapheme_indices(true) {
+            let start = text.len();
+            if case_sensitive {
+                text.extend(g.nfc())
+            } else {
+                text.extend(g.chars().flat_map(char::to_lowercase).nfc())
+            }
+            if text.len() - start != g.len() {
+                changes.push((start, text.len(), i, i + g.len()));
+            }
+        }
+        Self { text, changes }
+    }
+
+    fn source_offset(&self, offset: usize, end: bool) -> usize {
+        let n = self.changes.partition_point(|c| c.0 < offset);
+        if n == 0 {
+            return offset;
+        }
+        let (_, after, start, original_end) = self.changes[n - 1];
+        if offset < after {
+            if end { original_end } else { start }
+        } else {
+            original_end + (offset - after)
+        }
+    }
+}
+
 pub(super) struct IndexedChapter {
+    folded: Vec<Folded>,
+    pub words: usize,
     pub href: String,
     pub title: String,
     pub blocks: Vec<String>,
@@ -29,7 +89,11 @@ impl IndexedChapter {
             checkpoints.push(offsets);
         }
         let weight = block_weights.last().copied().unwrap_or(0).max(1);
+        let folded = blocks.iter().map(|text| Folded::new(text, false)).collect();
+        let words = blocks.iter().map(|s| s.unicode_words().count()).sum();
         Self {
+            folded,
+            words,
             href,
             title,
             blocks,
@@ -40,7 +104,7 @@ impl IndexedChapter {
         }
     }
 
-    fn position_weight(&self, point: ContentPoint) -> usize {
+    pub fn position_weight(&self, point: ContentPoint) -> usize {
         let before = self
             .block_weights
             .get(point.block)
@@ -86,8 +150,25 @@ pub(super) struct SearchMatch {
 }
 
 impl BookIndex {
+    pub fn preview(href: String, title: String, chapter: &super::book::Chapter) -> Self {
+        let blocks = chapter
+            .blocks
+            .iter()
+            .map(|b| match b {
+                Block::Text { text, .. } => text.clone(),
+                _ => String::new(),
+            })
+            .collect();
+        Self {
+            chapters: vec![IndexedChapter::new(href, title, blocks, true)],
+            total: 0,
+            incomplete: true,
+        }
+    }
+
     pub fn build(book: &Book, cancel: &AtomicBool) -> Result<Self, String> {
         let mut index = Self::default();
+        let mut budget = 96usize * 1024 * 1024;
         let mut queue: VecDeque<_> = book
             .sections
             .iter()
@@ -101,7 +182,7 @@ impl BookIndex {
             .collect();
         while let Some((href, title, linear)) = queue.pop_front() {
             check_cancel(cancel)?;
-            match book.chapter(&href, cancel) {
+            match book.shared_chapter(&href, cancel) {
                 Ok(chapter) => {
                     for block in &chapter.blocks {
                         if let Block::Text { spans, .. } = block {
@@ -128,6 +209,19 @@ impl BookIndex {
                             }
                         }
                     }
+                    let cost = chapter
+                        .blocks
+                        .iter()
+                        .map(|b| match b {
+                            Block::Text { text, .. } => 192 + text.len() * 2,
+                            _ => 192,
+                        })
+                        .sum::<usize>();
+                    if cost > budget {
+                        index.incomplete = true;
+                        break;
+                    }
+                    budget -= cost;
                     let blocks: Vec<_> = chapter
                         .blocks
                         .iter()
@@ -171,33 +265,88 @@ impl BookIndex {
         None
     }
 
-    pub fn search(&self, query: &str, cancel: &AtomicBool) -> Result<Vec<SearchMatch>, String> {
-        let query = query.trim().to_lowercase();
-        if query.is_empty() {
-            return Ok(vec![]);
+    pub fn at_percent(&self, percent: u8) -> Option<(String, ContentPoint)> {
+        let mut goal = (self.total.saturating_sub(1) * percent.min(100) as usize) / 100;
+        for chapter in self.chapters.iter().filter(|c| c.linear) {
+            if goal >= chapter.weight {
+                goal -= chapter.weight;
+                continue;
+            }
+            let block = chapter
+                .block_weights
+                .partition_point(|&v| v <= goal)
+                .saturating_sub(1)
+                .min(chapter.blocks.len().saturating_sub(1));
+            let inner = goal.saturating_sub(chapter.block_weights[block]);
+            let offset = chapter
+                .checkpoints
+                .get(block)
+                .and_then(|points| points.get(inner / 256))
+                .and_then(|&base| {
+                    chapter.blocks[block][base..]
+                        .char_indices()
+                        .nth(inner % 256)
+                        .map(|(i, _)| base + i)
+                })
+                .unwrap_or(0);
+            return Some((chapter.href.clone(), ContentPoint { block, offset }));
         }
+        None
+    }
+
+    #[cfg(test)]
+    pub fn search(&self, query: &str, cancel: &AtomicBool) -> Result<Vec<SearchMatch>, String> {
+        self.find(query, SearchOptions::default(), cancel)
+            .map(|v| v.0)
+    }
+
+    pub fn find(
+        &self,
+        query: &str,
+        opts: SearchOptions,
+        cancel: &AtomicBool,
+    ) -> Result<(Vec<SearchMatch>, usize), String> {
+        let query = Folded::new(query.trim(), opts.case_sensitive).text;
         let mut results = Vec::new();
+        let mut total = 0;
+        if query.is_empty() {
+            return Ok((results, 0));
+        }
         for chapter in &self.chapters {
             for (block, text) in chapter.blocks.iter().enumerate() {
                 check_cancel(cancel)?;
-                // Case conversion can change UTF-8 length (e.g. dotted I).
-                // Map every folded byte back to its original character range.
-                let mut folded = String::new();
-                let mut offsets = Vec::new();
-                for (index, (start, ch)) in text.char_indices().enumerate() {
-                    if index % 4096 == 0 {
-                        check_cancel(cancel)?;
+                let exact;
+                let folded = if opts.case_sensitive {
+                    exact = Folded::new(text, true);
+                    &exact
+                } else {
+                    &chapter.folded[block]
+                };
+                let mut boundaries = None;
+                for (offset, _) in folded.text.match_indices(&query) {
+                    check_cancel(cancel)?;
+                    let start = folded.source_offset(offset, false);
+                    let end = folded.source_offset(offset + query.len(), true);
+                    if !text.is_char_boundary(start) || !text.is_char_boundary(end) {
+                        continue;
                     }
-                    let lower: String = ch.to_lowercase().collect();
-                    offsets.extend(std::iter::repeat_n(
-                        (start, start + ch.len_utf8()),
-                        lower.len(),
-                    ));
-                    folded.push_str(&lower);
-                }
-                for (offset, _) in folded.match_indices(&query) {
-                    let start = offsets[offset].0;
-                    let end = offsets[offset + query.len() - 1].1;
+                    if opts.whole_word {
+                        let words = boundaries.get_or_insert_with(|| {
+                            text.split_word_bound_indices()
+                                .map(|v| v.0)
+                                .chain([text.len()])
+                                .collect::<Vec<_>>()
+                        });
+                        if words.binary_search(&start).is_err()
+                            || words.binary_search(&end).is_err()
+                        {
+                            continue;
+                        }
+                    }
+                    total += 1;
+                    if total <= opts.offset || results.len() >= 200 {
+                        continue;
+                    }
                     let prefix: String = text[..start]
                         .chars()
                         .rev()
@@ -207,23 +356,21 @@ impl BookIndex {
                         .rev()
                         .collect();
                     let suffix: String = text[end..].chars().take(48).collect();
+                    let hit: String = text[start..end].chars().take(128).collect();
                     results.push(SearchMatch {
                         href: chapter.href.clone(),
                         title: chapter.title.clone(),
-                        excerpt: format!("{prefix}{}{suffix}", &text[start..end]),
+                        excerpt: format!("{prefix}{hit}{suffix}"),
                         start: ContentPoint {
                             block,
                             offset: start,
                         },
                         end: ContentPoint { block, offset: end },
                     });
-                    if results.len() >= 200 {
-                        return Ok(results);
-                    }
                 }
             }
         }
-        Ok(results)
+        Ok((results, total))
     }
 }
 
