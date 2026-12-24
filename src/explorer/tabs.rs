@@ -7148,6 +7148,38 @@ mod tests {
     }
 
     #[gpui::test]
+    fn column_header_menu_opens_at_pointer_in_right_pane(cx: &mut TestAppContext) {
+        cx.set_global(SettingsState::for_test(ExplorerSettings::default()));
+        cx.set_global(crate::explorer::folder_views::FolderViews::default());
+        let (temp, tabs, cx) = test_tabs_with_two_files(cx);
+        cx.update(|window, app| {
+            tabs.update(app, |tabs, cx| {
+                tabs.add_background_tab(temp.path().to_path_buf(), window, cx);
+                assert!(tabs.split_tab_into_pane(
+                    tabs.tabs[1].id,
+                    tabs.tabs[0].id,
+                    tabs.tabs[0].active_pane,
+                    SplitDirection::Right,
+                    window,
+                    cx,
+                ));
+            });
+        });
+        cx.run_until_parked();
+
+        let pane = cx.debug_bounds("explorer-pane-2").expect("right pane");
+        let pointer = cx.debug_bounds("explorer-header-name").unwrap().center();
+        assert!(pane.contains(&pointer));
+        right_click_position(cx, pointer);
+        cx.run_until_parked();
+
+        let menu = cx.debug_bounds("context-menu").expect("column menu");
+        // Layout can round the header's fractional center to the nearest pixel.
+        assert!((menu.left() - pointer.x).abs() <= px(0.5));
+        assert!((menu.top() - pointer.y).abs() <= px(0.5));
+    }
+
+    #[gpui::test]
     fn rename_text_context_menu_in_split_pane_keeps_position_and_closes_on_pane_switch(
         cx: &mut TestAppContext,
     ) {

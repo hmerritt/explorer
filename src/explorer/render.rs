@@ -2179,7 +2179,8 @@ impl ExplorerView {
                             })
                             .collect();
                         this.open_utility_menu = None;
-                        this.context_menu = Some(ContextMenuState::new(event.position, items));
+                        let origin = local_context_menu_origin(event.position, this.view_origin);
+                        this.context_menu = Some(ContextMenuState::new(origin, items));
                         cx.stop_propagation();
                         cx.notify();
                     }),
@@ -6893,7 +6894,7 @@ fn context_menu_icon_element(
     cx: &mut Context<ExplorerView>,
 ) -> Option<AnyElement> {
     Some(match icon {
-        ContextMenuIcon::Check => div().child("✓").into_any_element(),
+        ContextMenuIcon::Check => utility_menu_glyph_icon(UTILITY_ICON_CHECK).into_any_element(),
         ContextMenuIcon::Cut => gpui::img(CUT_ICON.clone())
             .w(px(CONTEXT_MENU_ICON_SIZE))
             .h(px(CONTEXT_MENU_ICON_SIZE))
