@@ -12,6 +12,11 @@ mod opentype;
 pub(super) struct Expr {
     tag: String,
     attributes: String,
+    color: Option<svgtypes::Color>,
+    background: Option<svgtypes::Color>,
+    equation: bool,
+    align: Option<&'static str>,
+    fences: Option<Box<[String; 3]>>,
     pub range: Range<usize>,
     children: Vec<Expr>,
 }
@@ -32,6 +37,11 @@ impl Expr {
                 "square root of {} end root",
                 kids.iter().map(describe).collect::<Vec<_>>().join(" ")
             ),
+            ("munder", [a, b]) => format!("{} below {}", describe(a), describe(b)),
+            ("mover", [a, b]) => format!("{} above {}", describe(a), describe(b)),
+            ("munderover", [a, b, c]) => {
+                format!("{} from {} to {}", describe(a), describe(b), describe(c))
+            }
             ("msup", [a, b]) => format!("{} superscript {}", describe(a), describe(b)),
             ("msub", [a, b]) => format!("{} subscript {}", describe(a), describe(b)),
             ("msubsup", [a, b, c]) => format!(
@@ -42,6 +52,11 @@ impl Expr {
             ),
             (_, []) => text[self.range.clone()].to_owned(),
             ("mfenced", _) => text[self.range.clone()].to_owned(),
+            ("mtable", kids) if self.equation => kids
+                .iter()
+                .map(describe)
+                .collect::<Vec<_>>()
+                .join(", next equation "),
             ("mtable", kids) => format!(
                 "matrix {} end matrix",
                 kids.iter()
@@ -75,18 +90,84 @@ impl Capture {
             return;
         }
         self.count += 1;
+        let attr = |key: &[u8]| super::book::attr(tag, key).filter(|s| s.len() <= 64);
+        let mut color = attr(b"mathcolor").and_then(|v| v.parse().ok());
+        let mut background = attr(b"mathbackground").and_then(|v| v.parse().ok());
+        let mut align = None;
+        let mut equation = false;
+        if let Some(style) = super::book::attr(tag, b"style").filter(|s| s.len() <= 512) {
+            for (key, value) in style.split(';').filter_map(|v| v.split_once(':')) {
+                match key.trim() {
+                    "text-align" if name == "mtd" => {
+                        align = match value.trim() {
+                            "left" => Some("left"),
+                            "right" => Some("right"),
+                            _ => None,
+                        }
+                    }
+                    // math-core uses a full-width table with outer cells reserved for numbering.
+                    "width" if name == "mtable" && value.trim() == "100%" => equation = true,
+                    "color" => color = value.trim().parse().ok().or(color),
+                    "background-color" => background = value.trim().parse().ok().or(background),
+                    _ => {}
+                }
+            }
+        }
         self.stack.push(Expr {
+            color: color.or_else(|| self.stack.last()?.color),
+            background,
+            equation,
+            align,
+            fences: (name == "mfenced").then(|| {
+                Box::new([
+                    attr(b"open").unwrap_or_else(|| "(".into()),
+                    attr(b"close").unwrap_or_else(|| ")".into()),
+                    attr(b"separators").unwrap_or_else(|| ",".into()),
+                ])
+            }),
             tag: name.into(),
             attributes: opentype::attributes(tag),
             range: offset..offset,
             children: vec![],
         });
     }
+    pub fn equation_row(&self) -> bool {
+        self.stack.iter().rev().nth(1).is_some_and(|e| e.equation)
+    }
+    pub fn fence(&self, opening: bool) -> String {
+        self.stack
+            .last()
+            .and_then(|e| e.fences.as_ref())
+            .map_or_else(
+                || if opening { "(".into() } else { ")".into() },
+                |f| f[usize::from(!opening)].clone(),
+            )
+    }
+    pub fn separator(&self, index: usize) -> Option<char> {
+        let fences = self.stack.last()?.fences.as_ref()?;
+        let mut chars = fences[2].chars().filter(|c| !c.is_whitespace());
+        chars.clone().nth(index).or_else(|| chars.next_back())
+    }
     pub fn end(&mut self, offset: usize) {
         let Some(mut expr) = self.stack.pop() else {
             return;
         };
         expr.range.end = offset;
+        // Formulary reads alignment on the table. TeX emits it per cell.
+        if expr.tag == "mtable"
+            && !expr.attributes.contains(" columnalign=")
+            && let Some(row) = expr.children.first()
+            && row.children.iter().any(|c| c.align.is_some())
+        {
+            let cols = row
+                .children
+                .iter()
+                .map(|c| c.align.unwrap_or("center"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            expr.attributes
+                .push_str(&format!(" columnalign=\"{cols}\""));
+        }
         if let Some(parent) = self.stack.last_mut() {
             parent.children.push(expr);
         } else if !expr.range.is_empty() {
@@ -130,6 +211,7 @@ impl Layout {
         self.items.push(PageItem::Rule {
             plane: None,
             math: true,
+            ink: None,
             x,
             y,
             width,
@@ -140,6 +222,7 @@ impl Layout {
 
 pub(super) struct Typesetter<'a> {
     pub block: usize,
+    pub publisher: bool,
     pub text: &'a str,
     pub spans: &'a [Span],
     pub family: &'a str,

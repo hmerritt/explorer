@@ -124,6 +124,7 @@ pub(super) enum PageItem {
     Rule {
         plane: Option<super::projection::Plane>,
         math: bool,
+        ink: Option<Hsla>,
         x: f32,
         y: f32,
         width: f32,
@@ -155,6 +156,7 @@ pub(super) struct Page {
     pub end: ContentPoint,
     pub items: Vec<PageItem>,
     pub pending_images: Vec<usize>,
+    pub scene: Option<super::stacking::Scene>,
     pub transforms: HashMap<(usize, usize), super::transform::Painted>,
 }
 
@@ -389,6 +391,7 @@ pub(super) fn layout_page_with_preferences(
         end: start,
         items: Vec::new(),
         pending_images: Vec::new(),
+        scene: None,
         transforms: HashMap::new(),
     };
     let mut cursor = start;
@@ -471,6 +474,7 @@ pub(super) fn layout_page_with_preferences(
                 page.items.push(PageItem::Rule {
                     plane: None,
                     math: false,
+                    ink: None,
                     x: geometry.width * 0.35,
                     y: y + height * 0.5,
                     width: geometry.width * 0.3,
@@ -580,6 +584,7 @@ pub(super) fn layout_page_with_preferences(
                                 items.push(PageItem::Rule {
                                     plane: None,
                                     math: false,
+                                    ink: None,
                                     x: kind.table_column as f32 * cell_width,
                                     y,
                                     width: 1.0,
@@ -590,6 +595,7 @@ pub(super) fn layout_page_with_preferences(
                         items.push(PageItem::Rule {
                             plane: None,
                             math: false,
+                            ink: None,
                             x: geometry.width - 1.0,
                             y,
                             width: 1.0,
@@ -598,6 +604,7 @@ pub(super) fn layout_page_with_preferences(
                         items.push(PageItem::Rule {
                             plane: None,
                             math: false,
+                            ink: None,
                             x: 0.0,
                             y,
                             width: geometry.width,
@@ -606,6 +613,7 @@ pub(super) fn layout_page_with_preferences(
                         items.push(PageItem::Rule {
                             plane: None,
                             math: false,
+                            ink: None,
                             x: 0.0,
                             y: y + row_height,
                             width: geometry.width,
@@ -685,6 +693,7 @@ pub(super) fn layout_page_with_preferences(
                     && !kind.pre
                 {
                     let typesetter = super::math::Typesetter {
+                        publisher: preferences.publisher_styles,
                         block: cursor.block,
                         text,
                         spans,

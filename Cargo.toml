@@ -101,6 +101,7 @@ mime_guess = "2.0.5"
 mtp-rs = "0.43.1"
 moxcms = "0.9.3"
 resvg = "0.51.0"
+svgtypes = "0.16.2"
 tokio = { version = "1.55.0", features = [
     "io-util",
     "net",

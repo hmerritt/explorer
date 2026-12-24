@@ -136,16 +136,25 @@ The reader tries to keep headings with following text and avoid lone lines.
   containing cell in reading order. Row heights and borders are approximate.
 - Ruby uses a text equivalent. The reader converts TeX math in `\(...\)`,
   `\[...\]`, `$...$`, `$$...$$` and `math/tex` script elements to MathML.
-  It treats the script contents as data. It skips code samples and existing
-  MathML, including duplicate TeX annotations. Single-dollar delimiters must
-  touch the formula on both sides. For ambiguous text, use `\(...\)`.
-  The math parser cannot run a TeX document, load packages or read files.
-  Unsupported commands and oversized expressions retain their text.
+  Standalone environments include equation, align, gather, multline, arrays,
+  matrices and cases. Use XML escapes such as `&amp;` in XHTML alignment rows.
+  Numbering starts over in each chapter. Simple `\newcommand`, `\renewcommand`
+  and `\providecommand` definitions accept up to four braced arguments.
+  A standalone definition applies to the rest of the chapter. A definition
+  inside a formula stays local to that formula.
+  The reader treats scripts as data and skips code samples. It uses a TeX
+  annotation when no presentation MathML accompanies it. Single-dollar delimiters
+  must touch the formula on both sides. For ambiguous text, use `\(...\)`.
+  The parser cannot run a TeX document, load packages or read files.
+  Unsupported inline commands and oversized inline expressions retain their text.
 - Presentation MathML and converted TeX share the OpenType MATH layout engine.
   It reads the bundled [STIX Two Math](../assets/fonts/STIXTwoMath-OFL.txt)
   font for glyph variants, assembled delimiters, accent placement, script
   positioning, italic correction, fraction bars, radicals and operator limits.
-  Formula tokens retain their text positions for selection, highlights and
+  With publisher styles enabled, formulas honor `mathcolor`, `mathbackground`,
+  inline foreground and background colors, `\color` and `\textcolor`.
+  Equation arrays preserve column alignment. Custom `mfenced` delimiters and
+  separators retain individual text positions for selection, highlights and
   links. Copy, search and export use a linear text representation. Screen
   readers receive descriptions of common constructs. Missing glyphs or
   unsupported layouts can use the simpler system-font layout or linear text.
@@ -156,11 +165,19 @@ The reader tries to keep headings with following text and avoid lone lines.
   support 2D and 3D translation, rotation, scaling, skew, matrices, origins,
   perspective, `preserve-3d` and hidden backfaces. Links, selection and
   accessibility bounds follow the projected content.
-- Fixed pages order planes by centre depth. Intersecting planes, complex
-  stacking contexts and arbitrarily positioned inline spans can differ from
-  a browser. The reader reflows incomplete or unsafe layouts, including
-  projections crossing the camera plane, tiny text and overflowing content.
-  Projected bitmaps share a four-megapixel page budget.
+- Fixed pages group positioned blocks by stacking context, including signed
+  `z-index`, transforms, isolation and group opacity. Within a `preserve-3d`
+  scene, crossing planes change order at their intersection. Links, selection
+  and image clicks use the same depth calculation and respect `pointer-events`.
+  Pages with a constant order and no group opacity keep the normal paint path.
+  The compositor handles visible loaded content. Loading and error placeholders
+  use the ordinary paint path. Filters, blend modes, arbitrary clipping and
+  positioned inline spans can still differ from browser rendering.
+- The reader reflows incomplete or unsafe layouts, including projections
+  crossing the camera plane, tiny text, overflowing content and oversized
+  raster work. Projected bitmaps share a four-megapixel page budget. A crossing
+  or translucent scene allows up to four additional megapixels for the final
+  composite and processes one scanline at a time.
 - Script execution, remote resources and encrypted book text are unsupported. Missing
   sections can be skipped. Section errors offer Retry, Back and Skip.
 - AccessKit adapters expose visible text, headings, images, links, table cells,
@@ -175,7 +192,8 @@ Decompressed resources have per-item limits of 16 MiB for chapter text,
 2 MiB for stylesheets, 32 MiB for images and 8 MiB for fonts. Parsing also
 limits nesting, block count and CSS complexity. TeX conversion is bounded to
 4,096 bytes per expression, 2,048 attempts and 2 MiB of generated MathML per
-chapter. The search index uses a 96 MiB estimated budget. The reader measures
+chapter. Up to 32 macros can be defined with bodies of up to 512 bytes.
+Expansion stops at 64 steps or 4,096 bytes. The search index uses a 96 MiB estimated budget. The reader measures
 images for page counting and decodes visible images separately. It retains
 up to eight shaped pages per cached chapter and can restore up to 4,096 page
 starts for a matching text chapter, geometry and typography.
@@ -199,7 +217,10 @@ layout from saved page starts. The continuous scrolling benchmark visits
 30 short chapters in each direction and measures each update through a
 settled viewport. The projected math benchmark separately times TeX chapter
 parsing and uncached layout of two perspective-transformed formula blocks
-over 21 iterations. These measurements exclude native display latency. Use a
+over 21 iterations. The crossing-plane benchmark measures uncached projection
+and compositing of two 400 × 200 images in an 800 × 600 viewport. It verifies
+that opposite sides of the intersection show different images. These
+measurements exclude native display latency. Use a
 release build and representative local books for the following performance
 goals.
 

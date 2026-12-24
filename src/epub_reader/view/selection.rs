@@ -34,6 +34,7 @@ pub(super) fn word_selection(
 pub(super) fn hit_point(page: &Page, position: Point<Pixels>) -> Option<ContentPoint> {
     let mut nearest = None;
     let mut distance = f32::MAX;
+    let front = page.front_at(position);
     for item in page.items.iter().rev() {
         if let PageItem::Text {
             block,
@@ -45,6 +46,9 @@ pub(super) fn hit_point(page: &Page, position: Point<Pixels>) -> Option<ContentP
             ..
         } = item
         {
+            if page.ignores_pointer(*block) || front.is_some_and(|b| b != *block) {
+                continue;
+            }
             let position = page
                 .transforms
                 .get(&(*block, range.start))
@@ -76,6 +80,7 @@ pub(super) fn hit_point(page: &Page, position: Point<Pixels>) -> Option<ContentP
 }
 
 pub(super) fn link_at(page: &Page, chapter: &Chapter, position: Point<Pixels>) -> Option<String> {
+    let front = page.front_at(position);
     for item in page.items.iter().rev() {
         if let PageItem::Text {
             block,
@@ -87,6 +92,9 @@ pub(super) fn link_at(page: &Page, chapter: &Chapter, position: Point<Pixels>) -
             ..
         } = item
         {
+            if page.ignores_pointer(*block) || front.is_some_and(|b| b != *block) {
+                continue;
+            }
             let position = page
                 .transforms
                 .get(&(*block, range.start))

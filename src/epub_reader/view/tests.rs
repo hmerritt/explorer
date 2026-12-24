@@ -2794,14 +2794,18 @@ fn nested_fixed_page_projects_links_sorts_depth_and_hides_backfaces(cx: &mut Tes
         )
         .unwrap();
         assert_eq!(page.items.len(), 3);
-        assert!(matches!(&page.items[1],PageItem::Text{block:3,x,y,..} if *x==10. && *y==500.));
+        assert!(matches!(&page.items[2],PageItem::Text{block:3,x,y,..} if *x==10. && *y==500.));
         let PageItem::Text {
             block: 0,
             line,
             x,
             y,
             ..
-        } = &page.items[2]
+        } = page
+            .items
+            .iter()
+            .find(|item| matches!(item, PageItem::Text { block: 0, .. }))
+            .unwrap()
         else {
             panic!()
         };

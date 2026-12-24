@@ -1942,9 +1942,18 @@ impl Reader {
                         paint_entity.update(cx, |reader, cx| {
                             for (href, page) in reader.surfaces(page) {
                                 let marks = reader.marks(href, cx);
+                                let composite = page
+                                    .scene
+                                    .as_ref()
+                                    .and_then(|s| Some((s, s.image.as_ref()?)));
                                 for item in &page.items {
+                                    if composite.is_some() && !matches!(item, PageItem::Text { .. })
+                                    {
+                                        continue;
+                                    }
                                     match item {
                                         PageItem::Rule {
+                                            ink,
                                             math,
                                             plane,
                                             x,
@@ -1954,7 +1963,7 @@ impl Reader {
                                         } => {
                                             let pos = origin + point(px(*x), px(*y));
                                             let ink = if *math {
-                                                reader.color()
+                                                ink.unwrap_or_else(|| reader.color())
                                             } else {
                                                 rgb(if light { 0xaaaaaa } else { 0x666666 }).into()
                                             };
@@ -2034,6 +2043,9 @@ impl Reader {
                                                         ));
                                                     }
                                                 }
+                                            }
+                                            if composite.is_some() {
+                                                continue;
                                             }
                                             if let Some(image) = transform
                                                 .and_then(|t| t.image.as_ref())
@@ -2153,6 +2165,26 @@ impl Reader {
                                         }
                                     }
                                 }
+                                if let Some((scene, image)) = composite {
+                                    let extent = image.size(0);
+                                    let _ = window.paint_image(
+                                        Bounds::new(
+                                            origin
+                                                + point(
+                                                    px(scene.left + scene.offset.0),
+                                                    px(scene.top + scene.offset.1),
+                                                ),
+                                            size(
+                                                px(extent.width.0 as f32),
+                                                px(extent.height.0 as f32),
+                                            ),
+                                        ),
+                                        Default::default(),
+                                        image.clone(),
+                                        0,
+                                        false,
+                                    );
+                                }
                             }
                         });
                     });
@@ -2209,6 +2241,7 @@ impl Reader {
                         };
                         let href = href.to_owned();
                         if event.click_count >= 2 {
+                            let front = page.front_at(pos);
                             if let Some((asset, source)) =
                                 page.items.iter().rev().find_map(|item| {
                                     if let PageItem::Image {
@@ -2219,6 +2252,8 @@ impl Reader {
                                         width,
                                         height,
                                     } = item
+                                        && !page.ignores_pointer(*block)
+                                        && front.is_none_or(|b| b == *block)
                                         && Bounds::new(
                                             point(px(*x), px(*y)),
                                             size(px(*width), px(*height)),

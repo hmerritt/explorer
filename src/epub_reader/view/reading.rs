@@ -260,6 +260,10 @@ impl Reader {
 }
 
 pub(super) fn shift(page: &mut Page, dx: f32, dy: f32) {
+    if let Some(scene) = &mut page.scene {
+        scene.left += dx;
+        scene.top += dy;
+    }
     for item in &mut page.items {
         match item {
             PageItem::Text { x, y, .. }
@@ -373,7 +377,7 @@ impl Reader {
 impl Reader {
     fn layout_id(&self, geometry: PageGeometry) -> u64 {
         let key = format!(
-            "4|{}|{}|{}|{}|{:?}|{:?}",
+            "5|{}|{}|{}|{}|{:?}|{:?}",
             env!("CARGO_PKG_VERSION"),
             std::env::consts::OS,
             self.href,

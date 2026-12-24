@@ -1787,6 +1787,9 @@ const PROJECTED_MATH: &str = r#"<html><head><meta name="viewport" content="width
 </div></body></html>"#;
 
 fn projected_math_page(ch: &Chapter, w: &mut gpui::Window) -> Page {
+    fixed_sample(ch, &HashMap::new(), w)
+}
+fn fixed_sample(ch: &Chapter, images: &HashMap<usize, ImageSlot>, w: &mut gpui::Window) -> Page {
     layout_page_with_preferences(
         ch,
         ContentPoint::default(),
@@ -1800,7 +1803,7 @@ fn projected_math_page(ch: &Chapter, w: &mut gpui::Window) -> Page {
         20.,
         rgb(0).into(),
         rgb(0).into(),
-        &HashMap::new(),
+        images,
         &Preferences {
             publisher_styles: true,
             ..Default::default()
@@ -1868,4 +1871,269 @@ fn benchmark_epub_projected_math(cx: &mut TestAppContext) {
             times[10], times[19]
         );
     }
+}
+
+const CROSSING: &str = r#"<div style="position:absolute;perspective:900px;transform-style:preserve-3d">
+<img src="a.png" style="position:absolute;left:200px;top:150px;width:400px;height:200px;transform:rotateY(30deg)"/>
+<img src="b.png" style="position:absolute;left:200px;top:150px;width:400px;height:200px;transform:rotateY(-30deg)"/>
+</div>"#;
+
+fn layers_fixture(body: &str) -> (Chapter, HashMap<usize, ImageSlot>) {
+    let xml = format!(
+        r#"<html><head><meta name="viewport" content="width=800,height=600"/></head><body>{body}</body></html>"#
+    );
+    let chapter = parse_chapter(&xml, "/page.xhtml", &AtomicBool::new(false)).unwrap();
+    let images = [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]]
+        .into_iter()
+        .enumerate()
+        .map(|(i, c)| {
+            (
+                i,
+                ImageSlot::from_result(Some(ImageAsset {
+                    width: 2.,
+                    height: 2.,
+                    image: crate::image_viewer::render_image_from_rgba(
+                        image::RgbaImage::from_pixel(2, 2, image::Rgba(c)),
+                    ),
+                })),
+            )
+        })
+        .collect();
+    (chapter, images)
+}
+fn scene_pixel(p: &Page, x: f32, y: f32) -> [u8; 4] {
+    let scene = p.scene.as_ref().unwrap();
+    let image = scene.image.as_ref().unwrap();
+    let i = (x - scene.left - scene.offset.0) as usize
+        + (y - scene.top - scene.offset.1) as usize * image.size(0).width.0 as usize;
+    image.as_bytes(0).unwrap()[4 * i..4 * i + 4]
+        .try_into()
+        .unwrap()
+}
+
+#[gpui::test]
+fn crossing_planes_exchange_visible_pixels_and_click_targets(cx: &mut TestAppContext) {
+    let nested = format!(
+        "<div style='position:absolute;isolation:isolate'>{}</div>",
+        CROSSING
+            .replace(
+                "<img src=\"a.png\"",
+                "<div style='position:absolute;transform-style:preserve-3d'><img src=\"a.png\""
+            )
+            .replace("<img src=\"b.png\"", "</div><img src=\"b.png\"")
+    );
+    for body in [CROSSING, &nested] {
+        let (ch, images) = layers_fixture(body);
+        cx.add_empty_window().update(|w, _| {
+            let p = fixed_sample(&ch, &images, w);
+            assert_eq!(scene_pixel(&p, 320., 235.), [0, 0, 255, 255]);
+            assert_eq!(scene_pixel(&p, 480., 235.), [0, 255, 0, 255]);
+            assert_eq!(p.front_at(point(px(320.), px(235.))), Some(0));
+            assert_eq!(p.front_at(point(px(480.), px(235.))), Some(1));
+        });
+    }
+}
+
+#[gpui::test]
+fn isolated_groups_apply_opacity_once_and_respect_pointer_events(cx: &mut TestAppContext) {
+    let (ch, images) = layers_fixture(
+        r#"
+    <div style="position:absolute;z-index:2;opacity:50%;pointer-events:none">
+    <img src="a.png" style="position:absolute;width:60px;height:60px;z-index:-1"/>
+    <img src="b.png" style="position:absolute;width:60px;height:60px"/>
+    </div>
+    <div style="position:absolute;z-index:1">
+    <img src="c.png" style="position:absolute;width:60px;height:60px;z-index:99"/>
+    </div>"#,
+    );
+    cx.add_empty_window().update(|w, _| {
+        let p = fixed_sample(&ch, &images, w);
+        assert_eq!(scene_pixel(&p, 30., 30.), [128, 128, 0, 255]);
+        assert_eq!(p.front_at(point(px(30.), px(30.))), Some(2));
+    });
+}
+
+#[gpui::test]
+#[ignore = "measure per-pixel visibility of crossing perspective layers"]
+fn benchmark_epub_intersecting_planes(cx: &mut TestAppContext) {
+    let (ch, images) = layers_fixture(CROSSING);
+    let mut times = Vec::new();
+    cx.add_empty_window().update(|w, _| {
+        for _ in 0..21 {
+            let start = Instant::now();
+            let p = fixed_sample(&ch, &images, w);
+            times.push(start.elapsed());
+            assert_ne!(scene_pixel(&p, 320., 235.), scene_pixel(&p, 480., 235.));
+        }
+    });
+    let first = times[0];
+    times.sort();
+    eprintln!(
+        "Crossing perspective planes first {first:?} median {:?} p95 {:?}",
+        times[10], times[19]
+    );
+}
+
+#[test]
+fn tex_macros_environments_and_semantic_fallback_are_scoped() {
+    let ch = chapter(
+        r#"
+        <p>\newcommand{\bookratio}[2]{\frac{#1}{#2}}</p>
+        <p>\(\bookratio{a}{b}\)</p>
+        <p>\begin{align*}x &amp;= 1 \\ y &amp;= 2\end{align*}</p>
+        <p>\begin{pmatrix}1 &amp; 2 \\ 3 &amp; 4\end{pmatrix}</p>
+        <p><math><semantics><annotation encoding="application/x-tex">\sqrt{49}</annotation></semantics></math></p>
+        <p>\(\newcommand{\myvar}{q}\myvar\) \(\myvar\)</p>
+        <p>\newcommand{\looped}{\looped}\(\looped\)</p>
+        <pre>\begin{matrix}A\end{matrix}</pre>"#,
+    );
+    let text = all_text(&ch);
+    assert!(text.contains("(a/b)") && text.contains("√(49)"), "{text}");
+    assert!(
+        text.contains("x=1") && text.contains("y=2") && text.contains("1,2;3,4"),
+        "{text}"
+    );
+    assert!(
+        text.contains(r"q \(\myvar\)")
+            && text.contains(r"\(\looped\)")
+            && text.contains(r"\begin{matrix}"),
+        "{text}"
+    );
+    assert!(all_text(&chapter(r"<p>\(\bookratio{1}{2}\)</p>")).contains(r"\bookratio"));
+}
+
+#[gpui::test]
+fn math_display_colors_limits_and_fences(cx: &mut TestAppContext) {
+    let ch = chapter(
+        r##"<p>Before<math display="block" mathcolor="#ff0000" mathbackground="#00ff00"><mfrac><mi>a</mi><mi>b</mi></mfrac></math>After</p>
+       <p><math><mfenced open="[" close="]" separators="; |"><mi>x</mi><mi>y</mi><mi>z</mi><mi>w</mi></mfenced></math></p>
+       <p>\(\textcolor{blue}{T}\)</p>
+       <p><math><munderover><mo>∑</mo><mi>i</mi><mi>n</mi></munderover></math></p>"##,
+    );
+    let text = all_text(&ch);
+    assert!(text.contains("[x;y|z|w]") && text.contains('T'), "{text}");
+    let Block::Text {
+        text: last, kind, ..
+    } = ch.blocks.last().unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(kind.math[0].description(last), "∑ from i to n");
+    cx.add_empty_window().update(|w, _| {
+        let page = projected_math_page(&ch, w);
+        let mut colors = Vec::new();
+        let mut tokens = HashMap::new();
+        for item in &page.items {
+            match item {
+                PageItem::Rule { ink: Some(c), .. } => colors.push(c.to_rgb()),
+                PageItem::Text {
+                    line,
+                    x,
+                    y,
+                    math_image,
+                    ..
+                } => {
+                    tokens.insert(line.text.to_string(), (*x, *y));
+                    if matches!(line.text.as_ref(), "a" | "b" | "T") {
+                        let bytes = math_image.as_ref().unwrap().as_bytes(0).unwrap();
+                        assert!(
+                            bytes.chunks_exact(4).any(|p| p[3] > 0
+                                && if line.text.as_ref() == "T" {
+                                    p[0] > 250
+                                } else {
+                                    p[2] > 250
+                                }),
+                            "{}",
+                            line.text
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            colors.iter().any(|c| c.g > 0.99) && colors.iter().any(|c| c.r > 0.99),
+            "{colors:?}"
+        );
+        assert!(
+            tokens["a"].0 > 360.
+                && tokens["Before"].1 < tokens["a"].1
+                && tokens["b"].1 < tokens["After"].1
+        );
+        assert!(tokens.contains_key("T") && tokens.contains_key("[") && tokens.contains_key("]"));
+    });
+}
+
+#[gpui::test]
+fn automatic_wrappers_allow_descendants_to_compete_with_outer_layers(cx: &mut TestAppContext) {
+    for (wrapper, front) in [
+        ("", 0),
+        ("isolation:isolate", 1),
+        ("transform:translateX(0px)", 1),
+        ("z-index:-2", 1),
+    ] {
+        let (ch, images) = layers_fixture(&format!(
+            r#"
+        <div style="position:absolute;{wrapper}"><img src="a.png" style="position:absolute;z-index:5;width:60px;height:60px"/></div>
+        <img src="b.png" style="position:absolute;z-index:1;width:60px;height:60px"/>"#
+        ));
+        cx.add_empty_window().update(|w, _| {
+            let p = fixed_sample(&ch, &images, w);
+            assert_eq!(
+                p.front_at(point(px(30.), px(30.))),
+                Some(front),
+                "{wrapper}"
+            );
+            assert!(matches!(p.items.last(),Some(PageItem::Image{block,..}) if *block==front));
+            assert!(p.scene.as_ref().unwrap().image.is_none());
+        });
+    }
+}
+
+#[test]
+fn numbered_equations_count_within_a_chapter_and_annotations_fall_back() {
+    let pair = chapter(
+        r#"<p>\begin{equation}a\end{equation}</p><p>\begin{equation}b\end{equation}</p>
+        <p><math><annotation encoding="application/x-tex">\(\sqrt{64}\)</annotation></math></p>
+        <p><math><annotation encoding="application/x-tex">\Unknown{raw}</annotation></math></p>"#,
+    );
+    let text = all_text(&pair);
+    assert!(
+        text.contains("a(1)")
+            && text.contains("b(2)")
+            && text.contains("√(64)")
+            && text.contains(r"\Unknown{raw}"),
+        "{text}"
+    );
+    assert!(all_text(&chapter(r"<p>\begin{equation}c\end{equation}</p>")).contains("c(1)"));
+}
+
+#[gpui::test]
+fn aligned_rows_keep_distinct_baselines_and_aligned_operators(cx: &mut TestAppContext) {
+    let ch = chapter(
+        r"<p>\newcommand{\half}[1]{\frac{#1}{2}}</p>
+    <p>\begin{align*}x &amp;= \sqrt{9}\\ y &amp;= \half{x}\end{align*}</p>",
+    );
+    cx.add_empty_window().update(|w, _| {
+        let p = projected_math_page(&ch, w);
+        let equals = p
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                PageItem::Text {
+                    line,
+                    math_image: Some(_),
+                    x,
+                    y,
+                    ..
+                } if line.text.as_ref() == "=" => Some((*x, *y)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(equals.len(), 2, "{}", all_text(&ch));
+        assert!(
+            equals[1].1 - equals[0].1 > 15. && (equals[1].0 - equals[0].0).abs() < 1.,
+            "{equals:?}"
+        );
+    });
 }

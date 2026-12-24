@@ -15,6 +15,7 @@ mod math;
 mod pagination;
 mod projection;
 mod search;
+mod stacking;
 mod state;
 mod styling;
 mod tex;

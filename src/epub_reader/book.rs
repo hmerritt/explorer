@@ -923,9 +923,14 @@ fn parse_styled_chapter(
                 if let (Some(parent), Some(child)) = (ancestry.last(), math_children.last_mut()) {
                     match (parent.tag.as_str(), *child) {
                         ("mtable", 1..) => text.push(';', &style),
-                        ("mtr", 1..) => text.push(',', &style),
+                        ("mtr", 1..) if !text.math.equation_row() => text.push(',', &style),
                         ("mfrac", 1) => text.push('/', &style),
-                        ("mroot", 1) | ("mfenced", 1..) => text.push(',', &style),
+                        ("mroot", 1) => text.push(',', &style),
+                        ("mfenced", 1..) => {
+                            if let Some(ch) = text.math.separator(*child - 1) {
+                                text.push(ch, &style);
+                            }
+                        }
                         ("msup", 1) | ("msubsup", 2) => style.baseline = -1,
                         ("msub" | "msubsup", 1) => style.baseline = 1,
                         _ => {}
@@ -950,7 +955,8 @@ fn parse_styled_chapter(
                         style.baseline = -1;
                         text.push('(', &style);
                     }
-                    "mfrac" | "mfenced" => text.append("(", &style, true),
+                    "mfrac" => text.append("(", &style, true),
+                    "mfenced" => text.append(&text.math.fence(true), &style, true),
                     "msqrt" => text.append("√(", &style, true),
                     "mroot" => text.append("root(", &style, true),
                     "sup" => style.baseline = -1,
@@ -1210,11 +1216,11 @@ fn parse_styled_chapter(
                     }
                     table_depth = table_depth.saturating_sub(1);
                 }
-                if matches!(
-                    name.as_str(),
-                    "rt" | "mfrac" | "msqrt" | "mroot" | "mfenced"
-                ) {
+                if matches!(name.as_str(), "rt" | "mfrac" | "msqrt" | "mroot") {
                     text.push(')', &style);
+                }
+                if name == "mfenced" {
+                    text.append(&text.math.fence(false), &style, true);
                 }
                 text.math.end(text.text.len());
                 if matches!(name.as_str(), "ul" | "ol") {

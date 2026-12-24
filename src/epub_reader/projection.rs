@@ -20,6 +20,12 @@ impl Matrix {
         [0., 0., 1., 0.],
         [0., 0., 0., 1.],
     ]);
+    // The parent has flattened its descendants. Keep the projected X/Y/W,
+    // but allow a new inner 3D context to compare its own local depths.
+    pub fn with_local_depth(mut self, local: Self) -> Self {
+        self.0[2] = local.0[2];
+        self
+    }
     pub fn shift(x: f32, y: f32, z: f32) -> Self {
         let mut m = Self::ID;
         m.0[0][3] = x;
@@ -65,6 +71,18 @@ impl Matrix {
             .then_some(self)
     }
 
+    // In projected coordinates Z/W is affine in X/W and Y/W. Derive
+    // its slopes at the origin once, before page scaling and scrolling.
+    pub fn depth(self) -> Option<[f32; 3]> {
+        let (x, y, z, plane) = self.project(0., 0., 1.)?;
+        let [_, _, row, w] = self.0;
+        let dx = (row[0] - z * w[0]) / w[3];
+        let dy = (row[1] - z * w[1]) / w[3];
+        let inverse = plane.inverse().t;
+        let a = dx * inverse.sx + dy * inverse.ky;
+        let b = dx * inverse.kx + dy * inverse.sy;
+        Some([a, b, z - a * x - b * y])
+    }
     pub fn project(self, x: f32, y: f32, scale: f32) -> Option<(f32, f32, f32, Plane)> {
         let [a, b, z, w] = (self * Self::shift(x / scale, y / scale, 0.)).valid()?.0;
         if w[3] < 0.001 {
@@ -289,7 +307,7 @@ pub(super) fn parse(css: &Css, w: f32, h: f32) -> Option<Matrix> {
     None
 }
 pub(super) fn children(css: &Css, w: f32, h: f32) -> Option<Matrix> {
-    let mut m = if prop(css, "transform-style") == Some("preserve-3d") {
+    let mut m = if super::stacking::preserves_depth(css) {
         Matrix::ID
     } else {
         Matrix::scale(1., 1., 0.)

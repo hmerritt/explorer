@@ -1,11 +1,14 @@
 //! A fixed page is used only when every block fits its declared viewport.
 //! Incomplete positioning falls back to the regular accessible text flow.
 use super::projection::{self, Matrix};
-use super::transform;
 use super::{
     book::{Block, Chapter, ContentPoint},
     pagination::{ImageSlot, Page, PageGeometry, PageItem, layout_page_with_preferences},
     state::Preferences,
+};
+use super::{
+    stacking::{Layer, Scene},
+    transform,
 };
 use gpui::{Hsla, Window};
 use std::collections::{BTreeMap, HashMap};
@@ -16,6 +19,7 @@ pub(super) struct FixedPage {
     height: f32,
     boxes: HashMap<usize, Placement>,
     frames: Vec<(usize, Placement)>,
+    layers: Vec<Layer>,
     invalid: bool,
 }
 
@@ -26,7 +30,7 @@ struct Placement {
     font: f32,
     transform: Matrix,
     children: Matrix,
-    hide_back: bool,
+    layer: usize,
 }
 
 fn pixels(s: &str) -> Option<f32> {
@@ -53,6 +57,7 @@ impl FixedPage {
             height: height.filter(|v| *v > 0.)?,
             boxes: HashMap::new(),
             frames: vec![],
+            layers: vec![],
             invalid: false,
         })
     }
@@ -66,14 +71,33 @@ impl FixedPage {
         }
         let absolute = css.get("position").is_some_and(|v| v == "absolute");
         if !absolute
-            && !["transform", "perspective", "transform-style"]
-                .iter()
-                .any(|name| projection::prop(css, name).is_some())
+            && ![
+                "transform",
+                "perspective",
+                "transform-style",
+                "isolation",
+                "opacity",
+                "z-index",
+                "pointer-events",
+            ]
+            .iter()
+            .any(|name| projection::prop(css, name).is_some())
         {
             return;
         }
         let parent = self.frames.last().map(|(_, p)| *p);
+        if self.layers.len() >= 1024 {
+            self.invalid = true;
+            return;
+        }
         if let Some(area) = self.resolve(css, parent) {
+            let layer = Layer::new(
+                area.layer,
+                css,
+                parent.map(|p| &self.layers[p.layer]),
+                area.transform,
+            );
+            self.layers.push(layer);
             self.frames.push((depth, area));
             if absolute || parent.is_some() {
                 self.boxes.insert(block, area);
@@ -124,18 +148,21 @@ impl FixedPage {
         if width <= 0. || height <= 0. || width > 32768. || height > 32768. {
             return None;
         }
-        let transform = parent.map_or(Matrix::ID, |p| p.children)
-            * Matrix::shift(x, y, 0.)
-            * projection::parse(css, width, height)?;
+        let local = Matrix::shift(x, y, 0.) * projection::parse(css, width, height)?;
+        let mut transform = parent.map_or(Matrix::ID, |p| p.children) * local;
+        if super::stacking::preserves_depth(css)
+            && parent.is_some_and(|p| !self.layers[p.layer].preserve)
+        {
+            transform = transform.with_local_depth(local);
+        }
         let children = transform * projection::children(css, width, height)?;
-        let hide_back = projection::prop(css, "backface-visibility") == Some("hidden");
         Some(Placement {
             width,
             height,
             font,
             transform,
             children,
-            hide_back,
+            layer: self.layers.len(),
         })
     }
 
@@ -167,6 +194,7 @@ impl FixedPage {
             items: vec![],
             pending_images: vec![],
             transforms: HashMap::new(),
+            scene: None,
         };
         let mut raster_budget = 4_194_304;
         let mut order = Vec::new();
@@ -179,20 +207,20 @@ impl FixedPage {
                     font: 0.,
                     transform: Matrix::ID,
                     children: Matrix::ID,
-                    hide_back: false,
+                    layer: usize::MAX,
                 },
                 None => return None,
             };
-            let (_, _, depth, plane) =
-                area.transform
-                    .project(area.width * 0.5, area.height * 0.5, 1.)?;
-            if !(area.hide_back && plane.reflected()) {
-                order.push((depth, i, area));
+            let layer = self.layers.get(area.layer).cloned().unwrap_or_default();
+            if !layer.hidden {
+                order.push((layer, i, area));
             }
         }
-        // Preserve document order at equal depths, with nearer planes painted last.
-        order.sort_by(|a, b| a.0.total_cmp(&b.0));
-        for (_, i, area) in order {
+        order.sort_by(|a, b| a.0.compare(&b.0, self.width / 2., self.height / 2.));
+        let mut owners = Vec::new();
+        let mut layers = vec![Layer::default(); count];
+        for (layer, i, area) in order {
+            layers[i] = layer;
             let block = &chapter.blocks[i];
             let start = page.items.len();
             let t = area.transform;
@@ -338,6 +366,7 @@ impl FixedPage {
                 }
                 _ => return None,
             }
+            owners.resize(page.items.len(), i);
             // A transform must never move readable content outside the viewport.
             if page.items[start..].iter().any(|item| {
                 let (x, y, w, h) = page.item_bounds(item);
@@ -349,6 +378,18 @@ impl FixedPage {
                 return None;
             }
         }
+        let mut scene = Scene::new(
+            layers,
+            owners,
+            left,
+            top,
+            scale,
+            (self.width / 2., self.height / 2.),
+        );
+        if scene.needs_composition(&page) && page.pending_images.is_empty() {
+            scene.compose(&page, chapter, color, link, window, &mut raster_budget)?;
+        }
+        page.scene = Some(scene);
         Some(page)
     }
 }
