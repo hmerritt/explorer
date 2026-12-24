@@ -2365,6 +2365,7 @@ pub mod benchmark_support {
     pub struct CopyBenchmarkOutcome {
         summary: super::FileOperationSummary,
         pub progress_events: usize,
+        pub first_bytes: Option<std::time::Duration>,
     }
 
     impl Drop for CopyBenchmarkOutcome {
@@ -2473,18 +2474,26 @@ pub mod benchmark_support {
     pub fn execute_prepared_copy(
         prepared: PreparedCopyOperation,
     ) -> Result<CopyBenchmarkOutcome, String> {
+        let started = std::time::Instant::now();
+        let mut first_bytes = None;
         let mut progress_events = 0;
         let summary = super::execute_file_operation_with_progress(
             prepared.0,
             super::ConflictChoice::Replace,
             std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            |_| progress_events += 1,
+            |progress| {
+                progress_events += 1;
+                if first_bytes.is_none() && progress.copied_bytes > 0 {
+                    first_bytes = Some(started.elapsed());
+                }
+            },
         )
         .map_err(|error| format!("{error:?}"))?;
         Ok(CopyBenchmarkOutcome {
             summary,
             progress_events,
+            first_bytes,
         })
     }
 
@@ -3539,7 +3548,9 @@ fn prepare_file_operation(
             planned_destination
         };
 
-        if source.is_dir() {
+        let metadata =
+            fs::metadata(source).map_err(|error| format_path_error("read", source, error))?;
+        if metadata.is_dir() {
             let source_canonical = canonicalize_for_operation(source)?;
             let canonical_planned_destination = destination_canonical.join(
                 planned_destination
@@ -3561,11 +3572,19 @@ fn prepare_file_operation(
             }
         }
 
-        plan_path_operation(source, &planned_destination, kind, &mut steps, &mut stats)?;
+        plan_path_operation(
+            source,
+            &metadata,
+            &planned_destination,
+            true,
+            kind,
+            &mut steps,
+            &mut stats,
+        )?;
         roots.push(FileOperationRoot {
             source: source.clone(),
             destination: planned_destination,
-            source_is_dir: source.is_dir(),
+            source_is_dir: metadata.is_dir(),
         });
     }
 
@@ -3767,17 +3786,28 @@ pub(super) fn remove_existing_paths_permanently(paths: &[PathBuf]) -> Result<boo
 
 fn plan_path_operation(
     source: &Path,
+    metadata: &fs::Metadata,
     destination: &Path,
+    parent_exists: bool,
     kind: FileOperationKind,
     steps: &mut Vec<FileOperationStep>,
     stats: &mut FileOperationStats,
 ) -> Result<(), String> {
-    let metadata =
-        fs::metadata(source).map_err(|error| format_path_error("read", source, error))?;
+    // A whole new subtree needs no destination lookups. For a merge, use
+    // one lookup for both the item type and the conflict decision.
+    let target = if parent_exists {
+        match fs::metadata(destination) {
+            Ok(info) => Some(info),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(format_path_error("read", destination, error)),
+        }
+    } else {
+        None
+    };
 
     if metadata.is_dir() {
-        if destination.exists() {
-            if !destination.is_dir() {
+        if let Some(info) = &target {
+            if !info.is_dir() {
                 return Err(format!(
                     "{} already exists and is not a folder.",
                     path_display_name(destination)
@@ -3793,9 +3823,14 @@ fn plan_path_operation(
             fs::read_dir(source).map_err(|error| format_path_error("read", source, error))?
         {
             let entry = entry.map_err(|error| format_path_error("read", source, error))?;
+            let path = entry.path();
+            let metadata = child_metadata(&entry, &path)
+                .map_err(|error| format_path_error("read", &path, error))?;
             plan_path_operation(
-                &entry.path(),
+                &path,
+                &metadata,
                 &destination.join(entry.file_name()),
+                target.is_some(),
                 kind,
                 steps,
                 stats,
@@ -3807,13 +3842,13 @@ fn plan_path_operation(
                 source.to_path_buf(),
             ));
         }
-    } else if destination.is_dir() {
+    } else if target.as_ref().is_some_and(fs::Metadata::is_dir) {
         return Err(format!(
             "{} already exists and is a folder.",
             path_display_name(destination)
         ));
     } else {
-        let conflict = destination.exists();
+        let conflict = target.is_some();
         stats.total_files += 1;
         stats.total_bytes = stats.total_bytes.saturating_add(metadata.len());
         let copy_engine = copy_engine_for_paths(source, destination, conflict);
@@ -3835,6 +3870,21 @@ fn plan_path_operation(
     }
 
     Ok(())
+}
+
+fn child_metadata(_entry: &fs::DirEntry, path: &Path) -> std::io::Result<fs::Metadata> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        // Windows supplies this metadata with the directory listing. Follow
+        // junctions and symlinks through the same path lookup as before.
+        let info = _entry.metadata()?;
+        if info.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0 {
+            return Ok(info);
+        }
+    }
+    fs::metadata(path)
 }
 
 fn prepare_link_operation(
@@ -4274,22 +4324,22 @@ fn execute_copy_move_operation_with_progress_impl(
     let mut progress = job.initial_progress();
     on_progress(progress.clone());
 
-    let create_directories = job
+    let mut create_directories = job
         .steps
         .iter()
         .filter_map(|step| match step {
-            FileOperationStep::CreateDirectory(path) => Some(path.clone()),
+            FileOperationStep::CreateDirectory(path) => Some(path),
             _ => None,
         })
-        .collect::<Vec<_>>();
-    if !create_directories.is_empty() {
+        .peekable();
+    if create_directories.peek().is_some() {
         progress.phase = FileOperationPhase::Preparing;
         on_progress(progress.clone());
-        for path in &create_directories {
+        for path in create_directories {
             if cancel.load(Ordering::Relaxed) {
                 return Err(FileOperationError::Cancelled);
             }
-            match fs::create_dir(path) {
+            match time_copy_stage("create_directory", path, || fs::create_dir(path)) {
                 Ok(()) => {
                     if job.kind == FileOperationKind::Copy {
                         copy_undo.created_directories.push(path.clone());
@@ -4444,7 +4494,6 @@ fn run_parallel_file_tasks(
     let mut worker_progress = ParallelFileTaskProgress::new(tasks.len());
 
     std::thread::scope(|scope| {
-        let tasks = tasks.to_vec();
         let cancel_for_workers = cancel.clone();
         scope.spawn(move || {
             let result = pool.install(|| {
@@ -9038,6 +9087,35 @@ mod tests {
     }
 
     #[test]
+    fn folder_copy_checks_existing_branches_before_creating_new_ones() {
+        let temp = TempDir::new();
+        let source = temp.path().join("folder");
+        let destination = temp.path().join("destination");
+        let target = destination.join("folder");
+        fs::create_dir_all(source.join("new/empty")).unwrap();
+        fs::create_dir_all(source.join("merge")).unwrap();
+        fs::create_dir_all(target.join("merge")).unwrap();
+        fs::write(source.join("new/a"), b"new").unwrap();
+        fs::write(source.join("merge/b"), b"replacement").unwrap();
+        fs::create_dir(target.join("merge/b")).unwrap();
+        let prepare =
+            || prepare_copy_paths_to_directory(std::slice::from_ref(&source), &destination);
+        assert!(prepare().is_err());
+        assert!(!target.join("new").exists());
+
+        fs::remove_dir(target.join("merge/b")).unwrap();
+        fs::write(target.join("merge/b"), b"keep").unwrap();
+        let batch = prepared_conflict_batch(prepare());
+        assert_eq!(batch.conflicts.len(), 1);
+        assert_eq!(batch.conflicts[0].destination, target.join("merge/b"));
+        assert!(!target.join("new").exists());
+        execute_file_operation(batch.into_job(), ConflictChoice::Skip).unwrap();
+        assert!(target.join("new/empty").is_dir());
+        assert_eq!(fs::read(target.join("new/a")).unwrap(), b"new");
+        assert_eq!(fs::read(target.join("merge/b")).unwrap(), b"keep");
+    }
+
+    #[test]
     fn copy_progress_reserves_full_completion_for_finished_operations() {
         let temp = TempDir::new();
         let source = temp.path().join("empty");
@@ -9330,13 +9408,19 @@ mod tests {
     }
 
     #[test]
-    fn progress_copy_reports_intermediate_bytes_for_parallel_large_file() {
+    fn resumed_parallel_copy_reports_intermediate_bytes_for_large_file() {
         let temp = TempDir::new();
         let source = temp.path().join("large.bin");
         let destination = temp.path().join("destination");
         fs::create_dir(&destination).expect("create destination");
         let data = vec![5; COPY_BUFFER_SIZE * 9 + 128];
         fs::write(&source, &data).expect("create source");
+        // A fresh APFS or reflink copy may be atomic. A saved prefix forces
+        // a streamed transfer on every filesystem.
+        let prefix = 1024;
+        let partial =
+            crate::explorer::resumable_copy::partial_path_for(&destination.join("large.bin"));
+        fs::write(partial, &data[..prefix]).unwrap();
         let total_bytes = data.len() as u64;
         let job = ready_job(prepare_copy_paths_to_directory(
             std::slice::from_ref(&source),
@@ -9358,7 +9442,7 @@ mod tests {
         assert_eq!(summary.destination_paths, vec![copied]);
         assert!(progress_events.iter().any(|progress| {
             progress.phase == FileOperationPhase::Copying
-                && progress.copied_bytes > 0
+                && progress.copied_bytes > prefix as u64
                 && progress.copied_bytes < total_bytes
         }));
         assert_eq!(

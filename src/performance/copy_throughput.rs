@@ -1,6 +1,6 @@
 use std::{
     fs::{self, File},
-    io::{self, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     time::Instant,
 };
@@ -8,7 +8,9 @@ use std::{
 use serde::Serialize;
 use tempfile::Builder;
 
-use crate::benchmark_support::{copy_paths, set_copy_parallelism, set_fresh_copy_tuning};
+use crate::benchmark_support::{
+    execute_prepared_copy, prepare_copy, set_copy_parallelism, set_fresh_copy_tuning,
+};
 
 const MIB: u64 = 1024 * 1024;
 const HELP: &str = "explorer-bench copy-throughput --source-root DIR --destination-root DIR
@@ -230,6 +232,50 @@ fn output_shape(path: &Path) -> io::Result<(u64, u64)> {
     Ok(totals)
 }
 
+// Run after the clock stops. Equal totals alone miss corrupt or misplaced data.
+fn verify_copy(source: &Path, output: &Path, buffers: &mut [Vec<u8>; 2]) -> io::Result<()> {
+    let expected = fs::metadata(source)?;
+    let actual = fs::symlink_metadata(output)?;
+    if expected.file_type() != actual.file_type() {
+        return Err(io::Error::other(format!(
+            "wrong type at {}",
+            output.display()
+        )));
+    }
+    if expected.is_dir() {
+        for entry in fs::read_dir(source)? {
+            let entry = entry?;
+            verify_copy(&entry.path(), &output.join(entry.file_name()), buffers)?;
+        }
+        return Ok(());
+    }
+    if expected.len() != actual.len()
+        || expected.modified()? != actual.modified()?
+        || expected.permissions().readonly() != actual.permissions().readonly()
+    {
+        return Err(io::Error::other(format!(
+            "metadata mismatch at {}",
+            output.display()
+        )));
+    }
+    let mut original = File::open(source)?;
+    let mut copied = File::open(output)?;
+    let mut remaining = expected.len();
+    while remaining > 0 {
+        let n = remaining.min(buffers[0].len() as u64) as usize;
+        original.read_exact(&mut buffers[0][..n])?;
+        copied.read_exact(&mut buffers[1][..n])?;
+        if buffers[0][..n] != buffers[1][..n] {
+            return Err(io::Error::other(format!(
+                "content mismatch at {}",
+                output.display()
+            )));
+        }
+        remaining -= n as u64;
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Engine {
@@ -244,6 +290,8 @@ struct Sample {
     round: usize,
     engine: Engine,
     elapsed_ms: f64,
+    preparation_ms: Option<f64>,
+    first_bytes_ms: Option<f64>,
     mib_per_second: f64,
     files_per_second: f64,
     progress_events: Option<usize>,
@@ -289,6 +337,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn validation_detects_equal_length_corruption_after_timing() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        let target = root.path().join("target");
+        fs::write(&source, b"original").unwrap();
+        fs::write(&target, b"originaX").unwrap();
+        let modified =
+            filetime::FileTime::from_last_modification_time(&fs::metadata(&source).unwrap());
+        filetime::set_file_mtime(&target, modified).unwrap();
+        let error = verify_copy(&source, &target, &mut [vec![0; 3], vec![0; 3]]).unwrap_err();
+        assert!(error.to_string().contains("content mismatch"));
+    }
+
+    #[test]
     fn sample_uses_fresh_output_and_cleans_it_up() {
         let root = tempfile::tempdir().unwrap();
         let destination = tempfile::tempdir().unwrap();
@@ -303,6 +365,8 @@ mod tests {
 
         assert!(sample.mib_per_second.is_finite());
         assert!(sample.progress_events.unwrap() > 0);
+        assert!(sample.preparation_ms.unwrap() <= sample.first_bytes_ms.unwrap());
+        assert!(sample.first_bytes_ms.unwrap() <= sample.elapsed_ms);
         assert_eq!(fs::read_dir(destination.path()).unwrap().count(), 0);
         assert_eq!(output_shape(&tree).unwrap(), (2, 4097));
     }
@@ -320,29 +384,42 @@ fn run_sample(
         .tempdir_in(destination_root)
         .map_err(|e| format!("create sample destination: {e}"))?;
     let started = Instant::now();
-    let (elapsed, progress_events) = match engine {
+    let (elapsed, preparation_ms, first_bytes_ms, progress_events) = match engine {
         Engine::Explorer | Engine::ExplorerControl => {
-            let outcome = copy_paths(&[source.to_owned()], destination.path(), false)?;
-            (started.elapsed(), Some(outcome.progress_events))
+            let job = prepare_copy(&[source.to_owned()], destination.path(), false)?;
+            let preparation = started.elapsed();
+            let outcome = execute_prepared_copy(job)?;
+            (
+                started.elapsed(),
+                Some(preparation.as_secs_f64() * 1000.0),
+                outcome
+                    .first_bytes
+                    .map(|t| (preparation + t).as_secs_f64() * 1000.0),
+                Some(outcome.progress_events),
+            )
         }
         #[cfg(target_os = "windows")]
         Engine::WindowsShell => {
             shell::copy(source, destination.path())?;
-            (started.elapsed(), None)
+            (started.elapsed(), None, None, None)
         }
     };
-    let shape = output_shape(
-        &destination
-            .path()
-            .join(source.file_name().expect("fixture name")),
-    )
-    .map_err(|e| format!("inspect {engine:?} output: {e}"))?;
+    let output = destination
+        .path()
+        .join(source.file_name().expect("fixture name"));
+    let shape = output_shape(&output).map_err(|e| format!("inspect {engine:?} output: {e}"))?;
     if shape != (files, bytes) {
         return Err(format!(
             "{engine:?} output has {} files and {} bytes, expected {files} files and {bytes} bytes",
             shape.0, shape.1
         ));
     }
+    verify_copy(
+        source,
+        &output,
+        &mut [vec![0; MIB as usize], vec![0; MIB as usize]],
+    )
+    .map_err(|e| format!("verify {engine:?} output: {e}"))?;
     destination
         .close()
         .map_err(|e| format!("remove sample output: {e}"))?;
@@ -351,6 +428,8 @@ fn run_sample(
         round,
         engine,
         elapsed_ms: seconds * 1000.0,
+        preparation_ms,
+        first_bytes_ms,
         mib_per_second: bytes as f64 / MIB as f64 / seconds,
         files_per_second: files as f64 / seconds,
         progress_events,

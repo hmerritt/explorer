@@ -602,10 +602,15 @@ On Windows it alternates Explorer with a headless Shell copy through
 warm-up copy and seven measured copies per workload by default. JSON includes
 each duration, median MiB/s and files/s for measured copies, scratch paths, and
 experiment settings. OS filesystem caching is managed by the host. Compare
-reports from the same machine, drive pair, and build profile. Output shape is
-checked outside each timed interval. The runner measures the file operation
-and counts progress callbacks. A separate Ctrl+C and Ctrl+V check includes the
-window and clipboard path.
+reports from the same machine, drive pair, and build profile. After each timed
+copy, the runner checks the file count, relative paths, file types, lengths,
+modification times, read-only flags and every byte. Use filesystems with
+compatible timestamp precision. These checks warm the filesystem cache.
+For the app, `preparation_ms` and `first_bytes_ms` measure time from the start
+of planning through preparation and through the first positive progress
+report, respectively. Both are included in `elapsed_ms`. The runner also
+counts progress callbacks. A separate desktop paste includes the window
+and clipboard path.
 [Windows Shell API documentation](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-ifileoperation-performoperations)
 
 Use `--case large|small|mixed` for a single workload and `--samples N` to change
@@ -615,8 +620,204 @@ the sample count. Use `--buffer-kib 32|256|1024|4096`, `--batch-progress`, or
 fixture, using the requested buffer size. This helps compare buffer sizes
 when drive throughput varies from run to run. Add `--compare-unbatched` with
 `--batch-progress` to compare batched and unbatched progress in the same run.
-`--diagnostics` enables the existing stage logs for one Explorer copy per
-selected workload. Keep diagnostics off when collecting throughput numbers.
+Explicit `--buffer-kib` or `--batch-progress` options select the previous
+buffered writer for that engine. Leave both unset and pass
+`--compare-buffer-kib 32` to interleave the default transfer with the old
+writer using the same folder planner. Use `--diagnostics` separately to log
+directory creation, transfer method, writing, flush, metadata and publication.
+A fallback can log multiple methods for one file. Worker timings overlap.
+Keep diagnostics off when collecting throughput numbers.
+
+### How new files are copied
+
+For a new destination without a saved partial, the first choice is a
+filesystem clone. macOS tries `fclonefileat`, Linux tries `FICLONE`, and
+Windows tries duplicate extents on volumes advertising block refcounting.
+Windows copies any unaligned tail separately. Report clones separately
+from physical transfers. Their logical MiB/s can exceed device bandwidth.
+
+On conventional filesystems Linux uses bounded `copy_file_range` requests.
+For large files macOS can use `fcopyfile` and Windows can use unbuffered
+`CopyFile2`. The portable loop uses up to 1 MiB per active file. Replacements,
+resumes and copy-based moves retain their existing checks. A fresh copy
+still waits for its normal flush and publishes the partial after metadata
+and any requested read-back. The worker cap remains 16.
+
+### Native copy measurements, 2026-12-24
+
+The starting release was `a28da57`. The host ran Windows 11 Pro build 26300
+on a Ryzen 9 9950X3D. The three NTFS volumes were on separate physical drives.
+C: was a Crucial CT4000T705SSD3 NVMe drive with about 335 GiB free, D: a
+Sabrent Rocket Q NVMe drive with 172 GiB free and H: a Seagate ST8000DM004
+SATA hard drive with 5.2 TiB free. Caches were OS-managed. Security and
+indexing settings stayed unchanged. Normal durability was on and optional
+read-back was off. None of these results used a block clone.
+
+#### Choosing the Windows transfer method
+
+A separate 1 GiB screen rotated five strategies over three rounds. Each
+time includes the final flush. SHA-256 was checked afterwards. Median times
+in milliseconds were as follows.
+
+| Destination from C: | 32 KiB | 1 MiB | Overlapped 1 MiB | Buffered CopyFile2 | Unbuffered CopyFile2 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| C: | 2,504 | 2,456 | 2,390 | 1,609 | 1,236 |
+| D: | 924 | 802 | 769 | 706 | 451 |
+
+Kernel file tracing was denied on this host, so Windows Explorer's exact
+flush policy remains unconfirmed. The app keeps its existing flush before
+publication. Windows cancellation probes found that stopping CopyFile2
+could delete the destination. Pausing retained a restart record and
+speculative bytes. The app restores the beginning from the source and trims
+to the reported prefix. The resume test checks the prefix and verifies the
+completed file.
+
+#### Comparing the writers
+
+An intermediate release build alternated the new transfer, the 32 KiB
+control and headless `IFileOperation` on each fixture. Use
+`--compare-buffer-kib 32` with no other tuning. One warm-up preceded seven
+measured rounds. The two app paths shared the new planner. Subsequent changes
+added a source-change check, cancellation handling and diagnostics. Builds
+and unit tests ran during part of this screen. Treat these numbers as a
+comparison of transfer strategies. Use the desktop results for comparisons
+with Windows Explorer.
+
+| Route | Data | New median (range), ms | 32 KiB median, ms | Shell median, ms | Wins vs 32 KiB | Wins vs Shell |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| C: → C: | 4 GiB | 5,862 (5,232–10,437) | 8,224 | 5,548 | 5/7 | 4/7 |
+| C: → D: | 4 GiB | 3,735 (1,543–10,557) | 8,183 | 16,421 | 6/7 | 7/7 |
+| C: → C: | Mixed | 894 (641–1,167) | 940 | 729 | 6/7 | 1/7 |
+| C: → D: | Mixed | 342 (335–9,956) | 347 | 573 | 4/7 | 6/7 |
+
+A 4 GiB transfer produced 4,106 app progress events, down from 131,082.
+Mixed-tree medians differed by only 46 ms and 5 ms between writers. The
+9,956 ms cross-drive outlier makes a general mixed-tree speedup uncertain.
+The separate headless results and the earlier desktop trials both show
+substantial variability on these drives.
+
+Separate 4 GiB diagnostic runs logged `copyfile2` on both routes. On C: the
+write took 3,582 ms and the flush took 2.55 ms. On D: the write took
+1,558 ms and the flush took 0.96 ms. Metadata plus publication took less
+than 2 ms on each. These are single observations outside the timed series.
+
+#### Hard-drive check
+
+The starting release copied the mixed tree on H: in 14.81 s after one
+warm-up. Direct I/O for the 16 MiB files regressed that workload. A screen
+with one warm-up and one measured run at each worker count took 28.33 s
+with one worker, 30.35 s with four, 34.44 s with eight and 35.65 s with 16.
+
+Windows now queries the [device seek penalty](https://learn.microsoft.com/en-us/windows/win32/api/winioctl/ns-winioctl-device_seek_penalty_descriptor)
+on the actual mounts before using direct I/O. If either reports a seek
+penalty, files of at least 1 MiB use cached 32 KiB transfers after checking
+clone support. Diagnostics on H: confirmed 64 files on that path and 64 on
+the small-file path. The worker limit stayed unchanged.
+
+On the final release build, H: → H: took 13.15 s at the median against
+13.60 s for the control. The three paired times in seconds were 13.15/13.60,
+13.35/13.70 and 12.92/13.59 after warm-ups of 23.25/13.52. This addresses
+the regression on the tested hard drive. The short run cannot establish a
+speedup for other drives.
+
+#### Desktop pastes
+
+The desktop harness placed one file or one folder on the clipboard,
+verified the destination window and timed Ctrl+V until all expected files
+had the final names and lengths and could be opened exclusively. It polled
+every 25 ms for single files and the mixed tree, and every 150 ms for the
+small tree. This includes completion detection and opening every output
+file. UI repaint time was not measured separately. Relative paths, SHA-256
+and last-write times (within two seconds) were checked after each paste.
+Each new paste started with an empty destination. Order alternated after a
+warm-up pair. An interrupted sequence lost focus before a paste and was
+discarded. Compilation overlapped parts of the session. The results include
+outliers and describe a working desktop with OS-managed caches.
+
+The starting release had one verified paste per case. The app and Windows
+Explorer took 11.60/11.90 s on C: and 2.64/1.57 s across drives for 4 GiB.
+The 10,000-file tree took 11.93/31.59 s and 8.17/22.39 s respectively.
+The mixed tree took 1.09/0.71 s and 0.40/0.57 s. Single observations are
+insufficient to estimate a before/after speedup. In particular, the app
+already had a lead on small files.
+
+The release series used the new copy engine. The single-file and small-tree
+runs preceded the Windows seek-penalty check. The mixed-tree run included
+it. Both NVMe drives reported no seek penalty. Each entry below gives the
+median and full range in milliseconds for seven measured pairs.
+
+| Route | Data | App, ms | Windows Explorer, ms | App wins |
+| --- | --- | ---: | ---: | ---: |
+| C: → C: | 4 GiB | 4843.7 (3795.7–10102.3) | 5807.3 (3647.4–9011.9) | 4/7 |
+| C: → D: | 4 GiB | 1597.8 (1538.3–11277.7) | 1514.6 (1247.2–5838.3) | 2/7 |
+| C: → C: | 10,000 files | 8909.8 (8628.6–17761.3) | 27199.0 (27037.0–52889.6) | 7/7 |
+| C: → D: | 10,000 files | 7802.2 (7649.6–7857.8) | 21610.6 (21228.9–21726.0) | 7/7 |
+| C: → C: | Mixed | 709.1 (256.0–1167.7) | 631.1 (605.3–636.1) | 3/7 |
+| C: → D: | Mixed | 381.5 (369.3–403.0) | 578.8 (567.0–585.6) | 7/7 |
+| C: → C: | 4 KiB | 34.5 (33.1–34.7) | 59.3 (58.3–69.0) | 7/7 |
+| C: → D: | 4 KiB | 42.5 (33.3–44.0) | 58.5 (44.1–70.7) | 7/7 |
+
+The app led all pairs for the small-file trees and the cross-drive mixed
+tree. The same-drive 4 GiB median favoured the app but only four pairs did.
+Windows Explorer led the cross-drive 4 GiB and same-drive mixed medians.
+The 4 KiB differences are near the polling interval. Single-file copies
+across drives and the variability of same-drive mixed writes remain the
+main areas to investigate.
+
+In a separate session the final build lost both 4 GiB checks. After one
+warm-up, the app and Windows Explorer took 3.01/1.00 s on C: and 1.54/1.00 s
+across drives. Warm-ups took 4.10/1.26 s and 1.53/1.23 s respectively.
+The same-drive lead in the seven-pair series did not reproduce.
+
+Final-build diagnostics selected CopyFile2 for all 32 large members of
+each NVMe mixed tree. Separate headless 10,000-file samples took 16.79 s
+and 7.27 s. Preparation took 12.8 and 11.1 ms, with first reported bytes
+at 59.4 and 46.4 ms. Further scan parallelism would have had little effect
+on these totals.
+
+<details>
+<summary>Warm-up and individual desktop paste times in milliseconds</summary>
+
+| Route | Data | Engine | Warm-up | Measured rounds 1–7 |
+| --- | --- | --- | ---: | --- |
+| C: → C: | 4 GiB | App | 23563.8 | 6410.8, 4357.6, 4843.7, 7792.9, 10102.3, 4282.6, 3795.7 |
+| C: → C: | 4 GiB | Windows | 23168.1 | 9011.9, 8178.8, 6391.2, 4606.3, 5807.3, 3647.4, 4764.2 |
+| C: → D: | 4 GiB | App | 1561.0 | 1597.8, 1565.4, 1538.3, 11277.7, 1542.1, 4697.6, 1604.9 |
+| C: → D: | 4 GiB | Windows | 1265.5 | 1247.2, 5838.3, 1514.6, 1351.7, 1313.4, 1537.9, 1782.4 |
+| C: → C: | 10,000 files | App | 9108.8 | 8909.8, 8883.7, 9585.9, 8920.2, 8628.6, 17761.3, 8815.2 |
+| C: → C: | 10,000 files | Windows | 27237.4 | 27073.2, 27045.8, 27037.0, 27199.0, 30316.8, 52889.6, 31270.9 |
+| C: → D: | 10,000 files | App | 7890.6 | 7649.6, 7835.2, 7727.6, 7857.8, 7852.6, 7723.3, 7802.2 |
+| C: → D: | 10,000 files | Windows | 23107.8 | 21228.9, 21610.6, 21631.7, 21726.0, 21557.5, 21619.0, 21518.3 |
+| C: → C: | Mixed | App | 324.5 | 259.4, 256.0, 439.3, 1167.7, 1110.7, 713.9, 709.1 |
+| C: → C: | Mixed | Windows | 682.6 | 631.1, 632.1, 632.3, 606.5, 605.3, 607.6, 636.1 |
+| C: → D: | Mixed | App | 383.4 | 370.0, 403.0, 386.5, 381.3, 381.5, 369.3, 395.4 |
+| C: → D: | Mixed | Windows | 602.8 | 585.5, 567.0, 585.6, 578.8, 578.8, 574.6, 569.6 |
+| C: → C: | 4 KiB | App | 33.4 | 34.5, 34.7, 33.1, 34.6, 34.5, 33.3, 33.2 |
+| C: → C: | 4 KiB | Windows | 74.2 | 59.3, 67.9, 58.8, 68.9, 58.8, 69.0, 58.3 |
+| C: → D: | 4 KiB | App | 34.2 | 33.3, 33.4, 42.7, 42.7, 42.5, 44.0, 41.7 |
+| C: → D: | 4 KiB | Windows | 58.6 | 44.4, 70.7, 44.1, 70.4, 58.5, 69.7, 58.2 |
+
+</details>
+
+#### Coverage and limits
+
+- Windows passed `cargo check --locked`, the all-targets check with
+  `benchmarks`, 2,633 tests with nine ignored on `cargo test --locked --all-targets`
+  and 127 copy-related tests with `benchmarks`. The desktop trials exercised
+  paste. Drag, conflict choices, pause, cancellation, termination, resume,
+  undo and move safeguards were covered by automated tests. All 12
+  `resumable_copy` Criterion smoke cases passed.
+- Ubuntu 24.04 under WSL passed 123 copy-related tests. A diagnostic mixed
+  tree used `copy_file_range` for all 128 files on ext4 and switched to
+  buffered transfers for all 128 from ext4 to tmpfs. Both passed validation.
+  Linux release throughput was not measured.
+- The isolated macOS transfer module type-checked for Apple silicon.
+  No macOS runtime, ReFS volume or reflink-capable Linux mount was available.
+  Successful native clones need verification on those filesystems. Check
+  method logs and confirm independent edits and deletion on each.
+- Reverse-direction NVMe transfers, separate volumes on a single physical
+  drive, cold-cache runs, sustained unverified back-to-back pastes and
+  dedicated CPU, memory and pause-latency comparisons remain unmeasured.
 
 ### Windows measurements, 2026-12-10
 
@@ -678,7 +879,7 @@ mixed-tree results fell on both the same-drive NVMe and HDD. The paired
 256 KiB and 4 MiB trials fell short of the 10% improvement threshold.
 Batching alone reduced the median 4 GiB callback count from 131,082 to 87.
 
-The application ships the new optional read-back default and retains its 32 KiB
+The December 10 build shipped the new optional read-back default and retained its 32 KiB
 buffer, progress cadence, and worker policy. The combined change fell below
 the threshold in the same-drive repeat and slowed the HDD mixed tree in all
 three measured pairs. In a 30-sample Criterion comparison on C: with normal

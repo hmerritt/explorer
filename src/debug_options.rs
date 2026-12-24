@@ -240,6 +240,18 @@ pub(crate) fn copy_fast_enabled() -> bool {
     .copy_fast()
 }
 
+pub(crate) fn log_copy_method(method: &'static str, path: &Path, bytes: u64) {
+    let options = DebugOptions {
+        flags: PROCESS_DEBUG_FLAGS.load(Ordering::Relaxed),
+    };
+    if options.copy_timings() {
+        eprintln!(
+            "[copy] method={method} bytes={bytes} path={}",
+            path.display()
+        );
+    }
+}
+
 /// Log both ends of a blocking copy step so an outstanding wait is identifiable.
 pub(crate) fn time_copy_stage<T>(
     stage: &'static str,

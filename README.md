@@ -118,6 +118,11 @@ read-back. When the key is omitted, copy-based moves keep their previous
 verification default. Resuming, delta replacement, and rename fallback still
 perform their required checks.
 
+When the filesystem supports copy-on-write, Explorer automatically tries
+to clone new files. The copy is independent. Editing or deleting either file
+leaves the other intact. Shared blocks can save space initially, and later
+edits can require more free space.
+
 - macOS: `~/.config/explorer/settings.json`
 - Linux: `${XDG_CONFIG_HOME:-~/.config}/explorer/settings.json`
 - Windows: `%USERPROFILE%/.config/explorer/settings.json`

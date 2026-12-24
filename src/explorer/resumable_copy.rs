@@ -21,6 +21,8 @@ use crate::explorer::filesystem::{
     preserve_file_metadata,
 };
 
+mod fresh;
+
 pub(super) const RSYNC_MIN_BLOCK_SIZE: usize = 700;
 const RSYNC_MAX_BLOCK_SIZE: usize = 128 * 1024;
 const RSYNC_WRITE_SIZE: usize = 32 * 1024;
@@ -54,6 +56,14 @@ struct LiteralCopyTuning {
 }
 
 impl LiteralCopyTuning {
+    fn overridden() -> bool {
+        #[cfg(feature = "benchmarks")]
+        return FRESH_COPY_BUFFER_OVERRIDE.load(Ordering::Relaxed) != 0
+            || FRESH_COPY_BATCH_PROGRESS.load(Ordering::Relaxed);
+        #[cfg(not(feature = "benchmarks"))]
+        false
+    }
+
     const STANDARD: Self = Self {
         buffer_size: RSYNC_IO_BUFFER_SIZE,
         batch_progress: false,
@@ -491,7 +501,8 @@ fn copy_with_delta_progress_impl(
     let resume_partial = partial_resume_state(&partial)?;
     let verified_before_existing_check = progress.verified_bytes;
 
-    if destination.is_file() {
+    let existing_file = destination.is_file();
+    if existing_file {
         let same_data = match options.sync_mode {
             CopySyncMode::RsyncUpdate => {
                 destination_quick_matches_source(&metadata, destination).unwrap_or(false)
@@ -542,7 +553,7 @@ fn copy_with_delta_progress_impl(
     let basis = if resume_partial {
         None
     } else {
-        destination.is_file().then(|| destination.to_path_buf())
+        existing_file.then(|| destination.to_path_buf())
     };
 
     let should_verify_after_write =
@@ -581,7 +592,7 @@ fn copy_with_delta_progress_impl(
             source,
             basis.as_deref(),
             &partial,
-            source_len,
+            &metadata,
             block_size,
             cancel,
             progress,
@@ -818,18 +829,13 @@ fn write_delta_scratch(
     source: &Path,
     basis: Option<&Path>,
     scratch: &Path,
-    source_len: u64,
+    metadata: &fs::Metadata,
     block_size: usize,
     cancel: &Arc<AtomicBool>,
     progress: &mut FileOperationProgress,
     on_progress: &mut impl FnMut(FileOperationProgress),
     options: CopyOptions,
 ) -> io::Result<DeltaCopyStats> {
-    if scratch.exists() {
-        progress.begin_finalizing(on_progress);
-        fs::remove_file(scratch)?;
-    }
-
     let signatures = if let Some(basis) = basis {
         progress.phase = FileOperationPhase::Indexing;
         progress.current_item = Some(basis.to_path_buf());
@@ -845,7 +851,26 @@ fn write_delta_scratch(
     progress.current_item = Some(source.to_path_buf());
     on_progress(progress.clone());
 
-    let mut output = File::create(scratch)?;
+    // The same writer serves cross-device moves and delta replacements. Only
+    // an ordinary copy without a basis or a saved prefix can use a new backend.
+    if basis.is_none()
+        && progress.kind == crate::explorer::filesystem::FileOperationKind::Copy
+        && !LiteralCopyTuning::overridden()
+    {
+        return fresh::write(
+            source,
+            scratch,
+            metadata,
+            cancel,
+            progress,
+            on_progress,
+            options,
+        );
+    }
+
+    // A partial created since the resume check belongs to another operation.
+    let source_len = metadata.len();
+    let mut output = File::create_new(scratch)?;
     let mut stats = DeltaCopyStats::default();
     let mut basis_file = if basis.is_some() {
         Some(File::open(basis.expect("basis path"))?)
@@ -2463,6 +2488,107 @@ mod tests {
     }
 
     #[test]
+    fn fresh_copy_rejects_a_source_that_grows_during_transfer() {
+        let temp = TempDir::new();
+        let source = temp.path().join("source.bin");
+        let destination = temp.path().join("copy.bin");
+        fs::write(&source, b"initial").unwrap();
+        let mut changed = false;
+        let error = copy_with_delta_progress_with_options(
+            &source,
+            &destination,
+            &Arc::new(AtomicBool::new(false)),
+            &mut test_progress(7),
+            &mut |p| {
+                if !changed && p.copied_bytes > 0 {
+                    fs::write(&source, b"initial plus new bytes").unwrap();
+                    changed = true;
+                }
+            },
+            CopyOptions::default(),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(!destination.exists());
+        assert_eq!(fs::read(&source).unwrap(), b"initial plus new bytes");
+    }
+
+    #[test]
+    fn fresh_copy_does_not_overwrite_a_partial_created_during_preparation() {
+        let temp = TempDir::new();
+        let source = temp.path().join("source.bin");
+        let destination = temp.path().join("copy.bin");
+        let partial = partial_path_for(&destination);
+        fs::write(&source, b"new").unwrap();
+        let mut created = false;
+        let error = copy_with_delta_progress_with_options(
+            &source,
+            &destination,
+            &Arc::new(AtomicBool::new(false)),
+            &mut test_progress(3),
+            &mut |p| {
+                if !created && p.phase == FileOperationPhase::Copying {
+                    fs::write(&partial, b"another copy").unwrap();
+                    created = true;
+                }
+            },
+            CopyOptions::default(),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert!(!destination.exists());
+        assert_eq!(fs::read(&partial).unwrap(), b"another copy");
+    }
+
+    #[test]
+    fn large_fresh_copy_cancel_preserves_a_valid_prefix_for_verified_resume() {
+        let temp = TempDir::new();
+        let source = temp.path().join("large-source.bin");
+        let destination = temp.path().join("large-output.bin");
+        let data: Vec<u8> = (0..9 * 1024 * 1024 + 413)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        fs::write(&source, &data).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut progress = test_progress(data.len() as u64);
+        let options =
+            CopyOptions::rsync_update(CopyDurability::Safe).with_post_write_verification(false);
+        let result = copy_with_delta_progress_with_options(
+            &source,
+            &destination,
+            &cancel,
+            &mut progress,
+            &mut |p| {
+                if p.copied_bytes > 0 {
+                    cancel.store(true, Ordering::Release);
+                }
+            },
+            options,
+        );
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert!(!destination.exists());
+        let partial = partial_path_for(&destination);
+        let prefix = fs::read(&partial).unwrap();
+        assert!(!prefix.is_empty());
+        assert!(data.starts_with(&prefix));
+        assert_eq!(prefix.len() as u64, progress.copied_bytes);
+
+        let mut resumed = test_progress(data.len() as u64);
+        copy_with_delta_progress_with_options(
+            &source,
+            &destination,
+            &Arc::new(AtomicBool::new(false)),
+            &mut resumed,
+            &mut |_| {},
+            options,
+        )
+        .unwrap();
+        assert_eq!(resumed.verified_bytes, data.len() as u64);
+        assert_eq!(fs::read(&destination).unwrap(), data);
+        assert!(!partial.exists());
+    }
+
+    #[test]
     fn cancelled_resume_appends_to_same_partial_and_later_resumes() {
         let temp = TempDir::new();
         let source = temp.path().join("source.bin");
@@ -2471,6 +2597,9 @@ mod tests {
             .map(|index| (index % 251) as u8)
             .collect::<Vec<_>>();
         fs::write(&source, &data).expect("write source");
+        // Exercise two actual resumes even when a fresh file can be cloned
+        // atomically, without an intermediate copy callback.
+        fs::write(partial_path_for(&destination), &data[..1024]).unwrap();
 
         let cancel = Arc::new(AtomicBool::new(false));
         let mut progress = test_progress(data.len() as u64);
@@ -2482,7 +2611,7 @@ mod tests {
             &cancel,
             &mut progress,
             &mut |progress| {
-                if progress.copied_bytes > 0 && !requested_cancel {
+                if progress.copied_bytes > 1024 && !requested_cancel {
                     requested_cancel = true;
                     cancel.store(true, Ordering::Relaxed);
                 }
