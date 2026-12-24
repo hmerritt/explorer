@@ -6,10 +6,12 @@ use super::{
 };
 use gpui::{Hsla, Window, px};
 use std::ops::Range;
+mod opentype;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Expr {
     tag: String,
+    attributes: String,
     pub range: Range<usize>,
     children: Vec<Expr>,
 }
@@ -63,7 +65,7 @@ impl Capture {
     pub fn active(&self) -> bool {
         !self.stack.is_empty()
     }
-    pub fn start(&mut self, name: &str, offset: usize) {
+    pub fn start(&mut self, name: &str, offset: usize, tag: &quick_xml::events::BytesStart<'_>) {
         if self.disabled || (!self.active() && name != "math") {
             return;
         }
@@ -75,6 +77,7 @@ impl Capture {
         self.count += 1;
         self.stack.push(Expr {
             tag: name.into(),
+            attributes: opentype::attributes(tag),
             range: offset..offset,
             children: vec![],
         });
@@ -125,6 +128,7 @@ impl Layout {
     }
     fn rule(&mut self, x: f32, y: f32, width: f32, size: f32) {
         self.items.push(PageItem::Rule {
+            plane: None,
             math: true,
             x,
             y,
@@ -177,6 +181,7 @@ impl Typesetter<'_> {
             below,
             items: vec![PageItem::Text {
                 radical: None,
+                math_image: None,
                 block: self.block,
                 range,
                 line,
@@ -355,7 +360,10 @@ impl Typesetter<'_> {
         let mut pos = start;
         while pos < self.text.len() {
             let (part, end) = if let Some(e) = formulas.next_if(|e| e.range.start == pos) {
-                (self.expr(e, size)?, e.range.end)
+                (
+                    self.opentype(e, size).or_else(|| self.expr(e, size))?,
+                    e.range.end,
+                )
             } else {
                 let limit = formulas.peek().map_or(self.text.len(), |e| e.range.start);
                 let word = self

@@ -1646,14 +1646,15 @@ fn mathml_layout_keeps_linear_offsets_for_inline_fractions_scripts_radicals_and_
                         panic!()
                     };
                     assert_eq!(line.text.as_ref(), &text[range.clone()]);
-                    (line.text.as_ref() == s).then_some((*x, *y))
+                    // Compare baselines. Rounded digits overshoot the cap height.
+                    (line.text.as_ref() == s).then_some((*x, *y + f32::from(line.ascent)))
                 })
                 .unwrap()
         };
         assert!(pos("2").1 < pos("x").1 && pos("x").1 < pos("9").1);
         assert!(pos("1").1 < pos("4").1 && pos("1").0 < pos("3").0);
         assert_eq!(pos("1").0, pos("4").0);
-        assert_eq!(pos("3").1, pos("1").1);
+        assert!((pos("3").1 - pos("1").1).abs() < 0.001);
     });
 }
 
@@ -1691,4 +1692,180 @@ fn mathml_reflows_on_narrow_pages_and_advances_past_oversized_formulas(cx: &mut 
         }
         panic!("pagination stalled");
     });
+}
+
+#[test]
+fn tex_delimiters_are_scoped_to_readable_prose() {
+    let ch = chapter(
+        r#"<p>Given \(x^2\), $y_1$ and $$\frac{2}{3}$$</p>
+        <p>The prices are $3 and $9. A literal \$ and \( \Unknown{t} \).</p>
+        <pre>\(pre\)</pre><code>$code$</code>
+        <p><script type="math/tex; mode=display"><![CDATA[\sqrt{81}]]></script></p>
+        <p><script type="application/javascript">$$hidden$$</script></p>
+        <math><semantics><mi>k</mi><annotation encoding="application/x-tex">\(duplicate\)</annotation></semantics></math>
+        <p>\[a &lt; b\]</p>"#,
+    );
+    let text = all_text(&ch);
+    assert!(text.contains("Given x2, y1 and"), "{text}");
+    assert!(
+        text.contains("(2/3)") && text.contains("√(81)") && text.contains("a<b"),
+        "{text}"
+    );
+    assert!(
+        text.contains("$3 and $9")
+            && text.contains(r"\Unknown{t}")
+            && text.contains(r"\(pre\)")
+            && text.contains("$code$"),
+        "{text}"
+    );
+    assert!(!text.contains("hidden") && !text.contains("duplicate"));
+}
+
+#[gpui::test]
+fn tex_and_mathml_use_real_math_glyphs_assemblies_rules_and_token_offsets(cx: &mut TestAppContext) {
+    let ch = chapter(
+        r#"<p>Area \(\frac{\pi r^2}{2}\)</p>
+        <math display="block"><mrow><mo stretchy="true">(</mo><mfrac><mn>1</mn><mfrac><mn>2</mn><mn>3</mn></mfrac></mfrac><mo stretchy="true">)</mo></mrow></math>
+        <p>\[\sum_{i=0}^{n} i\]</p>"#,
+    );
+    cx.add_empty_window().update(|w, _| {
+        let page = layout_page(
+            &ch,
+            ContentPoint::default(),
+            PageGeometry::new(820., 720.),
+            "Arial",
+            24.,
+            rgb(0).into(),
+            rgb(0).into(),
+            &HashMap::new(),
+            w,
+        )
+        .unwrap();
+        let mut glyphs = 0;
+        let mut bars = 0;
+        let mut tall = false;
+        let mut sum = false;
+        for item in &page.items {
+            match item {
+                PageItem::Text {
+                    math_image: Some(image),
+                    block,
+                    range,
+                    line,
+                    height,
+                    ..
+                } => {
+                    let Block::Text { text, .. } = &ch.blocks[*block] else {
+                        panic!()
+                    };
+                    assert_eq!(&text[range.clone()], line.text.as_ref());
+                    assert!(image.as_bytes(0).unwrap().chunks_exact(4).any(|p| p[3] > 0));
+                    glyphs += 1;
+                    if line.text.as_ref() == "(" && *height > 40. {
+                        tall = true;
+                    }
+                    if line.text.as_ref() == "∑" {
+                        sum = true;
+                    }
+                }
+                PageItem::Rule { math: true, .. } => bars += 1,
+                _ => {}
+            }
+        }
+        assert!(
+            glyphs >= 12 && bars == 3 && tall && sum,
+            "glyphs {glyphs} bars {bars} tall {tall} sum {sum} text {}",
+            all_text(&ch)
+        );
+    });
+}
+
+const PROJECTED_MATH: &str = r#"<html><head><meta name="viewport" content="width=800,height=600"/></head>
+<body><div style="position:absolute;left:70px;top:35px;width:650px;height:500px;perspective:1000px;transform:rotate(3deg);transform-style:preserve-3d">
+<p style="position:absolute;left:25px;top:30px;width:540px;height:130px;font-size:28px;transform:rotateY(22deg) translateZ(20px)">Evaluate \(\frac{\pi r^2}{2}\) at the origin.</p>
+<p style="position:absolute;left:25px;top:220px;width:540px;height:200px;font-size:26px;transform:rotateX(18deg)">\(\int_0^\pi \sin x\,dx + \sqrt[3]{x^2+y^2}\)</p>
+</div></body></html>"#;
+
+fn projected_math_page(ch: &Chapter, w: &mut gpui::Window) -> Page {
+    layout_page_with_preferences(
+        ch,
+        ContentPoint::default(),
+        PageGeometry {
+            width: 800.,
+            height: 600.,
+            margin_x: 0.,
+            margin_y: 0.,
+        },
+        "Arial",
+        20.,
+        rgb(0).into(),
+        rgb(0).into(),
+        &HashMap::new(),
+        &Preferences {
+            publisher_styles: true,
+            ..Default::default()
+        },
+        w,
+    )
+    .unwrap()
+}
+
+#[gpui::test]
+fn projected_equations_keep_glyphs_and_rules_on_the_same_plane(cx: &mut TestAppContext) {
+    let chapter = parse_chapter(PROJECTED_MATH, "/page.xhtml", &AtomicBool::new(false)).unwrap();
+    cx.add_empty_window().update(|w, _| {
+        let p = projected_math_page(&chapter, w);
+        assert_eq!(p.end.block, 2);
+        assert!(p.items.iter().any(
+            |i| matches!(i,PageItem::Rule{math:true,plane:Some(plane),..} if !plane.affine())
+        ));
+        assert!(p.items.iter().any(|i| matches!(
+            i,
+            PageItem::Text {
+                math_image: Some(_),
+                ..
+            }
+        )));
+        for item in &p.items {
+            let (x, y, w, h) = p.item_bounds(item);
+            assert!(x >= 0. && y >= 0. && x + w <= 800.5 && y + h <= 600.5);
+        }
+    });
+}
+
+#[gpui::test]
+#[ignore = "measure TeX conversion and projected OpenType MATH layout in release builds"]
+fn benchmark_epub_projected_math(cx: &mut TestAppContext) {
+    let mut parse = Vec::new();
+    let mut layout = Vec::new();
+    cx.add_empty_window().update(|w, _| {
+        for _ in 0..21 {
+            let now = Instant::now();
+            let chapter =
+                parse_chapter(PROJECTED_MATH, "/page.xhtml", &AtomicBool::new(false)).unwrap();
+            parse.push(now.elapsed());
+            let now = Instant::now();
+            let page = projected_math_page(&chapter, w);
+            layout.push(now.elapsed());
+            assert!(page.transforms.len() > 4);
+            assert!(page.items.iter().any(|i| matches!(
+                i,
+                PageItem::Text {
+                    math_image: Some(_),
+                    ..
+                }
+            )));
+        }
+    });
+    for (label, mut times) in [
+        ("TeX chapter parse", parse),
+        ("Perspective + OpenType MATH page", layout),
+    ] {
+        let first = times[0];
+        times.sort();
+        eprintln!(
+            "{label} first {first:?} median {:?} p95 {:?}",
+            times[10], times[19]
+        );
+    }
 }

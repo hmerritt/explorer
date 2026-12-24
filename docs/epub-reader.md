@@ -134,23 +134,34 @@ The reader tries to keep headings with following text and avoid lone lines.
 - Tables preserve cells, headers and column placement with basic span handling.
   Oversized rows flow across pages. Nested tables are flattened into their
   containing cell in reading order. Row heights and borders are approximate.
-- Ruby uses a text equivalent. Presentation MathML supports inline and
-  standalone formulas, stacked fractions, roots, scripts, limits, default
-  fences and rectangular matrices. Selection, search and export use a linear
-  text representation. Screen readers receive a description of each formula,
-  including the numerator and denominator. Oversized or unsupported formulas
-  display as linear text. Layout uses system glyphs and approximate spacing.
-  TeX input and full OpenType MATH layout are unsupported.
+- Ruby uses a text equivalent. The reader converts TeX math in `\(...\)`,
+  `\[...\]`, `$...$`, `$$...$$` and `math/tex` script elements to MathML.
+  It treats the script contents as data. It skips code samples and existing
+  MathML, including duplicate TeX annotations. Single-dollar delimiters must
+  touch the formula on both sides. For ambiguous text, use `\(...\)`.
+  The math parser cannot run a TeX document, load packages or read files.
+  Unsupported commands and oversized expressions retain their text.
+- Presentation MathML and converted TeX share the OpenType MATH layout engine.
+  It reads the bundled [STIX Two Math](../assets/fonts/STIXTwoMath-OFL.txt)
+  font for glyph variants, assembled delimiters, accent placement, script
+  positioning, italic correction, fraction bars, radicals and operator limits.
+  Formula tokens retain their text positions for selection, highlights and
+  links. Copy, search and export use a linear text representation. Screen
+  readers receive descriptions of common constructs. Missing glyphs or
+  unsupported layouts can use the simpler system-font layout or linear text.
 - With publisher layout enabled, each spine item can override the book's
-  fixed or reflowable layout. Simple fixed pages support a declared viewport,
+  fixed or reflowable layout. Fixed pages support a declared viewport,
   absolute positions in pixels or percentages, and right or bottom offsets.
-  Small text, overflowing blocks or incomplete placement trigger reflow.
-  Positioned text and images support 2D CSS transform lists, transform
-  origins, translation, rotation, scaling, skew and affine matrices. Text
-  stays selectable. Perspective, true 3D transforms, nested transformed
-  containers and complex overlays are unsupported. Colour emoji keep their
-  upright orientation. Transformed images share a four-megapixel page budget.
-- Scripts, remote resources and encrypted book text are unsupported. Missing
+  Nested boxes resolve percentages against their containing box. Transforms
+  support 2D and 3D translation, rotation, scaling, skew, matrices, origins,
+  perspective, `preserve-3d` and hidden backfaces. Links, selection and
+  accessibility bounds follow the projected content.
+- Fixed pages order planes by centre depth. Intersecting planes, complex
+  stacking contexts and arbitrarily positioned inline spans can differ from
+  a browser. The reader reflows incomplete or unsafe layouts, including
+  projections crossing the camera plane, tiny text and overflowing content.
+  Projected bitmaps share a four-megapixel page budget.
+- Script execution, remote resources and encrypted book text are unsupported. Missing
   sections can be skipped. Section errors offer Retry, Back and Skip.
 - AccessKit adapters expose visible text, headings, images, links, table cells,
   notes, selection descriptions and basic controls to native accessibility
@@ -162,11 +173,12 @@ The reader tries to keep headings with following text and avoid lone lines.
 
 Decompressed resources have per-item limits of 16 MiB for chapter text,
 2 MiB for stylesheets, 32 MiB for images and 8 MiB for fonts. Parsing also
-limits nesting, block count and CSS complexity. The search index uses a
-96 MiB estimated budget. The reader measures images for page counting and
-decodes visible images separately. It retains up to eight shaped pages per
-cached chapter and can restore up to 4,096 page starts for a matching text
-chapter, geometry and typography.
+limits nesting, block count and CSS complexity. TeX conversion is bounded to
+4,096 bytes per expression, 2,048 attempts and 2 MiB of generated MathML per
+chapter. The search index uses a 96 MiB estimated budget. The reader measures
+images for page counting and decodes visible images separately. It retains
+up to eight shaped pages per cached chapter and can restore up to 4,096 page
+starts for a matching text chapter, geometry and typography.
 
 ```sh
 cargo check --locked --all-targets
@@ -185,7 +197,9 @@ The GPUI benchmark reports elapsed time to a settled test window and median
 and p95 timings over 21 iterations. Its restore case rebuilds an in-memory
 layout from saved page starts. The continuous scrolling benchmark visits
 30 short chapters in each direction and measures each update through a
-settled viewport. These measurements exclude native display latency. Use a
+settled viewport. The projected math benchmark separately times TeX chapter
+parsing and uncached layout of two perspective-transformed formula blocks
+over 21 iterations. These measurements exclude native display latency. Use a
 release build and representative local books for the following performance
 goals.
 

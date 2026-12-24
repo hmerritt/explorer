@@ -1946,35 +1946,47 @@ impl Reader {
                                     match item {
                                         PageItem::Rule {
                                             math,
+                                            plane,
                                             x,
                                             y,
                                             width,
                                             height,
                                         } => {
-                                            window.paint_quad(fill(
-                                                Bounds::new(
-                                                    origin + point(px(*x), px(*y)),
-                                                    size(px(*width), px(*height)),
-                                                ),
-                                                if *math {
-                                                    reader.color()
-                                                } else {
-                                                    rgb(if light { 0xaaaaaa } else { 0x666666 })
-                                                        .into()
-                                                },
-                                            ));
+                                            let pos = origin + point(px(*x), px(*y));
+                                            let ink = if *math {
+                                                reader.color()
+                                            } else {
+                                                rgb(if light { 0xaaaaaa } else { 0x666666 }).into()
+                                            };
+                                            if let Some(plane) = plane {
+                                                plane.paint_rect(
+                                                    pos,
+                                                    px(0.),
+                                                    px(*width),
+                                                    *height,
+                                                    ink,
+                                                    window,
+                                                );
+                                            } else {
+                                                window.paint_quad(fill(
+                                                    Bounds::new(pos, size(px(*width), px(*height))),
+                                                    ink,
+                                                ));
+                                            }
                                         }
                                         PageItem::Text {
                                             block,
                                             range,
                                             line,
                                             radical,
+                                            math_image,
                                             x,
                                             y,
                                             height,
                                         } => {
                                             let position = origin + point(px(*x), px(*y));
-                                            let transform = page.transforms.get(block);
+                                            let transform =
+                                                page.transforms.get(&(*block, range.start));
                                             for &(a, b, color) in &marks {
                                                 let (a, b) = (a.min(b), a.max(b));
                                                 if *block >= a.block && *block <= b.block {
@@ -1994,9 +2006,13 @@ impl Reader {
                                                         let right =
                                                             line.x_for_index(end - range.start);
                                                         if let Some(t) = transform {
-                                                            t.highlight(
-                                                                position, left, right, *height,
-                                                                color, window,
+                                                            t.plane.paint_rect(
+                                                                position,
+                                                                left,
+                                                                right,
+                                                                *height,
+                                                                rgb(color).into(),
+                                                                window,
                                                             );
                                                             continue;
                                                         }
@@ -2019,7 +2035,22 @@ impl Reader {
                                                     }
                                                 }
                                             }
-                                            if let Some(stroke) = radical {
+                                            if let Some(image) = transform
+                                                .and_then(|t| t.image.as_ref())
+                                                .or(math_image.as_ref())
+                                            {
+                                                let (x, y, w, h) = page.item_bounds(item);
+                                                let _ = window.paint_image(
+                                                    Bounds::new(
+                                                        origin + point(px(x), px(y)),
+                                                        size(px(w), px(h)),
+                                                    ),
+                                                    Default::default(),
+                                                    image.clone(),
+                                                    0,
+                                                    false,
+                                                );
+                                            } else if let Some(stroke) = radical {
                                                 super::math::paint_radical(
                                                     window,
                                                     position,
@@ -2064,7 +2095,7 @@ impl Reader {
                                             }
                                         }
                                         PageItem::Image { asset, block, .. } => {
-                                            let transform = page.transforms.get(block);
+                                            let transform = page.transforms.get(&(*block, 0));
                                             let (x, y, w, h) = page.item_bounds(item);
                                             let image_bounds = Bounds::new(
                                                 origin + point(px(x), px(y)),
@@ -2178,33 +2209,35 @@ impl Reader {
                         };
                         let href = href.to_owned();
                         if event.click_count >= 2 {
-                            if let Some((asset, source)) = page.items.iter().find_map(|item| {
-                                if let PageItem::Image {
-                                    asset: Some(asset),
-                                    block,
-                                    x,
-                                    y,
-                                    width,
-                                    height,
-                                } = item
-                                    && Bounds::new(
-                                        point(px(*x), px(*y)),
-                                        size(px(*width), px(*height)),
-                                    )
-                                    .contains(
-                                        &page
-                                            .transforms
-                                            .get(block)
-                                            .map_or(pos, |t| t.local(pos, *x, *y)),
-                                    )
-                                    && let Block::Image { source, .. } =
-                                        reader.chapters.get(&href)?.blocks.get(*block)?
-                                {
-                                    Some((asset.clone(), source.clone()))
-                                } else {
-                                    None
-                                }
-                            }) {
+                            if let Some((asset, source)) =
+                                page.items.iter().rev().find_map(|item| {
+                                    if let PageItem::Image {
+                                        asset: Some(asset),
+                                        block,
+                                        x,
+                                        y,
+                                        width,
+                                        height,
+                                    } = item
+                                        && Bounds::new(
+                                            point(px(*x), px(*y)),
+                                            size(px(*width), px(*height)),
+                                        )
+                                        .contains(
+                                            &page
+                                                .transforms
+                                                .get(&(*block, 0))
+                                                .map_or(pos, |t| t.local(pos, *x, *y)),
+                                        )
+                                        && let Block::Image { source, .. } =
+                                            reader.chapters.get(&href)?.blocks.get(*block)?
+                                    {
+                                        Some((asset.clone(), source.clone()))
+                                    } else {
+                                        None
+                                    }
+                                })
+                            {
                                 reader.zoom = 1.;
                                 reader.pan = Point::default();
                                 reader.dragging_image = None;

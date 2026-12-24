@@ -735,7 +735,7 @@ impl TextBuilder {
     }
 }
 
-fn attr(tag: &BytesStart<'_>, key: &[u8]) -> Option<String> {
+pub(super) fn attr(tag: &BytesStart<'_>, key: &[u8]) -> Option<String> {
     tag.attributes()
         .flatten()
         .find(|attribute| attribute.key.local_name().as_ref().as_bytes() == key)
@@ -783,7 +783,8 @@ fn parse_styled_chapter(
     styles: &Stylesheet,
     visible_only: bool,
 ) -> Result<Chapter, String> {
-    let mut reader = Reader::from_str(xml);
+    let xml = super::tex::expand(xml, cancel)?;
+    let mut reader = Reader::from_str(&xml);
     let mut chapter = Chapter::default();
     let mut text = TextBuilder::default();
     let mut style = InlineStyle::default();
@@ -915,9 +916,9 @@ fn parse_styled_chapter(
                     text.flush(&mut chapter, &kind);
                 }
                 if let Some(fixed) = &mut chapter.fixed
-                    && (block || matches!(name.as_str(), "img" | "image" | "svg"))
+                    && (block || matches!(name.as_str(), "body" | "img" | "image" | "svg"))
                 {
-                    fixed.place(chapter.blocks.len(), &properties);
+                    fixed.place(stack.len(), chapter.blocks.len(), &properties);
                 }
                 if let (Some(parent), Some(child)) = (ancestry.last(), math_children.last_mut()) {
                     match (parent.tag.as_str(), *child) {
@@ -935,8 +936,11 @@ fn parse_styled_chapter(
                     text.push(' ', &style);
                     text.space = false;
                 }
-                if !empty {
-                    text.math.start(&name, text.text.len());
+                if !empty || text.math.active() {
+                    text.math.start(&name, text.text.len(), &tag);
+                    if empty {
+                        text.math.end(text.text.len());
+                    }
                 }
                 match name.as_str() {
                     "b" | "strong" => style.bold = true,

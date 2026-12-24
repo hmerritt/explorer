@@ -122,6 +122,7 @@ impl ImageSlot {
 #[derive(Clone)]
 pub(super) enum PageItem {
     Rule {
+        plane: Option<super::projection::Plane>,
         math: bool,
         x: f32,
         y: f32,
@@ -133,6 +134,7 @@ pub(super) enum PageItem {
         range: Range<usize>,
         line: ShapedLine,
         radical: Option<f32>,
+        math_image: Option<Arc<RenderImage>>,
         x: f32,
         y: f32,
         height: f32,
@@ -153,7 +155,7 @@ pub(super) struct Page {
     pub end: ContentPoint,
     pub items: Vec<PageItem>,
     pub pending_images: Vec<usize>,
-    pub transforms: HashMap<usize, super::transform::Painted>,
+    pub transforms: HashMap<(usize, usize), super::transform::Painted>,
 }
 
 impl Page {
@@ -180,11 +182,23 @@ impl Page {
                 y,
                 width,
                 height,
+                plane,
                 ..
-            } => return (*x, *y, *width, *height),
+            } => {
+                if let Some(plane) = plane {
+                    let (u, v, w, h) = plane.bounds(*width, *height);
+                    return (*x + u, *y + v, w, h);
+                }
+                return (*x, *y, *width, *height);
+            }
         };
-        if let Some(t) = self.transforms.get(block) {
-            let (dx, dy, w, h) = super::transform::bounds(t.matrix, w, h);
+        let offset = if let PageItem::Text { range, .. } = item {
+            range.start
+        } else {
+            0
+        };
+        if let Some(t) = self.transforms.get(&(*block, offset)) {
+            let (dx, dy, w, h) = t.plane.bounds(w, h);
             (x + dx, y + dy, w, h)
         } else {
             (x, y, w, h)
@@ -425,6 +439,7 @@ pub(super) fn layout_page_with_preferences(
                 };
                 page.items.push(PageItem::Text {
                     radical: None,
+                    math_image: None,
                     block: cursor.block,
                     range,
                     line,
@@ -454,6 +469,7 @@ pub(super) fn layout_page_with_preferences(
                     break;
                 }
                 page.items.push(PageItem::Rule {
+                    plane: None,
                     math: false,
                     x: geometry.width * 0.35,
                     y: y + height * 0.5,
@@ -562,6 +578,7 @@ pub(super) fn layout_page_with_preferences(
                         for cell in &cells {
                             if let Block::Text { kind, .. } = cell {
                                 items.push(PageItem::Rule {
+                                    plane: None,
                                     math: false,
                                     x: kind.table_column as f32 * cell_width,
                                     y,
@@ -571,6 +588,7 @@ pub(super) fn layout_page_with_preferences(
                             }
                         }
                         items.push(PageItem::Rule {
+                            plane: None,
                             math: false,
                             x: geometry.width - 1.0,
                             y,
@@ -578,6 +596,7 @@ pub(super) fn layout_page_with_preferences(
                             height: row_height,
                         });
                         items.push(PageItem::Rule {
+                            plane: None,
                             math: false,
                             x: 0.0,
                             y,
@@ -585,6 +604,7 @@ pub(super) fn layout_page_with_preferences(
                             height: 1.0,
                         });
                         items.push(PageItem::Rule {
+                            plane: None,
                             math: false,
                             x: 0.0,
                             y: y + row_height,
@@ -659,7 +679,11 @@ pub(super) fn layout_page_with_preferences(
                         0.0
                     })
                 .clamp(0.0, geometry.width * 0.3);
-                if !kind.math.is_empty() && kind.rtl != Some(true) && !kind.pre {
+                if !kind.math.is_empty()
+                    && (kind.rtl != Some(true)
+                        || kind.math.iter().any(|e| e.range == (0..text.len())))
+                    && !kind.pre
+                {
                     let typesetter = super::math::Typesetter {
                         block: cursor.block,
                         text,
@@ -902,6 +926,7 @@ pub(super) fn layout_page_with_preferences(
                         };
                         page.items.push(PageItem::Text {
                             radical: None,
+                            math_image: None,
                             block: cursor.block,
                             range: start..end,
                             line,

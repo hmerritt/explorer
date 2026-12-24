@@ -373,7 +373,7 @@ impl Reader {
 impl Reader {
     fn layout_id(&self, geometry: PageGeometry) -> u64 {
         let key = format!(
-            "3|{}|{}|{}|{}|{:?}|{:?}",
+            "4|{}|{}|{}|{}|{:?}|{:?}",
             env!("CARGO_PKG_VERSION"),
             std::env::consts::OS,
             self.href,

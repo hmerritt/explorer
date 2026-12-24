@@ -2760,3 +2760,61 @@ fn fixed_css_rotation_moves_links_and_selection_with_text(cx: &mut TestAppContex
         );
     });
 }
+
+#[gpui::test]
+fn nested_fixed_page_projects_links_sorts_depth_and_hides_backfaces(cx: &mut TestAppContext) {
+    let xml = r#"<html><head><meta name="viewport" content="width=800,height=600"/></head><body>
+    <div style="position:absolute;left:50px;top:60px;width:600px;height:400px;transform:translateX(20px);perspective:800px;perspective-origin:left top;transform-style:preserve-3d">
+    <p style="position:absolute;left:10%;top:20px;width:260px;height:100px;transform-origin:left top;transform:translateZ(80px) rotateY(25deg)"><a href="two.xhtml">Tilted link</a></p>
+    <p style="position:absolute;left:0;top:200px;width:200px;height:100px">Farther</p>
+    <p style="position:absolute;transform:rotateX(180deg);backface-visibility:hidden">Hidden</p>
+    </div><p style="position:absolute;left:10px;top:500px;width:200px;height:80px">Sibling</p></body></html>"#;
+    let chapter =
+        super::super::book::parse_chapter(xml, "/book/one.xhtml", &AtomicBool::new(false)).unwrap();
+    cx.add_empty_window().update(|w, _| {
+        let page = layout_page_with_preferences(
+            &chapter,
+            ContentPoint::default(),
+            PageGeometry {
+                width: 800.,
+                height: 600.,
+                margin_x: 0.,
+                margin_y: 0.,
+            },
+            "Arial",
+            20.,
+            rgb(0).into(),
+            rgb(0).into(),
+            &HashMap::new(),
+            &Preferences {
+                publisher_styles: true,
+                ..Default::default()
+            },
+            w,
+        )
+        .unwrap();
+        assert_eq!(page.items.len(), 3);
+        assert!(matches!(&page.items[1],PageItem::Text{block:3,x,y,..} if *x==10. && *y==500.));
+        let PageItem::Text {
+            block: 0,
+            line,
+            x,
+            y,
+            ..
+        } = &page.items[2]
+        else {
+            panic!()
+        };
+        assert!((*x - (70. + 60. / 0.9)).abs() < 0.01);
+        let t = &page.transforms[&(0, 0)];
+        assert!(!t.plane.affine());
+        assert!(t.image.is_some());
+        let (dx, dy) = t.plane.map(f32::from(line.x_for_index(3)), 8.);
+        let pos = point(px(*x + dx), px(*y + dy));
+        assert_eq!(hit_point(&page, pos).unwrap().offset, 3);
+        assert_eq!(
+            link_at(&page, &chapter, pos).as_deref(),
+            Some("/book/two.xhtml")
+        );
+    });
+}

@@ -3379,6 +3379,36 @@ impl Window {
         self.paint_transformed_glyph(origin, font_id, glyph_id, font_size, color, [[1., 0.], [0., 1.]])
     }
 
+    /// Rasterize a glyph for offscreen composition. Monochrome glyphs return
+    /// one byte of coverage per pixel, and emoji return BGRA pixels.
+    pub fn glyph_bitmap(
+        &self,
+        font_id: FontId,
+        glyph: &crate::ShapedGlyph,
+        font_size: Pixels,
+        scale_factor: f32,
+    ) -> Result<(Bounds<DevicePixels>, Vec<u8>)> {
+        let params = RenderGlyphParams {
+            font_id,
+            glyph_id: glyph.id,
+            font_size,
+            subpixel_variant: Point::default(),
+            scale_factor,
+            is_emoji: glyph.is_emoji,
+        };
+        let mut bounds = self.text_system().raster_bounds(&params)?;
+        if bounds.is_zero() {
+            return Ok((bounds, Vec::new()));
+        }
+        let (size, mut data) = self.text_system().rasterize_glyph(&params)?;
+        bounds.size = size;
+        // DirectWrite masks contain four channels, including combined alpha.
+        if !glyph.is_emoji && data.len() == 4 * size.width.0 as usize * size.height.0 as usize {
+            data = data.chunks_exact(4).map(|pixel| pixel[3]).collect();
+        }
+        Ok((bounds, data))
+    }
+
     /// Paints a glyph with a row-major linear transform around its baseline origin.
     /// The caller positions the origin in window coordinates.
     pub fn paint_transformed_glyph(
