@@ -14,9 +14,13 @@ the original file.
   generally. Reset restores the defaults.
 - The default is a single page with 20px sans serif text, 1.6 line spacing,
   900px maximum width, justified body text and a dark background. Continuous
-  scrolling moves through adjacent pages within a chapter. Chapter transitions
-  are discrete. Two-page mode uses one page for the cover and whenever the
-  reading area is narrower than 850 logical pixels.
+  scrolling carries the wheel or trackpad movement across chapter boundaries
+  in both directions. Page Up and Page Down move by a viewport with a small
+  overlap. Empty sections are skipped. Several short chapters can share a
+  screen. The top passage determines the current chapter and saved position.
+  Selection and individual annotations stay within one chapter.
+  Two-page mode uses one page for the cover and whenever the reading area
+  is narrower than 850 logical pixels.
 - **Contents** follows the current heading and lists named bookmarks. Use
   Up, Down, Home, End and Enter to navigate. The Back and Forward arrows
   retrace deliberate jumps. Ordinary page turns leave this history intact.
@@ -107,10 +111,15 @@ restarting Explorer.
 
 The native GPUI renderer supports EPUB 2 and 3 reflowable text, scene breaks,
 verse, code, superscripts, subscripts, images, internal links and marked notes.
-It applies a subset of local stylesheets and inline CSS, including basic
-selectors, specificity, emphasis, alignment, indentation, paragraph margins,
-whitespace, visibility and page breaks. Publisher layout controls spacing,
-alignment, indentation, page breaks and simple vertical columns.
+The reader follows supported alternatives in the EPUB manifest when a spine
+item has an unsupported media type. It uses explicit spine direction for
+spreads, falling back to the book language when direction is unspecified.
+
+Local stylesheets and inline CSS support class, ID, descendant and direct
+child selectors, simple screen media rules, emphasis, whitespace, visibility
+and page breaks. Publisher layout applies logical start/end alignment,
+indentation, paragraph margins, relative block font sizes, line height and
+simple vertical columns. Unsupported media queries are skipped.
 The reader tries to keep headings with following text and avoid lone lines.
 
 - Right-to-left direction, mixed scripts and vertical grapheme columns rely
@@ -118,14 +127,17 @@ The reader tries to keep headings with following text and avoid lone lines.
   writing modes can differ from the publisher's layout. Embedded font support
   selects one usable regular TTF or OTF.
 - Tables preserve cells, headers and column placement with basic span handling.
-  Oversized rows flow across pages. Nested grids, row heights and CSS borders
-  are approximate. Ruby and common MathML constructs use text equivalents.
-- With publisher layout enabled, simple fixed pages use their declared
-  viewport and pixel-based absolute positions for text blocks and images.
+  Oversized rows flow across pages. Nested tables are flattened into their
+  containing cell in reading order. Row heights and borders are approximate.
+  Ruby and common MathML constructs, including roots and fractions, use text
+  equivalents and omit redundant fallback text.
+- With publisher layout enabled, each spine item can override the book's
+  fixed or reflowable layout. Simple fixed pages support a declared viewport,
+  absolute positions in pixels or percentages, and right or bottom offsets.
   Small text, overflowing blocks or incomplete placement trigger reflow.
-  Transforms and complex overlays are unsupported. Scripts, remote resources and encrypted book text are
-  unsupported. Missing sections can be skipped. Section errors offer Retry,
-  Back and Skip.
+  Transforms and complex overlays remain unsupported.
+- Scripts, remote resources and encrypted book text are unsupported. Missing
+  sections can be skipped. Section errors offer Retry, Back and Skip.
 - AccessKit adapters expose visible text, headings, images, links, table cells,
   notes, selection descriptions and basic controls to native accessibility
   services. Full text-range navigation, complex table relationships and some
@@ -157,9 +169,11 @@ resizing, panel changes, search, bookmarks, annotations and recovery.
 The index benchmark reports package parsing, indexing and query time separately.
 The GPUI benchmark reports elapsed time to a settled test window and median
 and p95 timings over 21 iterations. Its restore case rebuilds an in-memory
-layout from saved page starts. These measurements exclude native display
-latency. Use a release build and representative local books for the following
-performance goals.
+layout from saved page starts. The continuous scrolling benchmark visits
+30 short chapters in each direction and measures each update through a
+settled viewport. These measurements exclude native display latency. Use a
+release build and representative local books for the following performance
+goals.
 
 | Operation | Target |
 | --- | --- |

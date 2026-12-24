@@ -373,6 +373,7 @@ fn settle(reader: &gpui::Entity<Reader>, cx: &mut gpui::VisualTestContext) {
                 && reader.chapter_task.is_none()
                 && reader.load_task.is_none()
                 && reader.image_task.is_none()
+                && !reader.flow.waiting
         });
         if ready {
             return;
@@ -2062,7 +2063,7 @@ fn cancelled_search_forward_go_and_highlights(cx: &mut TestAppContext) {
             state::data(cx, &r.key).unwrap().annotations[0].note,
             "Example note"
         );
-        assert_eq!(r.marks(cx).len(), 1);
+        assert_eq!(r.marks(&r.href, cx).len(), 1);
     });
 }
 
@@ -2287,5 +2288,248 @@ fn dismiss_cancels_a_pending_jump_between_search_batches(cx: &mut TestAppContext
         assert!(r.search_highlight.is_none() && r.search_return.is_none());
         assert_eq!(r.search_options.offset, 200);
         assert_eq!(r.search_results.len(), 200);
+    });
+}
+
+#[gpui::test]
+fn continuous_scroll_keeps_both_sides_of_chapter_seams_interactive(cx: &mut TestAppContext) {
+    cx.update(state::initialize);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("seams.epub");
+    let long = format!(
+        "<html><body><p>{}</p></body></html>",
+        "Farther down. ".repeat(500)
+    );
+    super::super::tests::write_book(
+        &path,
+        "3.0",
+        "",
+        &[
+            ("one.xhtml", "<html><body><p>First.</p></body></html>"),
+            ("empty.xhtml", "<html><body/></html>"),
+            (
+                "two.xhtml",
+                "<html><body><p><a href='one.xhtml'>Second.</a></p></body></html>",
+            ),
+            ("three.xhtml", &long),
+        ],
+        &[],
+    );
+    let (reader, v) = cx.add_window_view(|w, cx| Reader::new(path, "Flow".into(), w, cx));
+    v.simulate_resize(size(px(720.), px(550.)));
+    settle(&reader, v);
+    reader.update(v, |r, cx| {
+        r.preferences.mode = ReadingMode::Continuous;
+        r.apply_preferences(cx);
+    });
+    settle(&reader, v);
+    v.run_until_parked();
+    let seam = reader.update(v, |r, cx| {
+        assert_eq!(r.href, "/book/one.xhtml");
+        assert_eq!(r.flow.after.len(), 2);
+        let second = &r.flow.after[0];
+        assert_eq!(second.href, "/book/two.xhtml");
+        let PageItem::Text { x, y, .. } = &second.page.items[0] else {
+            panic!()
+        };
+        let pos = point(px(x + 1.), px(y + 1.));
+        let (href, page) = r.surface_at(pos).unwrap();
+        assert_eq!(href, second.href);
+        assert_eq!(
+            link_at(page, &r.chapters[href], pos).as_deref(),
+            Some("/book/one.xhtml")
+        );
+        let y = *y;
+        assert!((20.0..140.0).contains(&y));
+        r.flow.selection_href = Some(href.to_owned());
+        r.selection = Some((
+            ContentPoint::default(),
+            ContentPoint {
+                block: 0,
+                offset: 6,
+            },
+        ));
+        r.copy(cx);
+        assert_eq!(cx.read_from_clipboard().unwrap().text().unwrap(), "Second");
+        assert!(r.marks(&r.href, cx).is_empty());
+        assert_eq!(r.marks("/book/two.xhtml", cx).len(), 1);
+        r.scroll(ScrollDelta::Pixels(point(px(0.), px(-y - 9.))), cx);
+        y
+    });
+    settle(&reader, v);
+    reader.update(v, |r, cx| {
+        assert_eq!(r.href, "/book/two.xhtml");
+        assert_eq!(r.scroll_y, 9.);
+        assert!(r.history.is_empty());
+        assert!(
+            matches!(&r.current_page.as_ref().unwrap().items[0], PageItem::Text{y,..} if *y == -9.)
+        );
+        r.scroll(ScrollDelta::Pixels(point(px(0.), px(15.))), cx);
+    });
+    settle(&reader, v);
+    reader.update(v, |r, cx| {
+        assert_eq!(r.href, "/book/one.xhtml");
+        assert_eq!(r.scroll_y, seam - 6.);
+        assert!(matches!(&r.flow.after[0].page.items[0],PageItem::Text{y,..} if *y==6.));
+        r.scroll(ScrollDelta::Pixels(point(px(0.), px(-200.))), cx);
+    });
+    settle(&reader, v);
+    reader.update(v, |r, _| {
+        assert_eq!(r.href, "/book/three.xhtml");
+        assert!(r.anchor.offset > 0);
+    });
+}
+
+#[gpui::test]
+fn continuous_scrolling_rebuilds_previous_tail_and_stops_at_the_book_edges(
+    cx: &mut TestAppContext,
+) {
+    cx.update(state::initialize);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("reverse.epub");
+    fixture(&path);
+    let (reader, v) = cx.add_window_view(|w, cx| Reader::new(path, "Reverse".into(), w, cx));
+    settle(&reader, v);
+    reader.update(v, |r, cx| {
+        r.preferences.mode = ReadingMode::Continuous;
+        r.apply_preferences(cx);
+        r.open_section("/book/second.xhtml".into(), PageRequest::Index(0), None, cx);
+    });
+    settle(&reader, v);
+    reader.update(v, |r, cx| {
+        r.layouts.remove("/book/first.xhtml");
+        r.scroll(ScrollDelta::Pixels(point(px(0.), px(28.))), cx);
+    });
+    settle(&reader, v);
+    reader.update(v, |r, cx| {
+        assert_eq!(r.href, "/book/first.xhtml");
+        assert_eq!(r.page_index + 1, r.layouts[&r.href].starts.len());
+        assert_eq!(r.flow.after[0].href, "/book/second.xhtml");
+        assert!(matches!(&r.flow.after[0].page.items[0],PageItem::Text{y,..} if *y==28.));
+        r.scroll(ScrollDelta::Pixels(point(px(0.), px(-28.))), cx);
+    });
+    settle(&reader, v);
+    reader.update(v, |r, _| {
+        assert_eq!(r.href, "/book/second.xhtml");
+        assert_eq!(r.scroll_y, 0.);
+    });
+    for _ in 0..12 {
+        reader.update(v, |r, cx| r.turn(1, cx));
+        settle(&reader, v);
+    }
+    reader.update(v, |r, cx| {
+        assert!(r.at_boundary(true));
+        assert!(state::data(cx, &r.key).unwrap().finished);
+        r.boundary(false, cx);
+    });
+    settle(&reader, v);
+    reader.update(v, |r, cx| r.turn(-1, cx));
+    settle(&reader, v);
+    reader.update(v, |r, _| {
+        assert_eq!(r.scroll_y, 0.);
+        assert!(r.at_boundary(false));
+    });
+}
+
+#[gpui::test]
+#[ignore = "measure continuous chapter transitions in a GPUI test window"]
+fn benchmark_epub_continuous_chapters(cx: &mut TestAppContext) {
+    cx.update(state::initialize);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("scroll.epub");
+    let names = (0..48)
+        .map(|i| format!("chapter{i}.xhtml"))
+        .collect::<Vec<_>>();
+    let chapters = names
+        .iter()
+        .map(|n| {
+            (
+                n.as_str(),
+                "<html><body><p>One short chapter.</p></body></html>",
+            )
+        })
+        .collect::<Vec<_>>();
+    super::super::tests::write_book(&path, "3.0", "", &chapters, &[]);
+    let (reader, v) = cx.add_window_view(|w, cx| Reader::new(path, "Scroll".into(), w, cx));
+    v.simulate_resize(size(px(800.), px(600.)));
+    settle(&reader, v);
+    reader.update(v, |r, cx| {
+        r.preferences.mode = ReadingMode::Continuous;
+        r.apply_preferences(cx);
+    });
+    settle(&reader, v);
+    let stride = reader.update(v, |r, _| {
+        let PageItem::Text { y, .. } = &r.flow.after[0].page.items[0] else {
+            panic!()
+        };
+        *y
+    });
+    for forward in [true, false] {
+        let mut times = Vec::new();
+        for i in 0..30 {
+            let start = Instant::now();
+            reader.update(v, |r, cx| {
+                r.scroll(
+                    ScrollDelta::Pixels(point(px(0.), px(if forward { -stride } else { stride }))),
+                    cx,
+                )
+            });
+            settle(&reader, v);
+            times.push(start.elapsed());
+            reader.update(v, |r, _| {
+                let expected = if forward { i + 1 } else { 29 - i };
+                assert_eq!(r.href, format!("/book/chapter{expected}.xhtml"));
+                assert!(r.chapters.len() <= r.flow.after.len() + 3);
+            });
+        }
+        times.sort();
+        eprintln!(
+            "{} chapter transition median {:?} p95 {:?}",
+            if forward { "Forward" } else { "Reverse" },
+            times[15],
+            times[28]
+        );
+    }
+}
+
+#[gpui::test]
+fn continuous_lookahead_loads_images_under_their_own_chapter(cx: &mut TestAppContext) {
+    cx.update(state::initialize);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("illustrated.epub");
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(120, 80)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    super::super::tests::write_book(
+        &path,
+        "3.0",
+        "",
+        &[
+            (
+                "start.xhtml",
+                "<html><body><p>Introduction</p></body></html>",
+            ),
+            (
+                "diagram.xhtml",
+                "<html><body><img src='diagram.png' alt='Map'/></body></html>",
+            ),
+        ],
+        &[("diagram.png", "image/png", png.get_ref())],
+    );
+    let (reader, v) = cx.add_window_view(|w, cx| Reader::new(path, "Illustrated".into(), w, cx));
+    settle(&reader, v);
+    reader.update(v, |r, cx| {
+        r.preferences.mode = ReadingMode::Continuous;
+        r.apply_preferences(cx);
+    });
+    settle(&reader, v);
+    reader.update(v,|r,_|{
+        assert_eq!(r.href,"/book/start.xhtml");
+        assert!(r.images[&r.href].is_empty());
+        let diagram=&r.flow.after[0];
+        assert!(r.images[&diagram.href][&0].asset.is_some());
+        assert!(matches!(&diagram.page.items[0],PageItem::Image{asset:Some(_),width,height,..} if *width==120. && *height==80.));
+        assert!(r.at_boundary(true));
     });
 }

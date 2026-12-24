@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::Path,
     sync::{
         Arc, Mutex, Weak,
@@ -7,7 +7,7 @@ use std::{
     },
 };
 
-use super::styling::{ElementStyle, Stylesheet, em_length};
+use super::styling::{ElementStyle, Stylesheet, em_length, font_scale, line_scale, screen_media};
 use quick_xml::{
     Reader, Writer,
     events::{BytesStart, Event},
@@ -85,6 +85,7 @@ pub(super) struct Book {
     styles: Mutex<HashMap<String, Arc<Stylesheet>>>,
     parsed: Mutex<HashMap<String, Weak<Chapter>>>,
     pub fixed: bool,
+    fixed_sections: HashSet<String>,
     pub rtl: bool,
     pub epub: Arc<Epub>,
     pub title: String,
@@ -95,26 +96,43 @@ pub(super) struct Book {
     cover_aliases: Vec<String>,
 }
 
+fn can_display(resource: &rbook::epub::manifest::EpubManifestEntry<'_>) -> bool {
+    matches!(
+        resource.media_type(),
+        "application/xhtml+xml"
+            | "text/html"
+            | "image/svg+xml"
+            | "image/png"
+            | "image/jpeg"
+            | "image/gif"
+            | "image/webp"
+            | "image/avif"
+    )
+}
+
 impl Book {
     pub fn open(path: &Path, cancel: &AtomicBool) -> Result<Self, String> {
         check_cancel(cancel)?;
         let epub = Epub::open(path).map_err(|e| format!("Could not open EPUB: {e}"))?;
-        let fixed = epub
+        let fixed_default = epub
             .metadata()
             .by_property("rendition:layout")
-            .any(|meta| meta.value() == "pre-paginated")
-            || epub.spine().iter().any(|entry| {
-                entry
-                    .properties()
-                    .iter()
-                    .any(|p| p == "rendition:layout-pre-paginated")
-            });
-        let rtl = epub.metadata().language().is_some_and(|lang| {
-            matches!(
-                lang.value().split('-').next(),
-                Some("ar" | "fa" | "he" | "ur")
-            )
-        });
+            .any(|meta| meta.value() == "pre-paginated");
+        let mut fixed_sections = HashSet::new();
+        let direction = epub.spine().page_direction();
+        let rtl = direction.is_rtl()
+            || (direction.is_default()
+                && epub.metadata().language().is_some_and(|lang| {
+                    matches!(
+                        lang.value()
+                            .split(['-', '_'])
+                            .next()
+                            .unwrap_or_default()
+                            .to_ascii_lowercase()
+                            .as_str(),
+                        "ar" | "fa" | "he" | "ur" | "ps" | "yi" | "dv" | "syr"
+                    )
+                }));
         // Obfuscated fonts can be skipped while reading unencrypted text.
         if epub.contains_resource("/META-INF/encryption.xml") {
             let mut out = LimitedBuffer {
@@ -146,12 +164,8 @@ impl Book {
             let usable = item.target.as_deref().is_some_and(|target| {
                 epub.manifest()
                     .by_href(target.split('#').next().unwrap_or(target))
-                    .is_some_and(|resource| {
-                        matches!(
-                            resource.media_type(),
-                            "application/xhtml+xml" | "text/html" | "image/svg+xml"
-                        )
-                    })
+                    .as_ref()
+                    .is_some_and(can_display)
             });
             if !usable {
                 item.target = None;
@@ -162,7 +176,28 @@ impl Book {
             let Some(resource) = entry.manifest_entry() else {
                 continue;
             };
+            let resource = if can_display(&resource) {
+                resource
+            } else {
+                resource
+                    .fallbacks()
+                    .take(16)
+                    .find(can_display)
+                    .unwrap_or(resource)
+            };
             let href = resource.href().path().as_str().to_owned();
+            let mut positioned = fixed_default;
+            for property in entry.properties().iter() {
+                if property == "rendition:layout-pre-paginated" {
+                    positioned = true;
+                }
+                if property == "rendition:layout-reflowable" {
+                    positioned = false;
+                }
+            }
+            if positioned {
+                fixed_sections.insert(href.clone());
+            }
             let title = toc
                 .iter()
                 .find(|item| {
@@ -294,7 +329,8 @@ impl Book {
         }
         check_cancel(cancel)?;
         Ok(Self {
-            fixed,
+            fixed: fixed_default || !fixed_sections.is_empty(),
+            fixed_sections,
             rtl,
             styles: Mutex::default(),
             parsed: Mutex::default(),
@@ -364,35 +400,60 @@ impl Book {
         }
         let text = resource_text(&resource, 16 * MIB)
             .map_err(|e| format!("Could not read chapter: {e}"))?;
-        let styles = self.stylesheet(&text, href, cancel)?;
+        let styles = Self::stylesheet(Some(self), &text, href, cancel)?;
         let mut chapter = parse_styled_chapter(&text, href, cancel, &styles, visible_only)?;
-        if !self.fixed {
+        if !self.fixed_sections.contains(href) {
             chapter.fixed = None;
         }
         Ok(chapter)
     }
 
-    fn stylesheet(&self, xml: &str, href: &str, cancel: &AtomicBool) -> Result<Stylesheet, String> {
+    fn stylesheet(
+        book: Option<&Self>,
+        xml: &str,
+        href: &str,
+        cancel: &AtomicBool,
+    ) -> Result<Stylesheet, String> {
         let mut styles = Stylesheet::default();
         let mut reader = Reader::from_str(xml);
         let mut in_style = false;
+        let mut inline = String::new();
         loop {
             check_cancel(cancel)?;
             match reader.read_event().map_err(|error| error.to_string())? {
-                Event::Start(tag) if tag.local_name().as_ref() == "style" => in_style = true,
-                Event::End(tag) if tag.local_name().as_ref() == "style" => in_style = false,
-                Event::Text(value) if in_style => styles.append(&value.html_content()),
-                Event::CData(value) if in_style => styles.append(&value.html_content()),
+                Event::Start(tag) if tag.local_name().as_ref() == "style" => {
+                    inline.clear();
+                    in_style = attr(&tag, b"media").is_none_or(|m| screen_media(&m));
+                }
+                Event::End(tag) if tag.local_name().as_ref() == "style" => {
+                    if in_style && inline.len() <= 2 * MIB {
+                        styles.append(&inline);
+                    }
+                    in_style = false;
+                }
+                Event::Text(value) if in_style => inline.push_str(&value.html_content()),
+                Event::CData(value) if in_style => inline.push_str(&value.html_content()),
+                Event::GeneralRef(value) if in_style => {
+                    let reference = format!("&{};", &*value);
+                    if let Ok(value) = quick_xml::escape::unescape(&reference) {
+                        inline.push_str(&value);
+                    }
+                }
                 Event::Start(tag) | Event::Empty(tag) if tag.local_name().as_ref() == "link" => {
-                    if attr(&tag, b"rel").is_some_and(|rel| {
-                        rel.split_whitespace()
-                            .any(|rel| rel.eq_ignore_ascii_case("stylesheet"))
-                    }) {
+                    let Some(book) = book else {
+                        continue;
+                    };
+                    if attr(&tag, b"media").is_none_or(|m| screen_media(&m))
+                        && attr(&tag, b"rel").is_some_and(|rel| {
+                            rel.split_whitespace()
+                                .any(|rel| rel.eq_ignore_ascii_case("stylesheet"))
+                        })
+                    {
                         if let Some(target) =
                             attr(&tag, b"href").and_then(|reference| resolve_href(href, &reference))
                         {
-                            if let Some(resource) = self.epub.manifest().by_href(&target) {
-                                let cached = self
+                            if let Some(resource) = book.epub.manifest().by_href(&target) {
+                                let cached = book
                                     .styles
                                     .lock()
                                     .ok()
@@ -403,7 +464,7 @@ impl Book {
                                     let mut sheet = Stylesheet::default();
                                     sheet.append(&css);
                                     styles.extend(&sheet);
-                                    if let Ok(mut cache) = self.styles.lock()
+                                    if let Ok(mut cache) = book.styles.lock()
                                         && cache.len() < 16
                                     {
                                         cache.insert(target, Arc::new(sheet));
@@ -435,12 +496,12 @@ impl Book {
 
     pub fn readable_location(&self, href: &str) -> bool {
         self.is_cover(href)
-            || self.epub.manifest().by_href(href).is_some_and(|entry| {
-                matches!(
-                    entry.media_type(),
-                    "application/xhtml+xml" | "text/html" | "image/svg+xml"
-                )
-            })
+            || self
+                .epub
+                .manifest()
+                .by_href(href)
+                .as_ref()
+                .is_some_and(can_display)
     }
 
     pub fn image_data(&self, href: &str) -> Result<(Vec<u8>, bool), String> {
@@ -539,6 +600,8 @@ pub(super) struct InlineStyle {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Alignment {
+    Start,
+    End,
     Left,
     Center,
     Right,
@@ -560,6 +623,8 @@ pub(super) enum ImageSource {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct TextKind {
     pub heading: u8,
+    pub font_scale: Option<u16>,
+    pub line_scale: Option<u16>,
     pub rtl: Option<bool>,
     pub vertical: Option<bool>,
     pub row_span: usize,
@@ -703,20 +768,7 @@ pub(super) fn resolve_href(base: &str, reference: &str) -> Option<String> {
 }
 
 pub(super) fn parse_chapter(xml: &str, href: &str, cancel: &AtomicBool) -> Result<Chapter, String> {
-    let mut styles = Stylesheet::default();
-    let mut reader = Reader::from_str(xml);
-    let mut in_style = false;
-    loop {
-        check_cancel(cancel)?;
-        match reader.read_event().map_err(|error| error.to_string())? {
-            Event::Start(tag) if tag.local_name().as_ref() == "style" => in_style = true,
-            Event::End(tag) if tag.local_name().as_ref() == "style" => in_style = false,
-            Event::Text(value) if in_style => styles.append(&value.html_content()),
-            Event::CData(value) if in_style => styles.append(&value.html_content()),
-            Event::Eof => break,
-            _ => {}
-        }
-    }
+    let styles = Book::stylesheet(None, xml, href, cancel)?;
     parse_styled_chapter(xml, href, cancel, &styles, true)
 }
 
@@ -737,6 +789,7 @@ fn parse_styled_chapter(
     let mut ignored = 0;
     let mut ancestry = Vec::new();
     let mut row = 0;
+    let mut table_depth = 0usize;
     let mut column = 0;
     let mut table_id = 0;
     let mut spanning = HashMap::<(usize, usize), usize>::new();
@@ -789,7 +842,14 @@ fn parse_styled_chapter(
                                 .any(|attribute| attribute.key.local_name().as_ref() == "hidden"))
                     || matches!(
                         name.as_str(),
-                        "head" | "script" | "style" | "audio" | "video"
+                        "head"
+                            | "script"
+                            | "style"
+                            | "audio"
+                            | "video"
+                            | "rp"
+                            | "annotation"
+                            | "annotation-xml"
                     )
                 {
                     if !empty {
@@ -797,6 +857,12 @@ fn parse_styled_chapter(
                     }
                     continue;
                 }
+                if name == "table" && !empty {
+                    table_depth += 1;
+                }
+                // Nested tables keep their text and boundaries in the containing
+                // cell without disturbing the outer grid or its active row spans.
+                let nested = table_depth > 1;
                 let block = matches!(
                     name.as_str(),
                     "p" | "div"
@@ -819,7 +885,7 @@ fn parse_styled_chapter(
                 );
                 if block
                     && kind.table_row.is_some()
-                    && !matches!(name.as_str(), "td" | "th" | "tr")
+                    && (nested || !matches!(name.as_str(), "td" | "th" | "tr"))
                     && !text.text.is_empty()
                     && !text.text.ends_with('\n')
                 {
@@ -827,7 +893,8 @@ fn parse_styled_chapter(
                     text.push('\n', &style);
                 }
                 let block = block
-                    && (kind.table_row.is_none() || matches!(name.as_str(), "td" | "th" | "tr"));
+                    && (kind.table_row.is_none()
+                        || (!nested && matches!(name.as_str(), "td" | "th" | "tr")));
                 if block {
                     text.flush(&mut chapter, &kind);
                 }
@@ -850,6 +917,7 @@ fn parse_styled_chapter(
                 if let (Some(parent), Some(child)) = (ancestry.last(), math_children.last_mut()) {
                     match (parent.tag.as_str(), *child) {
                         ("mfrac", 1) => text.push('/', &style),
+                        ("mroot", 1) | ("mfenced", 1..) => text.push(',', &style),
                         ("msup", 1) | ("msubsup", 2) => style.baseline = -1,
                         ("msub" | "msubsup", 1) => style.baseline = 1,
                         _ => {}
@@ -864,7 +932,9 @@ fn parse_styled_chapter(
                         style.baseline = -1;
                         text.push('(', &style);
                     }
-                    "mfrac" | "msqrt" => text.push(if name == "msqrt" { '√' } else { '(' }, &style),
+                    "mfrac" | "mfenced" => text.append("(", &style, true),
+                    "msqrt" => text.append("√(", &style, true),
+                    "mroot" => text.append("root(", &style, true),
                     "sup" => style.baseline = -1,
                     "sub" => style.baseline = 1,
                     "code" | "kbd" | "samp" => style.monospace = true,
@@ -890,11 +960,11 @@ fn parse_styled_chapter(
                         text.flush(&mut chapter, &kind);
                         chapter.blocks.push(Block::Rule);
                     }
-                    "tr" => {
+                    "tr" if !nested => {
                         row += 1;
                         column = 0;
                     }
-                    "table" => {
+                    "table" if !nested => {
                         table_id += 1;
                         kind.table_id = table_id;
                     }
@@ -916,7 +986,7 @@ fn parse_styled_chapter(
                         };
                         text.append(&prefix, &style, true);
                     }
-                    "td" | "th" => {
+                    "td" | "th" if !nested => {
                         while spanning
                             .get(&(kind.table_id, column))
                             .is_some_and(|end| *end > row)
@@ -950,6 +1020,17 @@ fn parse_styled_chapter(
                     }
                     _ => {}
                 }
+                if block || matches!(name.as_str(), "html" | "body") {
+                    if let Some(scale) = properties
+                        .get("font-size")
+                        .and_then(|v| font_scale(v, kind.font_scale.unwrap_or(1000)))
+                    {
+                        kind.font_scale = Some(scale);
+                    }
+                    if let Some(line) = properties.get("line-height") {
+                        kind.line_scale = line_scale(line);
+                    }
+                }
                 if let Some(mode) = properties
                     .get("writing-mode")
                     .or_else(|| properties.get("-epub-writing-mode"))
@@ -975,13 +1056,20 @@ fn parse_styled_chapter(
                 if let Some(direction) =
                     attr(&tag, b"dir").or_else(|| properties.get("direction").cloned())
                 {
-                    kind.rtl = Some(direction == "rtl");
+                    kind.rtl = match direction.to_ascii_lowercase().as_str() {
+                        "rtl" => Some(true),
+                        "ltr" => Some(false),
+                        "auto" => None,
+                        _ => kind.rtl,
+                    };
                 }
                 if let Some(value) = properties.get("text-align") {
                     kind.alignment = match value.as_str() {
-                        "left" | "start" => Some(Alignment::Left),
+                        "left" => Some(Alignment::Left),
+                        "start" => Some(Alignment::Start),
                         "center" => Some(Alignment::Center),
-                        "right" | "end" => Some(Alignment::Right),
+                        "right" => Some(Alignment::Right),
+                        "end" => Some(Alignment::End),
                         "justify" => Some(Alignment::Justify),
                         _ => kind.alignment,
                     };
@@ -1028,7 +1116,10 @@ fn parse_styled_chapter(
                     {
                         chapter.blocks.push(Block::Image {
                             source: ImageSource::Resource(src),
-                            alt: attr(&tag, b"alt").unwrap_or_default(),
+                            alt: attr(&tag, b"alt")
+                                .or_else(|| attr(&tag, b"aria-label"))
+                                .or_else(|| attr(&tag, b"title"))
+                                .unwrap_or_default(),
                         });
                     }
                 }
@@ -1095,7 +1186,16 @@ fn parse_styled_chapter(
                     continue;
                 }
                 let name = tag.local_name().as_ref().to_ascii_lowercase();
-                if matches!(name.as_str(), "rt" | "mfrac") {
+                if name == "table" {
+                    if table_depth > 1 && !text.text.is_empty() && !text.text.ends_with('\n') {
+                        text.push('\n', &style);
+                    }
+                    table_depth = table_depth.saturating_sub(1);
+                }
+                if matches!(
+                    name.as_str(),
+                    "rt" | "mfrac" | "msqrt" | "mroot" | "mfenced"
+                ) {
                     text.push(')', &style);
                 }
                 if matches!(name.as_str(), "ul" | "ol") {

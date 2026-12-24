@@ -157,7 +157,7 @@ impl Reader {
         if self.active != Panel::None {
             return;
         }
-        let Some(chapter) = self.chapters.get(&self.href) else {
+        let Some(chapter) = self.chapters.get(self.selection_href()) else {
             return;
         };
         let (a, mut b) = self.selection.unwrap_or((self.anchor, self.anchor));
@@ -383,6 +383,7 @@ impl Reader {
                 return;
             }
             SelectAll => {
+                self.flow.selection_href = None;
                 if let Some(ch) = self.chapters.get(&self.href) {
                     self.selection = Some((
                         ContentPoint::default(),
@@ -409,7 +410,7 @@ impl Reader {
                     let Some((a, b)) = self.selection else {
                         return;
                     };
-                    let Some(ch) = self.chapters.get(&self.href) else {
+                    let Some(ch) = self.chapters.get(self.selection_href()) else {
                         return;
                     };
                     let quote = selected_text(ch, a, b);
@@ -427,8 +428,8 @@ impl Reader {
                         return;
                     }
                     Annotation {
-                        start: Location::at(self.href.clone(), a.min(b), Some(ch)),
-                        end: Location::at(self.href.clone(), a.max(b), Some(ch)),
+                        start: Location::at(self.selection_href().into(), a.min(b), Some(ch)),
+                        end: Location::at(self.selection_href().into(), a.max(b), Some(ch)),
                         quote,
                         note: String::new(),
                         color: 0,

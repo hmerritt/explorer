@@ -560,7 +560,21 @@ pub(super) fn layout_page_with_preferences(
                         3 => 1.2,
                         _ => 1.0,
                     };
-                let height = size * preferences.line_spacing as f32 / 10.0;
+                let size = if preferences.publisher_styles {
+                    kind.font_scale
+                        .map_or(size, |factor| font_size * factor as f32 / 1000.)
+                } else {
+                    size
+                };
+                let spacing = if preferences.publisher_styles {
+                    kind.line_scale
+                } else {
+                    None
+                };
+                let height = size
+                    * spacing.map_or(preferences.line_spacing as f32 / 10., |factor| {
+                        factor as f32 / 1000.
+                    });
                 // Keep short headings with at least one line of the following paragraph.
                 if kind.heading > 0
                     && cursor.offset == 0
@@ -671,6 +685,11 @@ pub(super) fn layout_page_with_preferences(
                         } else {
                             Alignment::Left
                         });
+                        let alignment = match alignment {
+                            Alignment::Start | Alignment::Justify if rtl => Alignment::Right,
+                            Alignment::End if !rtl => Alignment::Right,
+                            other => other,
+                        };
                         let justify = !rtl
                             && kind.heading == 0
                             && !kind.pre

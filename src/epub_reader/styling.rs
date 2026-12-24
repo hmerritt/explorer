@@ -15,19 +15,43 @@ pub(super) struct Stylesheet {
     rules: Vec<Arc<Rule>>,
 }
 
-fn declarations(text: &str) -> Vec<(String, String, bool)> {
-    text.split(';')
-        .filter_map(|entry| {
-            let (name, value) = entry.split_once(':')?;
-            let value = value.trim().to_ascii_lowercase();
-            let important = value.ends_with("!important");
-            Some((
-                name.trim().to_ascii_lowercase(),
-                value.trim_end_matches("!important").trim().to_owned(),
-                important,
-            ))
+pub(super) fn screen_media(media: &str) -> bool {
+    media.trim().is_empty()
+        || media.split(',').any(|query| {
+            matches!(
+                query.trim().to_ascii_lowercase().as_str(),
+                "screen" | "all" | "only screen" | "not print"
+            )
         })
-        .collect()
+}
+
+fn declarations(text: &str) -> Vec<(String, String, bool)> {
+    let mut result = Vec::new();
+    for (name, value, important) in text.split(';').filter_map(|entry| {
+        let (name, value) = entry.split_once(':')?;
+        let value = value.trim().to_ascii_lowercase();
+        let important = value.ends_with("!important");
+        Some((
+            name.trim().to_ascii_lowercase(),
+            value.trim_end_matches("!important").trim().to_owned(),
+            important,
+        ))
+    }) {
+        if name == "margin" {
+            let parts = value.split_whitespace().collect::<Vec<_>>();
+            if (1..=4).contains(&parts.len()) {
+                result.push(("margin-top".into(), parts[0].into(), important));
+                result.push((
+                    "margin-bottom".into(),
+                    parts.get(2).unwrap_or(&parts[0]).to_string(),
+                    important,
+                ));
+            }
+        } else {
+            result.push((name, value, important));
+        }
+    }
+    result
 }
 
 impl Stylesheet {
@@ -47,9 +71,14 @@ impl Stylesheet {
             remaining = tail;
         }
         clean.push_str(remaining);
-        // Skip at-rules, including their nested bodies. We do not accidentally
-        // activate print rules or fetch @import URLs.
-        let mut tail = clean.as_str();
+        self.append_rules(&clean, 0);
+    }
+
+    fn append_rules(&mut self, mut tail: &str, nesting: usize) {
+        if nesting > 8 {
+            return;
+        }
+
         while let Some(open) = tail.find('{') {
             // An ignored statement such as @import must not swallow the next rule.
             let selector = tail[..open].rsplit(';').next().unwrap_or_default().trim();
@@ -69,7 +98,11 @@ impl Stylesheet {
             let Some(close) = close else {
                 break;
             };
-            if !selector.contains('@') && !tail[open + 1..close].contains('{') {
+            if let Some(media) = selector.strip_prefix("@media") {
+                if screen_media(media) {
+                    self.append_rules(&tail[open + 1..close], nesting + 1);
+                }
+            } else if !selector.contains('@') && !tail[open + 1..close].contains('{') {
                 for selector in selector.split(',') {
                     if self.rules.len() >= 4096 {
                         return;
@@ -78,7 +111,7 @@ impl Stylesheet {
                         continue;
                     }
                     self.rules.push(Arc::new((
-                        selector.trim().to_owned(),
+                        selector.trim().replace('>', " > "),
                         declarations(&tail[open + 1..close]),
                     )));
                 }
@@ -152,16 +185,30 @@ fn matches_selector(selector: &str, ancestry: &[ElementStyle]) -> bool {
         return false;
     }
     let mut parents = parents.iter().rev();
-    parts.all(|part| {
-        parents
+    while let Some(part) = parts.next() {
+        if part == ">" {
+            let (Some(parent), Some(selector)) = (parents.next(), parts.next()) else {
+                return false;
+            };
+            if !matches_simple(selector, parent) {
+                return false;
+            }
+        } else if !parents
             .by_ref()
             .any(|element| matches_simple(part, element))
-    })
+        {
+            return false;
+        }
+    }
+    true
 }
 
 /// Store lengths in thousandths of an em, so style keys remain exact and Eq.
 pub(super) fn em_length(value: &str) -> Option<i32> {
-    let (number, scale) = if let Some(value) = value.strip_suffix("em") {
+    let (number, scale) = if let Some(value) = value
+        .strip_suffix("rem")
+        .or_else(|| value.strip_suffix("em"))
+    {
         (value, 1000.0)
     } else if let Some(value) = value.strip_suffix("px") {
         (value, 50.0)
@@ -204,4 +251,32 @@ mod tests {
         assert_eq!(em_length(&properties["margin-top"]), Some(2000));
         assert_eq!(em_length("NaNem"), None);
     }
+}
+
+/// Publisher sizes are relative to the reader's base font, in thousandths.
+pub(super) fn font_scale(value: &str, inherited: u16) -> Option<u16> {
+    let scale = if let Some(p) = value.strip_suffix('%') {
+        p.trim().parse::<f32>().ok()? * inherited as f32 / 100.
+    } else {
+        let units = em_length(value)? as f32;
+        if value.ends_with("em") && !value.ends_with("rem") {
+            units * inherited as f32 / 1000.
+        } else {
+            units
+        }
+    };
+    (scale.is_finite() && scale > 0.).then(|| scale.clamp(600., 3000.) as u16)
+}
+
+pub(super) fn line_scale(value: &str) -> Option<u16> {
+    let em = if let Some(p) = value.strip_suffix('%') {
+        p.parse::<f32>().ok()? / 100.
+    } else {
+        value
+            .strip_suffix("em")
+            .unwrap_or(value)
+            .parse::<f32>()
+            .ok()?
+    };
+    (em.is_finite() && em > 0.).then(|| (em.clamp(1., 3.) * 1000.) as u16)
 }

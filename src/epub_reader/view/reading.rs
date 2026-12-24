@@ -27,8 +27,7 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Page {
-        let continuous = self.preferences.mode == ReadingMode::Continuous;
-        if !continuous && spread.is_none() {
+        if spread.is_none() {
             return page;
         }
         let color = self.color();
@@ -37,15 +36,8 @@ impl Reader {
         let geometry = layout.geometry;
         let rtl = self.book.as_ref().is_some_and(|b| b.rtl);
         let next = self.page_index + 1;
-        if self.request.is_none() && continuous && next >= layout.starts.len() && layout.complete {
-            self.scroll_y = 0.;
-        }
-        if continuous && self.scroll_y == 0. {
-            return page;
-        }
-        let height = geometry.height + 2. * geometry.margin_y;
         let first_dx = if rtl { spread.unwrap_or(0.) } else { 0. };
-        shift(&mut page, first_dx, -self.scroll_y);
+        shift(&mut page, first_dx, 0.);
         let Some(&start) = layout.starts.get(next) else {
             return page;
         };
@@ -76,18 +68,8 @@ impl Reader {
                     }
                 }
             };
-        shift(
-            &mut second,
-            if rtl { 0. } else { spread.unwrap_or(0.) },
-            if continuous {
-                height - self.scroll_y
-            } else {
-                0.
-            },
-        );
-        if spread.is_some() {
-            page.end = second.end;
-        }
+        shift(&mut second, if rtl { 0. } else { spread.unwrap_or(0.) }, 0.);
+        page.end = second.end;
         page.pending_images.extend(second.pending_images);
         page.items.extend(second.items);
         page
@@ -112,22 +94,9 @@ impl Reader {
             return;
         }
         let height = layout.geometry.height + 2. * layout.geometry.margin_y;
-        let count = layout.starts.len();
-        let y = self.scroll_y - step.clamp(-height, height);
-        if y < 0. {
-            self.turn(-1, cx);
-            if self.page_index > 0 && self.request.is_some() {
-                self.scroll_y = (height + y).max(0.);
-            }
-        } else if y >= height || (layout.complete && self.page_index + 1 >= layout.starts.len()) {
-            self.turn(1, cx);
-            if self.request.is_some() && self.page_index + 1 < count {
-                self.scroll_y = (y - height).max(0.);
-            }
-        } else {
-            self.scroll_y = y;
-            self.clear_selection();
-        }
+        self.scroll_y =
+            (self.scroll_y - step.clamp(-height, height)).clamp(-height * 3., height * 3.);
+        self.clear_selection();
         self.scrolled = true;
         cx.notify();
     }
@@ -176,22 +145,18 @@ impl Reader {
         }
     }
 
-    pub(super) fn marks(&self, cx: &App) -> Vec<(ContentPoint, ContentPoint, u32)> {
+    pub(super) fn marks(&self, href: &str, cx: &App) -> Vec<(ContentPoint, ContentPoint, u32)> {
         let light = self.preferences.light;
         let mut marks = vec![];
         if let Some(data) = state::data(cx, &self.key)
-            && let Some(chapter) = self.chapters.get(&self.href)
+            && let Some(chapter) = self.chapters.get(href)
         {
             let colors = if light {
                 [0xffe38a, 0xb6eab9, 0xbadfff, 0xf5bedc]
             } else {
                 [0x705929, 0x295e43, 0x305785, 0x703953]
             };
-            for a in data
-                .annotations
-                .iter()
-                .filter(|a| a.start.href == self.href)
-            {
+            for a in data.annotations.iter().filter(|a| a.start.href == href) {
                 marks.push((
                     a.start.recover(chapter),
                     a.end.recover(chapter),
@@ -200,22 +165,20 @@ impl Reader {
             }
         }
         if self.search_highlight.is_some() || self.active == Panel::Search {
-            for result in self.search_results.iter().filter(|r| r.href == self.href) {
+            for result in self.search_results.iter().filter(|r| r.href == href) {
                 marks.push((
                     result.start,
                     result.end,
                     if light { 0xfff1be } else { 0x54462a },
                 ));
             }
-            if let Some(r) = self
-                .search_highlight
-                .as_ref()
-                .filter(|r| r.href == self.href)
-            {
+            if let Some(r) = self.search_highlight.as_ref().filter(|r| r.href == href) {
                 marks.push((r.start, r.end, if light { 0xffc451 } else { 0x976525 }));
             }
         }
-        if let Some((a, b)) = self.selection {
+        if href == self.selection_href()
+            && let Some((a, b)) = self.selection
+        {
             marks.push((a, b, if light { 0xb6d8ff } else { 0x334a70 }));
         }
         marks
@@ -302,7 +265,7 @@ impl Reader {
     }
 }
 
-fn shift(page: &mut Page, dx: f32, dy: f32) {
+pub(super) fn shift(page: &mut Page, dx: f32, dy: f32) {
     for item in &mut page.items {
         match item {
             PageItem::Text { x, y, .. }
@@ -380,38 +343,14 @@ impl Reader {
         .detach();
     }
 
-    pub(super) fn enhance_image(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+    pub(super) fn enhance_image(&mut self, source: ImageSource, cx: &mut Context<Self>) {
         let Some(book) = self.book.clone() else {
-            return;
-        };
-        let Some(ch) = self.chapters.get(&self.href) else {
             return;
         };
         let Some(asset) = self.enlarged_image.as_ref() else {
             return;
         };
         let image = asset.image.clone();
-        let Some(source) = self.current_page.as_ref().and_then(|p| {
-            p.items.iter().find_map(|item| {
-                if let PageItem::Image {
-                    block,
-                    x,
-                    y,
-                    width,
-                    height,
-                    ..
-                } = item
-                    && Bounds::new(point(px(*x), px(*y)), size(px(*width), px(*height)))
-                        .contains(&position)
-                    && let Block::Image { source, .. } = &ch.blocks[*block]
-                {
-                    return Some(source.clone());
-                }
-                None
-            })
-        }) else {
-            return;
-        };
         if asset.width.max(asset.height) <= 2048. && !matches!(source, ImageSource::Svg { .. }) {
             return;
         }
@@ -440,7 +379,7 @@ impl Reader {
 impl Reader {
     fn layout_id(&self, geometry: PageGeometry) -> u64 {
         let key = format!(
-            "{}|{}|{}|{}|{:?}|{:?}",
+            "2|{}|{}|{}|{}|{:?}|{:?}",
             env!("CARGO_PKG_VERSION"),
             std::env::consts::OS,
             self.href,

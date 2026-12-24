@@ -30,6 +30,18 @@ pub(crate) fn write_book_with_guide(
     extra: &[(&str, &str, &[u8])],
     guide: &str,
 ) {
+    write_custom_book(path, version, metadata, chapters, extra, guide, |opf| opf);
+}
+
+fn write_custom_book(
+    path: &Path,
+    version: &str,
+    metadata: &str,
+    chapters: &[(&str, &str)],
+    extra: &[(&str, &str, &[u8])],
+    guide: &str,
+    customize: impl FnOnce(String) -> String,
+) {
     let mut zip = ZipWriter::new(File::create(path).unwrap());
     let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
     let mut write = |name: &str, bytes: &[u8]| {
@@ -73,7 +85,7 @@ pub(crate) fn write_book_with_guide(
     let opf = format!(
         r#"<package xmlns="http://www.idpf.org/2007/opf" version="{version}" unique-identifier="id"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="id">urn:test:reader</dc:identifier><dc:title>Reader fixture</dc:title><dc:language>en</dc:language>{metadata}</metadata><manifest>{manifest}{resources}</manifest><spine{ncx}>{spine}</spine>{guide}</package>"#
     );
-    write("book/package.opf", opf.as_bytes());
+    write("book/package.opf", customize(opf).as_bytes());
     for (name, text) in chapters {
         write(&format!("book/{name}"), text.as_bytes());
     }
@@ -1420,4 +1432,148 @@ fn fixed_page_scales_coordinates_and_falls_back_without_clipping(cx: &mut TestAp
         assert_eq!(narrow.end.block, 2);
         assert!(matches!(&narrow.items[0], PageItem::Text{x,..} if *x==0.));
     });
+}
+
+#[gpui::test]
+fn mixed_spine_respects_item_layout_direction_and_relative_placement(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mixed.epub");
+    let page = r#"<html><head><meta name="viewport" content="width=800,height=600"/></head><body><p style="position:absolute; right:25%; width:50%; bottom:10%;height:20%;font-size:28px">Page</p></body></html>"#;
+    write_custom_book(
+        &path,
+        "3.0",
+        r#"<meta property="rendition:layout">pre-paginated</meta>"#,
+        &[("one.xhtml", page), ("two.xhtml", page)],
+        &[],
+        "",
+        |opf| {
+            opf.replace("<spine>", r#"<spine page-progression-direction="rtl">"#)
+                .replace(
+                    r#"idref="c1""#,
+                    r#"idref="c1" properties="rendition:layout-reflowable""#,
+                )
+        },
+    );
+    let cancel = AtomicBool::new(false);
+    let book = Book::open(&path, &cancel).unwrap();
+    assert!(book.rtl);
+    let fixed = book.chapter("/book/one.xhtml", &cancel).unwrap();
+    assert!(fixed.fixed.is_some());
+    assert!(
+        book.chapter("/book/two.xhtml", &cancel)
+            .unwrap()
+            .fixed
+            .is_none()
+    );
+    cx.add_empty_window().update(|w, _| {
+        let page = layout_page_with_preferences(
+            &fixed,
+            ContentPoint::default(),
+            PageGeometry {
+                width: 400.,
+                height: 300.,
+                margin_x: 0.,
+                margin_y: 0.,
+            },
+            "Arial",
+            20.,
+            rgb(0).into(),
+            rgb(0).into(),
+            &HashMap::new(),
+            &Preferences {
+                publisher_styles: true,
+                ..Default::default()
+            },
+            w,
+        )
+        .unwrap();
+        assert!(matches!(&page.items[0],PageItem::Text{x,y,..} if *x==100. && *y==210.));
+    });
+}
+
+#[gpui::test]
+fn screen_css_uses_child_combinators_logical_alignment_and_inherited_sizes(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("screen.epub");
+    let xml = r#"<html><head>
+        <style media="print">p { display:none; }</style>
+        <style>@media screen {body&gt;p { margin: 1em 3em 2em; font-size:125%;line-height:120%;text-align:start }}
+        @media print { p {display:none} }</style></head>
+        <body dir="rtl"><p>مرحبا</p><div><p>Next</p></div></body></html>"#;
+    write_book(&path, "3.0", "", &[("screen.xhtml", xml)], &[]);
+    let cancel = AtomicBool::new(false);
+    let chapter = Book::open(&path, &cancel)
+        .unwrap()
+        .chapter("/book/screen.xhtml", &cancel)
+        .unwrap();
+    assert_eq!(chapter.blocks.len(), 2);
+    assert!(
+        matches!(&chapter.blocks[0],Block::Text{kind,..} if kind.margin_before==Some(1000) && kind.margin_after==Some(2000))
+    );
+    assert!(matches!(&chapter.blocks[1],Block::Text{kind,..} if kind.font_scale.is_none()));
+    cx.add_empty_window().update(|w,_| {
+        let page=layout_page_with_preferences(&chapter,ContentPoint::default(),PageGeometry::new(550.,500.),"Arial",20.,
+            rgb(0).into(),rgb(0).into(),&HashMap::new(),&Preferences{publisher_styles:true,..Default::default()},w).unwrap();
+        assert!(matches!(&page.items[0],PageItem::Text{x,height,..} if *x>100. && (*height-30.).abs()<0.01));
+    });
+}
+
+#[test]
+fn ruby_math_alternatives_and_nested_tables_preserve_reading_order() {
+    let ch = chapter(
+        "<p><ruby>漢<rp>(</rp><rt>かん</rt><rp>)</rp></ruby></p><math><semantics><mroot><mn>8</mn><mn>3</mn></mroot><annotation encoding='application/x-tex'>duplicate</annotation></semantics></math><p><math><msqrt><mn>9</mn></msqrt></math></p><table><tr><td>A<table><tr><td>inner</td><td>B</td></tr></table>end</td><td>next</td></tr></table>",
+    );
+    let all = all_text(&ch);
+    assert!(
+        all.contains("漢(かん)")
+            && all.contains("root(8,3)")
+            && all.contains("√(9)")
+            && !all.contains("duplicate"),
+        "{all}"
+    );
+    let cells = ch
+        .blocks
+        .iter()
+        .filter_map(|b| match b {
+            Block::Text { text, kind, .. } if kind.table_row.is_some() => Some((text, kind)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(cells.len(), 2);
+    assert_eq!(cells[0].0, "A\ninner\nB\nend");
+    assert_eq!(cells[1].0, "next");
+    assert_eq!(cells[1].1.table_column, 1);
+}
+
+#[test]
+fn spine_follows_foreign_resource_fallback_to_readable_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fallback.epub");
+    write_custom_book(
+        &path,
+        "3.0",
+        "",
+        &[("foreign.dat", "foreign")],
+        &[(
+            "reader.xhtml",
+            "application/xhtml+xml",
+            b"<html><body><p>Readable alternative</p></body></html>",
+        )],
+        "",
+        |opf| {
+            opf.replace(
+                r#"href="foreign.dat" media-type="application/xhtml+xml""#,
+                r#"href="foreign.dat" media-type="application/x-example" fallback="r0""#,
+            )
+        },
+    );
+    let cancel = AtomicBool::new(false);
+    let book = Book::open(&path, &cancel).unwrap();
+    assert_eq!(book.sections[0].href, "/book/reader.xhtml");
+    assert!(
+        all_text(&book.chapter(&book.sections[0].href, &cancel).unwrap())
+            .contains("Readable alternative")
+    );
 }

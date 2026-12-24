@@ -144,98 +144,103 @@ impl Bridge {
         let scale = window.scale_factor() as f64;
         let (g, _) = r.geometry(bounds);
         self.links.clear();
-        if let Some(page) = page
-            && let Some(chapter) = r.chapters.get(&r.href)
-        {
-            for item in &page.items {
-                match item {
-                    PageItem::Text { y, height, .. } | PageItem::Image { y, height, .. }
-                        if *y + *height + g.margin_y <= 0. || *y >= g.height + g.margin_y =>
-                    {
-                        continue;
-                    }
-                    _ => {}
-                }
-                let (mut node, x, y, width, height) = match item {
-                    PageItem::Rule { .. } => continue,
-                    PageItem::Image {
-                        block,
-                        x,
-                        y,
-                        width,
-                        height,
-                        ..
-                    } => {
-                        let mut node = Node::new(Role::Image);
-                        if let Some(Block::Image { alt, .. }) = chapter.blocks.get(*block) {
-                            node.set_label(if alt.is_empty() {
-                                "Image"
-                            } else {
-                                alt.as_str()
-                            });
-                        }
-                        (node, *x, *y, *width, *height)
-                    }
-                    PageItem::Text {
-                        block,
-                        range,
-                        x,
-                        y,
-                        height,
-                        line,
-                    } => {
-                        let Block::Text { text, spans, kind } = &chapter.blocks[*block] else {
-                            continue;
-                        };
-                        let role = if kind.heading > 0 {
-                            Role::Heading
-                        } else if kind.table_row.is_some() {
-                            Role::Cell
-                        } else {
-                            Role::Paragraph
-                        };
-                        let mut node = Node::new(role);
-                        if kind.heading > 0 {
-                            node.set_level(kind.heading as usize);
-                        }
-                        node.set_label(&text[range.clone()]);
-                        for span in spans
-                            .iter()
-                            .filter(|s| s.range.start < range.end && s.range.end > range.start)
+        if let Some(page) = page {
+            for (href, page) in r.surfaces(page) {
+                let Some(chapter) = r.chapters.get(href) else {
+                    continue;
+                };
+                for item in &page.items {
+                    match item {
+                        PageItem::Text { y, height, .. } | PageItem::Image { y, height, .. }
+                            if *y + *height + g.margin_y <= 0. || *y >= g.height + g.margin_y =>
                         {
-                            let Some(target) = &span.style.link else {
+                            continue;
+                        }
+                        _ => {}
+                    }
+                    let (mut node, x, y, width, height) = match item {
+                        PageItem::Rule { .. } => continue,
+                        PageItem::Image {
+                            block,
+                            x,
+                            y,
+                            width,
+                            height,
+                            ..
+                        } => {
+                            let mut node = Node::new(Role::Image);
+                            if let Some(Block::Image { alt, .. }) = chapter.blocks.get(*block) {
+                                node.set_label(if alt.is_empty() {
+                                    "Image"
+                                } else {
+                                    alt.as_str()
+                                });
+                            }
+                            (node, *x, *y, *width, *height)
+                        }
+                        PageItem::Text {
+                            block,
+                            range,
+                            x,
+                            y,
+                            height,
+                            line,
+                        } => {
+                            let Block::Text { text, spans, kind } = &chapter.blocks[*block] else {
                                 continue;
                             };
-                            let mut link = Node::new(Role::Link);
-                            link.set_label(
-                                &text[range.start.max(span.range.start)
-                                    ..range.end.min(span.range.end)],
-                            );
-                            link.add_action(Action::Click);
-                            let id = NodeId(100 + tree.nodes.len() as u64);
-                            self.links.insert(id, (target.clone(), span.style.noteref));
-                            node.push_child(id);
-                            tree.nodes.push((id, link));
+                            let role = if kind.heading > 0 {
+                                Role::Heading
+                            } else if kind.table_row.is_some() {
+                                Role::Cell
+                            } else {
+                                Role::Paragraph
+                            };
+                            let mut node = Node::new(role);
+                            if kind.heading > 0 {
+                                node.set_level(kind.heading as usize);
+                            }
+                            node.set_label(&text[range.clone()]);
+                            for span in spans
+                                .iter()
+                                .filter(|s| s.range.start < range.end && s.range.end > range.start)
+                            {
+                                let Some(target) = &span.style.link else {
+                                    continue;
+                                };
+                                let mut link = Node::new(Role::Link);
+                                link.set_label(
+                                    &text[range.start.max(span.range.start)
+                                        ..range.end.min(span.range.end)],
+                                );
+                                link.add_action(Action::Click);
+                                let id = NodeId(100 + tree.nodes.len() as u64);
+                                self.links.insert(id, (target.clone(), span.style.noteref));
+                                node.push_child(id);
+                                tree.nodes.push((id, link));
+                            }
+                            (node, *x, *y, f32::from(line.width), *height)
                         }
-                        (node, *x, *y, f32::from(line.width), *height)
-                    }
-                };
-                let x = f32::from(bounds.left()) + g.margin_x + x;
-                let y = f32::from(bounds.top()) + g.margin_y + y;
-                node.set_bounds(Rect::new(
-                    x as f64 * scale,
-                    y as f64 * scale,
-                    (x + width) as f64 * scale,
-                    (y + height) as f64 * scale,
-                ));
-                let id = NodeId(100 + tree.nodes.len() as u64);
-                children.push(id);
-                tree.nodes.push((id, node));
-            }
-            if let Some((a, b)) = r.selection {
-                tree.nodes[1]
-                    .1
-                    .set_description(selected_text(chapter, a, b));
+                    };
+                    let x = f32::from(bounds.left()) + g.margin_x + x;
+                    let y = f32::from(bounds.top()) + g.margin_y + y;
+                    node.set_bounds(Rect::new(
+                        x as f64 * scale,
+                        y as f64 * scale,
+                        (x + width) as f64 * scale,
+                        (y + height) as f64 * scale,
+                    ));
+                    let id = NodeId(100 + tree.nodes.len() as u64);
+                    children.push(id);
+                    tree.nodes.push((id, node));
+                }
+                if href == r.selection_href()
+                    && let Some((a, b)) = r.selection
+                {
+                    tree.nodes[1]
+                        .1
+                        .set_description(selected_text(chapter, a, b));
+                }
             }
         } else if let Some(error) = &r.error {
             tree.nodes[1].1.set_label(error.as_str());

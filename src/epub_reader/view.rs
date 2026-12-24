@@ -7,6 +7,7 @@ use images::{decode_image, decode_sized, image_dimensions};
 #[cfg(not(test))]
 mod bridge;
 mod details;
+mod flow;
 mod panels;
 mod reading;
 mod tools;
@@ -275,6 +276,7 @@ struct Reader {
     last_drag_turn: Option<Instant>,
     toolbar_height: f32,
     scrub: Option<u8>,
+    flow: flow::Flow,
     scroll_y: f32,
     scrolled: bool,
     info_cover: Option<ImageAsset>,
@@ -423,6 +425,7 @@ impl Reader {
             last_drag_turn: None,
             toolbar_height: 0.,
             scrub: None,
+            flow: flow::Flow::default(),
             scroll_y: 0.,
             scrolled: false,
             info_cover: None,
@@ -680,6 +683,7 @@ impl Reader {
 
     fn clear_selection(&mut self) {
         self.selection = None;
+        self.flow.selection_href = None;
         self.last_drag_turn = None;
         self.selecting = false;
         self.mouse_down = None;
@@ -698,6 +702,8 @@ impl Reader {
         self.prefetch_task = None;
         self.image_task = None;
         self.scroll_y = 0.;
+        self.flow = flow::Flow::default();
+        self.scrolled = false;
         self.href = href.clone();
         self.request = Some(request);
         self.anchor = match request {
@@ -754,20 +760,10 @@ impl Reader {
     }
 
     fn neighbors(&self) -> Vec<String> {
-        let Some(book) = &self.book else {
-            return vec![self.href.clone()];
-        };
         let mut neighbors = vec![self.href.clone()];
-        if let Some(index) = book
-            .sections
-            .iter()
-            .position(|section| section.href == self.href)
-        {
-            if index > 0 {
-                neighbors.push(book.sections[index - 1].href.clone());
-            }
-            if let Some(section) = book.sections.get(index + 1) {
-                neighbors.push(section.href.clone());
+        for forward in [false, true] {
+            if let Some(href) = self.adjacent_href(&self.href, forward) {
+                neighbors.push(href);
             }
         }
         neighbors
@@ -819,10 +815,20 @@ impl Reader {
     }
 
     fn load_images(&mut self, pending: &[usize], measure: bool, cx: &mut Context<Self>) {
+        self.load_section_images(self.href.clone(), pending, measure, cx);
+    }
+
+    fn load_section_images(
+        &mut self,
+        href: String,
+        pending: &[usize],
+        measure: bool,
+        cx: &mut Context<Self>,
+    ) {
         if self.image_task.is_some() || pending.is_empty() {
             return;
         }
-        let Some(chapter) = self.chapters.get(&self.href) else {
+        let Some(chapter) = self.chapters.get(&href) else {
             return;
         };
         let Some(book) = self.book.clone() else {
@@ -838,7 +844,6 @@ impl Reader {
                 _ => None,
             })
             .collect::<Vec<_>>();
-        let href = self.href.clone();
         let cancel = self.chapter_cancel.clone();
         self.image_task = Some(cx.spawn(async move |this, cx| {
             let images = cx
@@ -871,7 +876,8 @@ impl Reader {
                 .await;
             let _ = this.update(cx, |reader, cx| {
                 reader.image_task = None;
-                if reader.href != href {
+                if !reader.chapters.contains_key(&href) {
+                    cx.notify();
                     return;
                 }
                 let cache = reader.images.entry(href.clone()).or_default();
@@ -900,8 +906,10 @@ impl Reader {
                         .chapters
                         .insert(href.clone(), Arc::new(Chapter::default()));
                     reader.layouts.remove(&href);
-                    reader.current_page = None;
-                    reader.request = Some(PageRequest::Index(0));
+                    if reader.href == href {
+                        reader.current_page = None;
+                        reader.request = Some(PageRequest::Index(0));
+                    }
                     cx.notify();
                     return;
                 }
@@ -917,7 +925,11 @@ impl Reader {
                         layout.starts.truncate(from + 1);
                         layout.pages.retain(|(index, _)| *index < from);
                         layout.complete = false;
-                        if reader.page_index >= from && reader.request.is_none() {
+                        layout.persisted = false;
+                        if href == reader.href
+                            && reader.page_index >= from
+                            && reader.request.is_none()
+                        {
                             reader.request = Some(PageRequest::Anchor(reader.anchor));
                         }
                     } else {
@@ -1607,7 +1619,7 @@ impl Reader {
             }
         }
         if let Some((index, page)) = found {
-            let changed = self
+            let mut changed = self
                 .current_page
                 .as_ref()
                 .is_none_or(|current| current.start != page.start)
@@ -1622,18 +1634,39 @@ impl Reader {
                 self.anchor = page.start;
             }
             self.request = None;
-            let page = self.compose(page, &chapter, spread, window, cx);
-            if std::mem::take(&mut self.scrolled)
+            let page = if self.preferences.mode == ReadingMode::Continuous {
+                let before = (self.href.clone(), self.page_index, self.flow.at_end);
+                let visible = self.continuous_page(page, geometry, window, cx)?;
+                changed |= self.flow.at_end != before.2;
+                if self.href != before.0 || self.page_index != before.1 {
+                    if self.scrolled
+                        && (self.page_index > before.1 && self.href == before.0
+                            || self.adjacent_href(&before.0, true).as_deref() == Some(&self.href))
+                    {
+                        self.record_reading_speed(cx);
+                    }
+                    changed = true;
+                    self.anchor = visible.start;
+                }
+                visible
+            } else {
+                self.flow = flow::Flow::default();
+                self.compose(page, &chapter, spread, window, cx)
+            };
+            let chapter = self.chapters[&self.href].clone();
+            if self.scrolled
                 && self.preferences.mode == ReadingMode::Continuous
                 && !matches!(request, PageRequest::Anchor(_))
                 && let Some(top) = reading::first_visible(&page, geometry.margin_y)
                 && top != self.anchor
             {
                 self.anchor = top;
-                if !changed && !self.changed_file {
-                    self.remember(cx);
+                if !changed {
+                    self.reading_event(cx);
+                    cx.notify();
                 }
             }
+            self.scrolled &= self.flow.waiting;
             self.current_page = Some(page.clone());
             if changed {
                 self.reading_event(cx);
@@ -1644,6 +1677,17 @@ impl Reader {
                 cx.notify();
             }
             self.load_images(&page.pending_images, false, cx);
+            if self.image_task.is_none()
+                && let Some(segment) = self
+                    .flow
+                    .after
+                    .iter_mut()
+                    .find(|s| !s.page.pending_images.is_empty())
+            {
+                let href = segment.href.clone();
+                let pending = std::mem::take(&mut segment.page.pending_images);
+                self.load_section_images(href, &pending, false, cx);
+            }
             self.trim_images();
             if started.elapsed() < Duration::from_millis(4) {
                 self.warm_pages(&chapter, started, window, cx);
@@ -1766,7 +1810,16 @@ impl Reader {
         let mut candidates = Vec::new();
         for (href, images) in &self.images {
             for (block, slot) in images {
-                if slot.asset.is_some() && (href != &self.href || !protected.contains(block)) {
+                if slot.asset.is_some()
+                    && (href != &self.href || !protected.contains(block))
+                    && !self.flow.after.iter().any(|s| {
+                        &s.href == href
+                            && s.page
+                                .items
+                                .iter()
+                                .any(|item| matches!(item,PageItem::Image{block:b,..} if b==block))
+                    })
+                {
                     candidates.push((href.clone(), *block));
                 }
             }
@@ -1793,7 +1846,9 @@ impl Reader {
     }
 
     fn copy(&self, cx: &mut Context<Self>) {
-        if let (Some((a, b)), Some(chapter)) = (self.selection, self.chapters.get(&self.href)) {
+        if let (Some((a, b)), Some(chapter)) =
+            (self.selection, self.chapters.get(self.selection_href()))
+        {
             let text = selected_text(chapter, a, b);
             if !text.is_empty() {
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -1885,128 +1940,141 @@ impl Reader {
             move |bounds, page, window, cx| {
                 let (geometry, _) = paint_entity.read(cx).geometry(bounds);
                 let origin = bounds.origin + point(px(geometry.margin_x), px(geometry.margin_y));
-                let marks = paint_entity.read(cx).marks(cx);
+
                 let light = paint_entity.read(cx).preferences.light;
                 if let Some(page) = &page {
                     window.paint_layer(bounds, |window| {
-                        for item in &page.items {
-                            match item {
-                                PageItem::Rule {
-                                    x,
-                                    y,
-                                    width,
-                                    height,
-                                } => {
-                                    window.paint_quad(fill(
-                                        Bounds::new(
-                                            origin + point(px(*x), px(*y)),
-                                            size(px(*width), px(*height)),
-                                        ),
-                                        rgb(if light { 0xaaaaaa } else { 0x666666 }),
-                                    ));
-                                }
-                                PageItem::Text {
-                                    block,
-                                    range,
-                                    line,
-                                    x,
-                                    y,
-                                    height,
-                                } => {
-                                    let position = origin + point(px(*x), px(*y));
-                                    for &(a, b, color) in &marks {
-                                        let (a, b) = (a.min(b), a.max(b));
-                                        if *block >= a.block && *block <= b.block {
-                                            let start = if *block == a.block {
-                                                a.offset.max(range.start)
+                        paint_entity.update(cx, |reader, cx| {
+                            for (href, page) in reader.surfaces(page) {
+                                let marks = reader.marks(href, cx);
+                                for item in &page.items {
+                                    match item {
+                                        PageItem::Rule {
+                                            x,
+                                            y,
+                                            width,
+                                            height,
+                                        } => {
+                                            window.paint_quad(fill(
+                                                Bounds::new(
+                                                    origin + point(px(*x), px(*y)),
+                                                    size(px(*width), px(*height)),
+                                                ),
+                                                rgb(if light { 0xaaaaaa } else { 0x666666 }),
+                                            ));
+                                        }
+                                        PageItem::Text {
+                                            block,
+                                            range,
+                                            line,
+                                            x,
+                                            y,
+                                            height,
+                                        } => {
+                                            let position = origin + point(px(*x), px(*y));
+                                            for &(a, b, color) in &marks {
+                                                let (a, b) = (a.min(b), a.max(b));
+                                                if *block >= a.block && *block <= b.block {
+                                                    let start = if *block == a.block {
+                                                        a.offset.max(range.start)
+                                                    } else {
+                                                        range.start
+                                                    };
+                                                    let end = if *block == b.block {
+                                                        b.offset.min(range.end)
+                                                    } else {
+                                                        range.end
+                                                    };
+                                                    if start < end {
+                                                        let left =
+                                                            line.x_for_index(start - range.start);
+                                                        let right =
+                                                            line.x_for_index(end - range.start);
+                                                        window.paint_quad(fill(
+                                                            Bounds::new(
+                                                                position
+                                                                    + point(
+                                                                        left.min(right),
+                                                                        px(0.0),
+                                                                    ),
+                                                                size(
+                                                                    (right.max(left)
+                                                                        - left.min(right))
+                                                                    .max(px(1.0)),
+                                                                    px(*height),
+                                                                ),
+                                                            ),
+                                                            rgb(color),
+                                                        ));
+                                                    }
+                                                }
+                                            }
+                                            let _ = line.paint(position, px(*height), window, cx);
+                                        }
+                                        PageItem::Image {
+                                            asset,
+                                            x,
+                                            y,
+                                            width,
+                                            height,
+                                            block,
+                                        } => {
+                                            let image_bounds = Bounds::new(
+                                                origin + point(px(*x), px(*y)),
+                                                size(px(*width), px(*height)),
+                                            );
+                                            if let Some(asset) = asset {
+                                                let _ = window.paint_image(
+                                                    image_bounds,
+                                                    Default::default(),
+                                                    asset.image.clone(),
+                                                    0,
+                                                    false,
+                                                );
                                             } else {
-                                                range.start
-                                            };
-                                            let end = if *block == b.block {
-                                                b.offset.min(range.end)
-                                            } else {
-                                                range.end
-                                            };
-                                            if start < end {
-                                                let left = line.x_for_index(start - range.start);
-                                                let right = line.x_for_index(end - range.start);
                                                 window.paint_quad(fill(
-                                                    Bounds::new(
-                                                        position + point(left.min(right), px(0.0)),
-                                                        size(
-                                                            (right.max(left) - left.min(right))
-                                                                .max(px(1.0)),
-                                                            px(*height),
-                                                        ),
-                                                    ),
-                                                    rgb(color),
+                                                    image_bounds,
+                                                    rgb(if light { 0xe7e7e7 } else { 0x303030 }),
                                                 ));
+                                                let label = reader
+                                                    .chapters
+                                                    .get(href)
+                                                    .and_then(|chapter| chapter.blocks.get(*block))
+                                                    .and_then(|block| match block {
+                                                        Block::Image { alt, .. }
+                                                            if !alt.is_empty() =>
+                                                        {
+                                                            Some(alt.as_str())
+                                                        }
+                                                        _ => None,
+                                                    })
+                                                    .unwrap_or("Image");
+                                                let run = gpui::TextRun {
+                                                    len: label.len(),
+                                                    font: gpui::font(reader.font_family.clone()),
+                                                    color: reader.color(),
+                                                    background_color: None,
+                                                    underline: None,
+                                                    strikethrough: None,
+                                                };
+                                                let line = window.text_system().shape_line(
+                                                    label.to_owned().into(),
+                                                    px(14.0),
+                                                    &[run],
+                                                    None,
+                                                );
+                                                let _ = line.paint(
+                                                    image_bounds.origin + point(px(8.0), px(8.0)),
+                                                    px(21.0),
+                                                    window,
+                                                    cx,
+                                                );
                                             }
                                         }
                                     }
-                                    let _ = line.paint(position, px(*height), window, cx);
-                                }
-                                PageItem::Image {
-                                    asset,
-                                    x,
-                                    y,
-                                    width,
-                                    height,
-                                    block,
-                                } => {
-                                    let image_bounds = Bounds::new(
-                                        origin + point(px(*x), px(*y)),
-                                        size(px(*width), px(*height)),
-                                    );
-                                    if let Some(asset) = asset {
-                                        let _ = window.paint_image(
-                                            image_bounds,
-                                            Default::default(),
-                                            asset.image.clone(),
-                                            0,
-                                            false,
-                                        );
-                                    } else {
-                                        window.paint_quad(fill(
-                                            image_bounds,
-                                            rgb(if light { 0xe7e7e7 } else { 0x303030 }),
-                                        ));
-                                        let reader = paint_entity.read(cx);
-                                        let label = reader
-                                            .chapters
-                                            .get(&reader.href)
-                                            .and_then(|chapter| chapter.blocks.get(*block))
-                                            .and_then(|block| match block {
-                                                Block::Image { alt, .. } if !alt.is_empty() => {
-                                                    Some(alt.as_str())
-                                                }
-                                                _ => None,
-                                            })
-                                            .unwrap_or("Image");
-                                        let run = gpui::TextRun {
-                                            len: label.len(),
-                                            font: gpui::font(reader.font_family.clone()),
-                                            color: reader.color(),
-                                            background_color: None,
-                                            underline: None,
-                                            strikethrough: None,
-                                        };
-                                        let line = window.text_system().shape_line(
-                                            label.to_owned().into(),
-                                            px(14.0),
-                                            &[run],
-                                            None,
-                                        );
-                                        let _ = line.paint(
-                                            image_bounds.origin + point(px(8.0), px(8.0)),
-                                            px(21.0),
-                                            window,
-                                            cx,
-                                        );
-                                    }
                                 }
                             }
-                        }
+                        });
                     });
                 }
                 let entity = paint_entity.clone();
@@ -2055,51 +2123,53 @@ impl Reader {
                             return;
                         }
                         reader.focus_handle.focus(window);
+                        let pos = event.position - origin;
+                        let Some((href, page)) = reader.surface_at(pos) else {
+                            return;
+                        };
+                        let href = href.to_owned();
                         if event.click_count >= 2 {
-                            if let Some(asset) = reader.current_page.as_ref().and_then(|page| {
-                                page.items.iter().find_map(|item| {
-                                    if let PageItem::Image {
-                                        asset: Some(asset),
-                                        x,
-                                        y,
-                                        width,
-                                        height,
-                                        ..
-                                    } = item
-                                    {
-                                        let position = event.position - origin;
-                                        if position.x >= px(*x)
-                                            && position.x <= px(x + width)
-                                            && position.y >= px(*y)
-                                            && position.y <= px(y + height)
-                                        {
-                                            return Some(asset.clone());
-                                        }
-                                    }
+                            if let Some((asset, source)) = page.items.iter().find_map(|item| {
+                                if let PageItem::Image {
+                                    asset: Some(asset),
+                                    block,
+                                    x,
+                                    y,
+                                    width,
+                                    height,
+                                } = item
+                                    && Bounds::new(
+                                        point(px(*x), px(*y)),
+                                        size(px(*width), px(*height)),
+                                    )
+                                    .contains(&pos)
+                                    && let Block::Image { source, .. } =
+                                        reader.chapters.get(&href)?.blocks.get(*block)?
+                                {
+                                    Some((asset.clone(), source.clone()))
+                                } else {
                                     None
-                                })
+                                }
                             }) {
                                 reader.zoom = 1.;
                                 reader.pan = Point::default();
                                 reader.dragging_image = None;
                                 reader.enlarged_image = Some(asset);
-                                reader.enhance_image(event.position - origin, cx);
+                                reader.enhance_image(source, cx);
                                 cx.notify();
                                 cx.stop_propagation();
                                 return;
                             }
                         }
-                        if let Some(point) = reader
-                            .current_page
-                            .as_ref()
-                            .and_then(|page| hit_point(page, event.position - origin))
-                        {
-                            reader.selection = if event.modifiers.shift {
+                        if let Some(point) = hit_point(page, pos) {
+                            let same = reader.selection_href() == href;
+                            reader.flow.selection_href = Some(href.clone());
+                            reader.selection = if event.modifiers.shift && same {
                                 Some((reader.selection.map_or(reader.anchor, |s| s.0), point))
                             } else if event.click_count >= 3 {
                                 reader
                                     .chapters
-                                    .get(&reader.href)
+                                    .get(&href)
                                     .and_then(|chapter| chapter.blocks.get(point.block))
                                     .and_then(|block| match block {
                                         Block::Text { text, .. } => Some((
@@ -2117,7 +2187,7 @@ impl Reader {
                             } else if event.click_count == 2 {
                                 reader
                                     .chapters
-                                    .get(&reader.href)
+                                    .get(&href)
                                     .and_then(|chapter| word_selection(chapter, point))
                             } else {
                                 Some((point, point))
@@ -2153,6 +2223,7 @@ impl Reader {
                                 }
                             });
                             if direction != 0
+                                && reader.selection_href() == reader.href
                                 && can_turn
                                 && reader.request.is_none()
                                 && reader
@@ -2167,9 +2238,9 @@ impl Reader {
                                 return;
                             }
                             if let Some(point) = reader
-                                .current_page
-                                .as_ref()
-                                .and_then(|page| hit_point(page, event.position - origin))
+                                .surface_at(event.position - origin)
+                                .filter(|(href, _)| *href == reader.selection_href())
+                                .and_then(|(_, page)| hit_point(page, event.position - origin))
                             {
                                 if let Some((anchor, _)) = reader.selection {
                                     reader.selection = Some((anchor, point));
@@ -2194,33 +2265,23 @@ impl Reader {
                                 && (f32::from(down.y - event.position.y)).abs() < 4.0
                         });
                         if clicked && bounds.contains(&event.position) {
-                            let target = reader.current_page.as_ref().and_then(|page| {
-                                link_at(
-                                    page,
-                                    reader.chapters.get(&reader.href)?,
-                                    event.position - origin,
-                                )
-                            });
-                            reader.selection = None;
-                            if let Some(target) = target {
-                                let is_note = reader
-                                    .current_page
-                                    .as_ref()
-                                    .and_then(|page| hit_point(page, event.position - origin))
-                                    .and_then(|point| {
-                                        reader
-                                            .chapters
-                                            .get(&reader.href)
-                                            .and_then(|chapter| chapter.blocks.get(point.block))
-                                            .and_then(|block| match block {
-                                                Block::Text { spans, .. } => spans
-                                                    .iter()
-                                                    .find(|span| span.range.contains(&point.offset))
-                                                    .map(|span| span.style.noteref),
-                                                _ => None,
-                                            })
+                            let pos = event.position - origin;
+                            let target = reader.surface_at(pos).and_then(|(href, page)| {
+                                let chapter = reader.chapters.get(href)?;
+                                let link = link_at(page, chapter, pos)?;
+                                let note = hit_point(page, pos)
+                                    .and_then(|p| match chapter.blocks.get(p.block)? {
+                                        Block::Text { spans, .. } => spans
+                                            .iter()
+                                            .find(|s| s.range.contains(&p.offset))
+                                            .map(|s| s.style.noteref),
+                                        _ => None,
                                     })
                                     .unwrap_or(false);
+                                Some((link, note))
+                            });
+                            reader.clear_selection();
+                            if let Some((target, is_note)) = target {
                                 if is_note {
                                     reader.open_note(target, cx);
                                 } else {

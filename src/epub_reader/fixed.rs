@@ -54,20 +54,31 @@ impl FixedPage {
         if block >= 256 || !css.get("position").is_some_and(|v| v == "absolute") {
             return;
         }
-        let value = |key: &str, fallback: f32| css.get(key).map_or(Some(fallback), |v| pixels(v));
-        let Some(x) = value("left", 0.) else {
+        let axis = |start: &str, end: &str, length: &str, full: f32| -> Option<(f32, f32)> {
+            let value = |key: &str, default: f32| {
+                css.get(key).map_or(Some(default), |s| {
+                    if let Some(p) = s.strip_suffix('%') {
+                        Some(pixels(p)? * full / 100.)
+                    } else {
+                        pixels(s)
+                    }
+                })
+            };
+            let inset = value(end, 0.)?;
+            let mut pos = value(start, 0.)?;
+            let len = value(length, full - pos - inset)?;
+            if !css.contains_key(start) && css.contains_key(end) {
+                pos = full - inset - len;
+            }
+            (pos >= 0.).then_some((pos, len))
+        };
+        let Some((x, width)) = axis("left", "right", "width", self.width) else {
             return;
         };
-        let Some(y) = value("top", 0.) else {
+        let Some((y, height)) = axis("top", "bottom", "height", self.height) else {
             return;
         };
-        let Some(width) = value("width", self.width - x) else {
-            return;
-        };
-        let Some(height) = value("height", self.height - y) else {
-            return;
-        };
-        let Some(font) = value("font-size", 16.) else {
+        let Some(font) = css.get("font-size").map_or(Some(16.), |s| pixels(s)) else {
             return;
         };
         if x + width <= self.width && y + height <= self.height && width > 0. && height > 0. {
@@ -150,8 +161,13 @@ impl FixedPage {
                     if !(8.0..=128.).contains(&size) || width < size || height < size {
                         return None;
                     }
+                    let mut block = block.clone();
+                    // The viewport already scaled this block's declared size.
+                    if let Block::Text { kind, .. } = &mut block {
+                        kind.font_scale = Some(1000);
+                    }
                     let line = Chapter {
-                        blocks: vec![block.clone()],
+                        blocks: vec![block],
                         ..Default::default()
                     };
                     let mut positioned = layout_page_with_preferences(
