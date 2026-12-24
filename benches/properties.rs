@@ -5,7 +5,9 @@ use std::{
 };
 
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
-use explorer::benchmark_support::{collect_properties_fast, collect_properties_full};
+use explorer::benchmark_support::{
+    collect_inline_folder_size, collect_properties_fast, collect_properties_full,
+};
 
 const FIXTURE_VERSION: &str = "properties-benchmark-v1";
 const GROUP_COUNT: usize = 6;
@@ -70,8 +72,42 @@ fn properties_benchmarks(criterion: &mut Criterion) {
         bencher.iter(|| black_box(collect_properties_full(black_box(&fixture))));
     });
 
+    group.bench_function("inline_recursive_total", |bencher| {
+        bencher.iter(|| black_box(collect_inline_folder_size(black_box(&fixture))));
+    });
+
     group.finish();
 }
 
-criterion_group!(benches, properties_benchmarks);
+fn folder_shapes(criterion: &mut Criterion) {
+    let temp = tempfile::tempdir().unwrap();
+    let mut group = criterion.benchmark_group("properties/folder_shapes");
+    group.sample_size(10);
+    for (name, depth, files) in [
+        ("empty", 0, 0),
+        ("small", 0, 5),
+        ("flat", 0, 4096),
+        ("deep", 64, 8),
+    ] {
+        let root = temp.path().join(name);
+        let mut leaf = root.clone();
+        for _ in 0..depth {
+            leaf.push("d");
+        }
+        fs::create_dir_all(&leaf).unwrap();
+        for i in 0..files {
+            fs::write(leaf.join(i.to_string()), b"data").unwrap();
+        }
+        assert_eq!(collect_inline_folder_size(&root), files * 4);
+        group.bench_function(format!("{name}/inline"), |b| {
+            b.iter(|| collect_inline_folder_size(black_box(&root)));
+        });
+        group.bench_function(format!("{name}/full"), |b| {
+            b.iter(|| collect_properties_full(black_box(&root)));
+        });
+    }
+    group.finish();
+}
+
+criterion_group!(benches, properties_benchmarks, folder_shapes);
 criterion_main!(benches);

@@ -60,6 +60,7 @@ mod shortcut_dialog;
 mod sidebar;
 mod sidebar_group_view;
 mod sidebar_tree;
+mod size_scan;
 mod sorting;
 mod tabs;
 #[cfg(test)]
@@ -168,6 +169,22 @@ pub mod benchmark_support {
     pub use super::search_index::benchmark::IndexFixture;
     pub use super::video_hover_preview::benchmark_support::*;
     pub use super::video_thumbnails::benchmark_support::*;
+
+    pub fn collect_inline_folder_size(path: &std::path::Path) -> u64 {
+        let mut size = None;
+        super::folder_size::calculate_folder_sizes(
+            path.parent().expect("benchmark folder must have a parent"),
+            vec![path.to_owned()],
+            Default::default(),
+            |result| {
+                if result.path == path {
+                    size = Some(result.size);
+                }
+            },
+        )
+        .expect("scan benchmark folder");
+        size.expect("missing benchmark folder total")
+    }
 
     pub fn set_archive_diagnostics(enabled: bool, verbose: bool) {
         crate::debug_options::set_archive_debug_for_benchmark(enabled, verbose);

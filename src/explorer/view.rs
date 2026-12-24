@@ -265,6 +265,7 @@ pub struct ExplorerView {
     pub(super) shell_shortcut_resolution_generation: u64,
     pub(super) shell_shortcut_resolution_task: Option<Task<()>>,
     pub(super) folder_size_generation: u64,
+    folder_size_started: Instant,
     pub(super) folder_size_task: Option<Task<()>>,
     pub(super) folder_size_cancel: Option<Arc<AtomicBool>>,
     pub(super) codebase_summary: Option<CodebaseSummary>,
@@ -857,6 +858,7 @@ impl ExplorerView {
             shell_shortcut_resolution_generation: 0,
             shell_shortcut_resolution_task: None,
             folder_size_generation: 0,
+            folder_size_started: Instant::now(),
             folder_size_task: None,
             folder_size_cancel: None,
             codebase_summary: None,
@@ -2281,6 +2283,7 @@ impl ExplorerView {
         }
 
         let cancel = Arc::new(AtomicBool::new(false));
+        self.folder_size_started = Instant::now();
         self.folder_size_cancel = Some(cancel.clone());
         let (calculation_tx, calculation_rx) = mpsc::channel();
         let task = cx.spawn(async move |this, cx| {
@@ -2372,16 +2375,22 @@ impl ExplorerView {
             return false;
         }
 
+        // Completed children can seed the next listing, but must not
+        // trigger a scan or re-sort of the current rows.
+        let rows = calculations
+            .iter()
+            .filter(|c| c.path.parent() == Some(root))
+            .map(|c| (c.path.clone(), c.size))
+            .collect();
         if let Some(cache) = cx.try_global::<FolderSizeCache>() {
             cache.insert_batch(
-                calculations.iter().map(|c| (c.path.clone(), c.size)),
+                root,
+                calculations.into_iter().map(|c| (c.path, c.size)),
+                self.folder_size_started,
                 Instant::now(),
             );
         }
-        self.apply_folder_sizes(
-            calculations.into_iter().map(|c| (c.path, c.size)).collect(),
-            Some(cx),
-        )
+        self.apply_folder_sizes(rows, Some(cx))
     }
 
     fn cancel_folder_size_task(&mut self) {
@@ -2393,14 +2402,8 @@ impl ExplorerView {
     }
 
     fn invalidate_current_folder_size_cache(&self, cx: &mut Context<Self>) {
-        let paths = self
-            .all_entries
-            .iter()
-            .filter(|entry| entry.is_real_directory())
-            .map(|entry| entry.path.clone())
-            .collect::<Vec<_>>();
         if let Some(cache) = cx.try_global::<FolderSizeCache>() {
-            cache.invalidate(paths.iter());
+            cache.invalidate(&self.path);
         }
     }
 
@@ -4458,6 +4461,52 @@ mod tests {
             cx.read_global::<FolderSizeCache, _>(|cache, _| cache.get(&folder)),
             Some(3)
         );
+    }
+
+    #[gpui::test]
+    fn folder_sizes_reuse_children_on_navigation_and_rescan_after_refresh(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.set_global(FolderSizeCache::new());
+        let temp = crate::explorer::test_support::TempDir::new();
+        let folder = temp.path().join("project");
+        let child = folder.join("target");
+        std::fs::create_dir_all(&child).unwrap();
+        std::fs::write(child.join("file"), b"abc").unwrap();
+        std::fs::write(folder.join("readme"), b"1234").unwrap();
+        let parent = cx.new(|_| ExplorerView::new(temp.path().to_owned()));
+        parent.update(cx, |view, cx| {
+            view.show_folder_size = true;
+            view.schedule_folder_sizes(cx);
+        });
+        cx.run_until_parked();
+        cx.read_entity(&parent, |view, _| assert_eq!(view.entries[0].size, Some(7)));
+        assert_eq!(
+            cx.read_global::<FolderSizeCache, _>(|cache, _| cache.get(&child)),
+            Some(3)
+        );
+
+        std::fs::write(child.join("file"), b"longer").unwrap();
+        let nested = cx.new(|_| ExplorerView::new(folder.clone()));
+        nested.update(cx, |view, cx| {
+            view.show_folder_size = true;
+            view.schedule_folder_sizes(cx);
+            assert!(view.folder_size_task.is_none());
+            assert_eq!(
+                view.entries
+                    .iter()
+                    .find(|entry| entry.path == child)
+                    .unwrap()
+                    .size,
+                Some(3)
+            );
+            view.refresh_with_entry_metadata_resolution(cx);
+        });
+        cx.run_until_parked();
+        cx.read_global::<FolderSizeCache, _>(|cache, _| {
+            assert_eq!(cache.get(&child), Some(6));
+            assert_eq!(cache.get(&folder), None);
+        });
     }
 
     #[gpui::test]

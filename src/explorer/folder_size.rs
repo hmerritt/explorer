@@ -1,22 +1,27 @@
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
-    fs::{self, Metadata},
-    path::{Component, Path, PathBuf},
+    fs,
+    path::{Path, PathBuf},
     sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
 
 use gpui::{App, Global};
-use jwalk::{Parallelism, WalkDirGeneric};
+use rayon::prelude::*;
+
+use super::size_scan::{self, Summary};
+
+const CACHE_CAPACITY: usize = 4096;
 
 const FOLDER_SIZE_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
 
 pub(super) struct FolderSizeCache {
     entries: RefCell<HashMap<PathBuf, CachedFolderSize>>,
+    refreshed_at: Cell<Option<Instant>>,
 }
 
 impl Global for FolderSizeCache {}
@@ -24,6 +29,7 @@ impl Global for FolderSizeCache {}
 #[derive(Clone, Copy)]
 struct CachedFolderSize {
     size: u64,
+    started_at: Instant,
     calculated_at: Instant,
 }
 
@@ -31,6 +37,7 @@ impl FolderSizeCache {
     pub(super) fn new() -> Self {
         Self {
             entries: RefCell::new(HashMap::new()),
+            refreshed_at: Cell::new(None),
         }
     }
 
@@ -58,32 +65,50 @@ impl FolderSizeCache {
 
     #[cfg(test)]
     fn insert_at(&self, path: PathBuf, size: u64, calculated_at: Instant) {
-        self.insert_batch([(path, size)], calculated_at);
+        self.insert_batch(Path::new(""), [(path, size)], calculated_at, calculated_at);
     }
 
     pub(super) fn insert_batch(
         &self,
+        root: &Path,
         sizes: impl IntoIterator<Item = (PathBuf, u64)>,
+        started_at: Instant,
         calculated_at: Instant,
     ) {
+        // The cache is shared between tabs. A view's own generation cannot
+        // prevent an older scan in another tab from undoing a refresh.
+        if self
+            .refreshed_at
+            .get()
+            .is_some_and(|refresh| started_at < refresh)
+        {
+            return;
+        }
         let mut entries = self.entries.borrow_mut();
         entries.retain(|_, v| {
             calculated_at.saturating_duration_since(v.calculated_at) < FOLDER_SIZE_CACHE_TTL
         });
-        entries.extend(sizes.into_iter().map(|(path, size)| {
-            (
+        for (path, size) in sizes {
+            if entries
+                .get(&path)
+                .is_some_and(|v| v.started_at > started_at)
+            {
+                continue;
+            }
+            entries.insert(
                 path,
                 CachedFolderSize {
                     size,
+                    started_at,
                     calculated_at,
                 },
-            )
-        }));
-        if entries.len() > 4096 {
-            let excess = entries.len() - 4096;
+            );
+        }
+        if entries.len() > CACHE_CAPACITY {
+            let excess = entries.len() - CACHE_CAPACITY;
             let mut oldest: Vec<_> = entries
                 .iter()
-                .map(|(path, v)| (v.calculated_at, path))
+                .map(|(path, v)| ((path.parent() == Some(root), v.calculated_at), path))
                 .collect();
             oldest.select_nth_unstable(excess);
             let expired: Vec<_> = oldest[..excess].iter().map(|(_, p)| (*p).clone()).collect();
@@ -93,11 +118,11 @@ impl FolderSizeCache {
         }
     }
 
-    pub(super) fn invalidate<'a>(&self, paths: impl IntoIterator<Item = &'a PathBuf>) {
-        let mut entries = self.entries.borrow_mut();
-        for path in paths {
-            entries.remove(path);
-        }
+    pub(super) fn invalidate(&self, root: &Path) {
+        self.refreshed_at.set(Some(Instant::now()));
+        self.entries
+            .borrow_mut()
+            .retain(|path, _| !path.starts_with(root) && !root.starts_with(path));
     }
 }
 
@@ -129,404 +154,111 @@ pub(super) struct FolderSizeCalculation {
     pub(super) size: u64,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-enum FolderSizeEntryState {
-    #[default]
-    Directory,
-    Size(u64),
-    Unavailable,
+fn logical_size(metadata: &fs::Metadata) -> Summary {
+    Summary {
+        files: 1,
+        size: metadata.len(),
+        ..Default::default()
+    }
+}
+
+fn folder_summary(
+    path: &Path,
+    cancel: &AtomicBool,
+    child_done: impl Fn(PathBuf, u64) + Sync,
+) -> Result<Summary, FolderSizeError> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(FolderSizeError::Cancelled);
+    }
+    let metadata = fs::symlink_metadata(path).map_err(|_| FolderSizeError::Unavailable)?;
+    if size_scan::is_link(&metadata) || !metadata.is_dir() {
+        return Ok(logical_size(&metadata));
+    }
+    let mut summary = size_scan::contents(
+        path,
+        cancel,
+        |_, metadata| logical_size(metadata),
+        child_done,
+    );
+    summary.folders += 1;
+    if cancel.load(Ordering::Relaxed) {
+        Err(FolderSizeError::Cancelled)
+    } else if summary.incomplete {
+        Err(FolderSizeError::Unavailable)
+    } else {
+        Ok(summary)
+    }
 }
 
 pub(super) fn calculate_folder_size(
     path: &Path,
     cancel: Arc<AtomicBool>,
 ) -> Result<u64, FolderSizeError> {
-    if cancel.load(Ordering::Relaxed) {
-        return Err(FolderSizeError::Cancelled);
-    }
-
-    let metadata = fs::symlink_metadata(path).map_err(|_| FolderSizeError::Unavailable)?;
-    if metadata_is_directory_link(&metadata) {
-        return Ok(metadata.len());
-    }
-
-    if !metadata.is_dir() {
-        return Ok(metadata.len());
-    }
-
-    let mut size = 0u64;
-    let walker = WalkDirGeneric::<((), FolderSizeEntryState)>::new(path)
-        .skip_hidden(false)
-        .follow_links(false)
-        .sort(false)
-        .process_read_dir({
-            let cancel = cancel.clone();
-            move |depth, _, _, children| {
-                if cancel.load(Ordering::Relaxed) {
-                    children.clear();
-                    return;
-                }
-
-                if depth.is_some() {
-                    prepare_folder_size_entries(children);
-                }
-            }
-        });
-
-    for entry in walker {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(FolderSizeError::Cancelled);
-        }
-
-        let entry = entry.map_err(|_| FolderSizeError::Unavailable)?;
-        if entry
-            .read_children
-            .as_ref()
-            .is_some_and(|children| children.error().is_some())
-        {
-            return Err(FolderSizeError::Unavailable);
-        }
-        if entry.depth() == 0 {
-            continue;
-        }
-
-        match entry.client_state {
-            FolderSizeEntryState::Size(contribution) => {
-                size = size.saturating_add(contribution);
-            }
-            FolderSizeEntryState::Directory => {}
-            FolderSizeEntryState::Unavailable => return Err(FolderSizeError::Unavailable),
-        }
-    }
-
-    if cancel.load(Ordering::Relaxed) {
-        Err(FolderSizeError::Cancelled)
-    } else {
-        Ok(size)
-    }
+    folder_summary(path, &cancel, |_, _| {}).map(|s| s.size)
 }
 
 pub(super) fn calculate_recursive_content_counts(
     path: &Path,
     cancel: Arc<AtomicBool>,
 ) -> Result<RecursiveContentCounts, FolderSizeError> {
-    if cancel.load(Ordering::Relaxed) {
-        return Err(FolderSizeError::Cancelled);
-    }
-
-    let metadata = fs::symlink_metadata(path).map_err(|_| FolderSizeError::Unavailable)?;
-    if metadata_is_directory_link(&metadata) || !metadata.is_dir() {
-        return Ok(RecursiveContentCounts {
-            folder_count: 0,
-            file_count: 1,
-        });
-    }
-
-    let mut counts = RecursiveContentCounts {
-        folder_count: 1,
-        file_count: 0,
-    };
-    let walker = WalkDirGeneric::<((), FolderSizeEntryState)>::new(path)
-        .skip_hidden(false)
-        .follow_links(false)
-        .sort(false)
-        .process_read_dir({
-            let cancel = cancel.clone();
-            move |depth, _, _, children| {
-                if cancel.load(Ordering::Relaxed) {
-                    children.clear();
-                    return;
-                }
-                if depth.is_some() {
-                    prepare_folder_size_entries(children);
-                }
-            }
-        });
-
-    for entry in walker {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(FolderSizeError::Cancelled);
-        }
-        let entry = entry.map_err(|_| FolderSizeError::Unavailable)?;
-        if entry
-            .read_children
-            .as_ref()
-            .is_some_and(|children| children.error().is_some())
-        {
-            return Err(FolderSizeError::Unavailable);
-        }
-        if entry.depth() == 0 {
-            continue;
-        }
-
-        match entry.client_state {
-            FolderSizeEntryState::Directory => {
-                counts.folder_count = counts.folder_count.saturating_add(1);
-            }
-            FolderSizeEntryState::Size(_) => {
-                counts.file_count = counts.file_count.saturating_add(1);
-            }
-            FolderSizeEntryState::Unavailable => return Err(FolderSizeError::Unavailable),
-        }
-    }
-
-    if cancel.load(Ordering::Relaxed) {
-        Err(FolderSizeError::Cancelled)
-    } else {
-        Ok(counts)
-    }
+    folder_summary(path, &cancel, |_, _| {}).map(|s| RecursiveContentCounts {
+        folder_count: s.folders,
+        file_count: s.files,
+    })
 }
 
 pub(super) fn calculate_folder_sizes(
     root: &Path,
     targets: Vec<PathBuf>,
     cancel: Arc<AtomicBool>,
-    on_calculation: impl FnMut(FolderSizeCalculation),
-) -> Result<(), FolderSizeError> {
-    calculate_folder_sizes_with_parallelism(root, targets, cancel, None, on_calculation)
-}
-
-fn calculate_folder_sizes_with_parallelism(
-    root: &Path,
-    targets: Vec<PathBuf>,
-    cancel: Arc<AtomicBool>,
-    parallelism: Option<Parallelism>,
-    mut on_calculation: impl FnMut(FolderSizeCalculation),
+    on_calculation: impl FnMut(FolderSizeCalculation) + Send,
 ) -> Result<(), FolderSizeError> {
     if cancel.load(Ordering::Relaxed) {
         return Err(FolderSizeError::Cancelled);
     }
-    if targets.is_empty() {
-        return Ok(());
-    }
 
-    let target_paths = targets.into_iter().collect::<HashSet<_>>();
-    let mut current_target = None;
-    let mut current_size = 0u64;
-    let mut current_unavailable = false;
-    let mut walker = WalkDirGeneric::<((), FolderSizeEntryState)>::new(root)
-        .skip_hidden(false)
-        .follow_links(false)
-        .sort(false)
-        .process_read_dir({
-            let root = root.to_path_buf();
-            let target_paths = target_paths.clone();
-            let cancel = cancel.clone();
-            move |depth, path, _, children| {
-                if cancel.load(Ordering::Relaxed) {
-                    children.clear();
-                    return;
-                }
-
-                let reading_root = depth == Some(0) && path == root.as_path();
-                if depth.is_some() {
-                    prepare_folder_size_entries(children);
-                }
-                if reading_root {
-                    for child in children.iter_mut() {
-                        let Ok(entry) = child else {
-                            continue;
-                        };
-                        if entry.file_type().is_dir() && !target_paths.contains(&entry.path()) {
-                            entry.read_children = None;
-                        }
-                    }
-                }
+    // Start at the missing rows. Never rescan the listing or resolve a file's
+    // owning row from its full path. Only completed totals cross the UI channel.
+    let mut seen = HashSet::new();
+    let targets: Vec<_> = targets
+        .iter()
+        .filter(|path| path.parent() == Some(root) && seen.insert(path.as_path()))
+        .collect();
+    let remaining = AtomicUsize::new(CACHE_CAPACITY.saturating_sub(targets.len()));
+    let callback = Mutex::new(on_calculation);
+    let publish = |path, size| {
+        let mut send = callback.lock().unwrap();
+        if !cancel.load(Ordering::Relaxed) {
+            send(FolderSizeCalculation { path, size });
+        }
+    };
+    let scan = |path: &PathBuf| {
+        let result = folder_summary(path, &cancel, |child, size| {
+            if remaining
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+                .is_ok()
+            {
+                publish(child, size);
             }
         });
-    if let Some(parallelism) = parallelism {
-        walker = walker.parallelism(parallelism);
-    }
-
-    for entry in walker {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(FolderSizeError::Cancelled);
-        }
-
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(error) => {
-                if let Some(path) = error.path() {
-                    if let Some(target) = target_for_path(root, path, &target_paths) {
-                        begin_target(
-                            target,
-                            &mut current_target,
-                            &mut current_size,
-                            &mut current_unavailable,
-                            &mut on_calculation,
-                        );
-                        current_unavailable = true;
-                        continue;
-                    }
-                    if direct_child_path(root, path).is_some() {
-                        flush_current_target(
-                            &mut current_target,
-                            &mut current_size,
-                            &mut current_unavailable,
-                            &mut on_calculation,
-                        );
-                        continue;
-                    }
-                }
-                return Err(FolderSizeError::Unavailable);
-            }
-        };
-        let path = entry.path();
-        if entry.depth() == 0 {
-            if entry
-                .read_children
-                .as_ref()
-                .is_some_and(|children| children.error().is_some())
-            {
-                return Err(FolderSizeError::Unavailable);
-            }
-            continue;
-        }
-        let direct_child = direct_child_path(root, &path);
-        let target = direct_child
-            .as_ref()
-            .filter(|path| target_paths.contains(*path))
-            .cloned();
-        let Some(target) = target else {
-            if direct_child.is_some() {
-                flush_current_target(
-                    &mut current_target,
-                    &mut current_size,
-                    &mut current_unavailable,
-                    &mut on_calculation,
-                );
-            }
-            continue;
-        };
-
-        begin_target(
-            target.clone(),
-            &mut current_target,
-            &mut current_size,
-            &mut current_unavailable,
-            &mut on_calculation,
-        );
-
-        if entry
-            .read_children
-            .as_ref()
-            .is_some_and(|children| children.error().is_some())
+        if let Ok(summary) = result
+            && summary.folders != 0
         {
-            current_unavailable = true;
+            publish(path.clone(), summary.size);
         }
-
-        if path == target {
-            continue;
-        }
-
-        match entry.client_state {
-            FolderSizeEntryState::Size(size) => {
-                current_size = current_size.saturating_add(size);
-            }
-            FolderSizeEntryState::Directory => {}
-            FolderSizeEntryState::Unavailable => {
-                current_unavailable = true;
-            }
-        }
-    }
-
-    if cancel.load(Ordering::Relaxed) {
-        return Err(FolderSizeError::Cancelled);
-    }
-
-    flush_current_target(
-        &mut current_target,
-        &mut current_size,
-        &mut current_unavailable,
-        &mut on_calculation,
-    );
-    Ok(())
-}
-
-fn begin_target(
-    target: PathBuf,
-    current_target: &mut Option<PathBuf>,
-    current_size: &mut u64,
-    current_unavailable: &mut bool,
-    on_calculation: &mut impl FnMut(FolderSizeCalculation),
-) {
-    if current_target.as_ref() == Some(&target) {
-        return;
-    }
-
-    flush_current_target(
-        current_target,
-        current_size,
-        current_unavailable,
-        on_calculation,
-    );
-    *current_target = Some(target);
-}
-
-fn flush_current_target(
-    current_target: &mut Option<PathBuf>,
-    current_size: &mut u64,
-    current_unavailable: &mut bool,
-    on_calculation: &mut impl FnMut(FolderSizeCalculation),
-) {
-    if let Some(path) = current_target.take()
-        && !*current_unavailable
-    {
-        let calculation = FolderSizeCalculation {
-            path,
-            size: *current_size,
-        };
-        on_calculation(calculation);
-    }
-    *current_size = 0;
-    *current_unavailable = false;
-}
-
-fn prepare_folder_size_entries(
-    children: &mut [jwalk::Result<jwalk::DirEntry<((), FolderSizeEntryState)>>],
-) {
-    for child in children.iter_mut() {
-        let Ok(entry) = child else {
-            continue;
-        };
-        let Ok(metadata) = entry.metadata() else {
-            entry.client_state = FolderSizeEntryState::Unavailable;
-            entry.read_children = None;
-            continue;
-        };
-        if metadata_is_directory_link(&metadata) || !metadata.is_dir() {
-            entry.client_state = FolderSizeEntryState::Size(metadata.len());
-            entry.read_children = None;
-        } else {
-            entry.client_state = FolderSizeEntryState::Directory;
-        };
-    }
-}
-
-fn target_for_path(root: &Path, path: &Path, target_paths: &HashSet<PathBuf>) -> Option<PathBuf> {
-    let target = direct_child_path(root, path)?;
-    target_paths.contains(&target).then_some(target)
-}
-
-fn direct_child_path(root: &Path, path: &Path) -> Option<PathBuf> {
-    let mut components = path.strip_prefix(root).ok()?.components();
-    let Component::Normal(name) = components.next()? else {
-        return None;
     };
-    Some(root.join(name))
-}
-
-#[cfg(not(target_os = "windows"))]
-fn metadata_is_directory_link(metadata: &Metadata) -> bool {
-    metadata.file_type().is_symlink()
-}
-
-#[cfg(target_os = "windows")]
-fn metadata_is_directory_link(metadata: &Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt;
-    use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-
-    metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
+    if targets.len() > 1
+        && let Some(pool) = size_scan::workers()
+    {
+        pool.install(|| targets.into_par_iter().for_each(scan));
+    } else {
+        targets.into_iter().for_each(scan);
+    }
+    if cancel.load(Ordering::Relaxed) {
+        Err(FolderSizeError::Cancelled)
+    } else {
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -584,10 +316,51 @@ mod tests {
         cache.insert(first.clone(), 1);
         cache.insert(second.clone(), 2);
 
-        cache.invalidate(std::iter::once(&first));
+        cache.invalidate(&first);
 
         assert_eq!(cache.get(&first), None);
         assert_eq!(cache.get(&second), Some(2));
+    }
+
+    #[test]
+    fn refresh_invalidates_nested_totals_and_rejects_older_scans() {
+        let cache = FolderSizeCache::new();
+        let root = Path::new("projects");
+        let folder = root.join("explorer");
+        let child = folder.join("target");
+        let sibling = root.join("other");
+        let before = Instant::now() - Duration::from_secs(1);
+        cache.insert(folder.clone(), 7);
+        cache.insert(child.clone(), 5);
+        cache.insert(sibling.clone(), 3);
+        cache.invalidate(&folder);
+        cache.insert_batch(root, [(child.clone(), 5)], before, Instant::now());
+        assert_eq!(cache.get(&child), None);
+        assert_eq!(cache.get(&folder), None);
+        assert_eq!(cache.get(&sibling), Some(3));
+
+        let started = Instant::now();
+        let newer = started + Duration::from_millis(1);
+        cache.insert_batch(root, [(folder.clone(), 10)], newer, newer);
+        cache.insert_batch(root, [(folder.clone(), 8)], started, newer);
+        assert_eq!(cache.get(&folder), Some(10));
+    }
+
+    #[test]
+    fn cache_keeps_requested_rows_ahead_of_speculative_children() {
+        let root = Path::new("root");
+        let row = root.join("folder");
+        let cache = FolderSizeCache::new();
+        cache.insert(row.clone(), 42);
+        let now = Instant::now();
+        cache.insert_batch(
+            root,
+            (0..CACHE_CAPACITY).map(|i| (row.join(i.to_string()), 1)),
+            now,
+            now,
+        );
+        assert_eq!(cache.entries.borrow().len(), CACHE_CAPACITY);
+        assert_eq!(cache.get(&row), Some(42));
     }
 
     #[test]
@@ -654,6 +427,47 @@ mod tests {
 
         assert_eq!(sizes.get(&first), Some(&7));
         assert_eq!(sizes.get(&second), Some(&5));
+        assert_eq!(sizes.get(&nested), Some(&4));
+    }
+
+    #[test]
+    fn only_requested_rows_and_their_complete_immediate_children_are_published() {
+        let temp = TempDir::new();
+        let folder = temp.path().join("folder");
+        let child = folder.join("child");
+        let grandchild = child.join("grandchild");
+        fs::create_dir_all(&grandchild).unwrap();
+        fs::create_dir(folder.join("empty")).unwrap();
+        fs::write(grandchild.join("file"), b"123").unwrap();
+        fs::write(folder.join("other"), b"4567").unwrap();
+        let results = collect_folder_sizes(
+            temp.path(),
+            vec![folder.clone(), folder.clone(), temp.path().join("missing")],
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+        assert_eq!(results.len(), 3);
+        let sizes = calculation_map(results);
+        assert_eq!(sizes[&folder], 7);
+        assert_eq!(sizes[&child], 3);
+        assert_eq!(sizes[&folder.join("empty")], 0);
+    }
+
+    #[test]
+    fn cancellation_after_child_completion_never_publishes_the_parent() {
+        let temp = TempDir::new();
+        let folder = temp.path().join("folder");
+        let child = folder.join("child");
+        fs::create_dir_all(&child).unwrap();
+        fs::write(child.join("file"), b"123").unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut paths = Vec::new();
+        let result = calculate_folder_sizes(temp.path(), vec![folder], cancel.clone(), |item| {
+            paths.push(item.path);
+            cancel.store(true, Ordering::Relaxed);
+        });
+        assert_eq!(result, Err(FolderSizeError::Cancelled));
+        assert_eq!(paths, [child]);
     }
 
     #[test]
@@ -669,11 +483,10 @@ mod tests {
         let cancel_from_callback = cancel.clone();
         let mut calculations = Vec::new();
 
-        let result = calculate_folder_sizes_with_parallelism(
+        let result = calculate_folder_sizes(
             temp.path(),
             vec![first.clone(), second.clone()],
             cancel,
-            Some(Parallelism::Serial),
             |calculation| {
                 calculations.push(calculation);
                 cancel_from_callback.store(true, Ordering::Relaxed);

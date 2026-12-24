@@ -1,3 +1,6 @@
+use super::size_scan::{
+    self, Summary as PropertyTreeSummary, is_link as metadata_is_directory_link,
+};
 use crate::dialog_height::DialogHeight;
 use std::fmt::Write as _;
 use std::{
@@ -29,7 +32,6 @@ use gpui::{
     prelude::*, px, rgb, size,
 };
 use image::ImageEncoder;
-use jwalk::WalkDirGeneric;
 use sha2::{Digest, Sha256};
 use thousands::Separable;
 
@@ -153,7 +155,6 @@ const PROPERTIES_ROW_CREATED_ID: &str = "properties-property-row-created";
 const PROPERTIES_ROW_MODIFIED_ID: &str = "properties-property-row-modified";
 const PROPERTIES_ROW_ACCESSED_ID: &str = "properties-property-row-accessed";
 const PROPERTIES_CALCULATING_LABEL: &str = "Calculating...";
-const PROPERTY_TREE_CANCELLATION_CHECK_INTERVAL: usize = 4096;
 #[cfg(test)]
 const PROPERTIES_GENERAL_PROPERTY_ROW_IDS: &[&str] = &[
     PROPERTIES_ROW_TYPE_ID,
@@ -4778,23 +4779,6 @@ fn collect_property_snapshot_with_date_format(
     })
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-struct PropertyTreeSummary {
-    files: usize,
-    folders: usize,
-    size: u64,
-    size_on_disk: u64,
-}
-
-impl PropertyTreeSummary {
-    fn add(&mut self, other: Self) {
-        self.files += other.files;
-        self.folders += other.folders;
-        self.size = self.size.saturating_add(other.size);
-        self.size_on_disk = self.size_on_disk.saturating_add(other.size_on_disk);
-    }
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct PropertyItem {
     path: PathBuf,
@@ -4849,34 +4833,22 @@ fn collect_property_item(
         is_dir && !is_directory_link && matches!(tree_mode, PropertyTreeMode::Fast);
     let tree_summary = if recursive_summary_is_pending {
         None
-    } else if metadata.is_some() {
-        collect_property_tree_summary(path, tree_mode)?
+    } else if let (Some(link), Some(target)) = (&link_metadata, &metadata) {
+        Some(collect_property_tree_summary(
+            path, link, target, tree_mode,
+        )?)
     } else {
         None
     };
     let size = if recursive_summary_is_pending {
         Some(PropertyValue::Loading)
     } else {
-        tree_summary
-            .map(|summary| PropertyValue::ready(summary.size))
-            .or_else(|| {
-                metadata
-                    .as_ref()
-                    .map(|metadata| PropertyValue::ready(metadata.len()))
-            })
+        tree_summary.map(|summary| PropertyValue::ready(summary.size))
     };
     let size_on_disk = if recursive_summary_is_pending {
         Some(PropertyValue::Loading)
     } else {
-        tree_summary
-            .map(|summary| PropertyValue::ready(summary.size_on_disk))
-            .or_else(|| {
-                metadata.as_ref().map(|metadata| {
-                    PropertyValue::ready(
-                        size_on_disk(path, metadata).unwrap_or_else(|| metadata.len()),
-                    )
-                })
-            })
+        tree_summary.map(|summary| PropertyValue::ready(summary.size_on_disk))
     };
     let contains = if recursive_summary_is_pending {
         Some(PropertyValue::Loading)
@@ -5136,71 +5108,69 @@ fn property_target_metadata(
 
 fn collect_property_tree_summary(
     path: &Path,
+    link_metadata: &fs::Metadata,
+    metadata: &fs::Metadata,
     tree_mode: PropertyTreeMode<'_>,
-) -> Result<Option<PropertyTreeSummary>, String> {
-    let Some(link_metadata) = fs::symlink_metadata(path).ok() else {
-        return Ok(None);
-    };
-    let metadata = property_target_metadata(path, Some(&link_metadata))
-        .unwrap_or_else(|| link_metadata.clone());
-    let mut summary = property_tree_entry_summary_from_metadata(path, &link_metadata, &metadata);
-    if !metadata.is_dir() || metadata_is_directory_link(&link_metadata) {
-        return Ok(Some(summary));
+) -> Result<PropertyTreeSummary, String> {
+    let mut summary = property_tree_entry_summary_from_metadata(path, link_metadata, metadata);
+    if !metadata.is_dir() || metadata_is_directory_link(link_metadata) {
+        return Ok(summary);
     }
-
-    let PropertyTreeMode::Full(cancel) = tree_mode else {
-        return Ok(Some(summary));
-    };
-    if cancel.load(Ordering::Relaxed) {
-        return Err("Cancelled".to_owned());
-    }
-
-    for (index, entry_result) in WalkDirGeneric::<((), Option<PropertyTreeSummary>)>::new(path)
-        .sort(false)
-        .skip_hidden(false)
-        .follow_links(false)
-        .min_depth(1)
-        .process_read_dir(|_, _, _, children| {
-            for child in children.iter_mut() {
-                let Ok(entry) = child else {
-                    continue;
-                };
-                let child_path = entry.path();
-                let Ok(link_metadata) = entry.metadata() else {
-                    entry.read_children = None;
-                    continue;
-                };
-                let metadata = property_target_metadata(&child_path, Some(&link_metadata))
-                    .unwrap_or_else(|| link_metadata.clone());
-                if metadata.is_dir() && metadata_is_directory_link(&link_metadata) {
-                    entry.read_children = None;
-                }
-                entry.client_state = Some(property_tree_entry_summary_from_metadata(
-                    &child_path,
-                    &link_metadata,
-                    &metadata,
-                ));
-            }
-        })
-        .into_iter()
-        .enumerate()
-    {
-        if index % PROPERTY_TREE_CANCELLATION_CHECK_INTERVAL == 0 && cancel.load(Ordering::Relaxed)
-        {
+    if let PropertyTreeMode::Full(cancel) = tree_mode {
+        summary.add(size_scan::contents(
+            path,
+            cancel,
+            property_leaf_summary,
+            |_, _| {},
+        ));
+        if cancel.load(Ordering::Relaxed) {
             return Err("Cancelled".to_owned());
         }
-        let Ok(entry) = entry_result else {
-            continue;
-        };
-        if let Some(entry_summary) = entry.client_state {
-            summary.add(entry_summary);
-        }
+    }
+    Ok(summary)
+}
+
+fn property_leaf_summary(entry: &fs::DirEntry, metadata: &fs::Metadata) -> PropertyTreeSummary {
+    if metadata_is_directory_link(metadata) {
+        let path = entry.path();
+        let target = fs::metadata(&path);
+        return property_tree_entry_summary_from_metadata(
+            &path,
+            metadata,
+            target.as_ref().unwrap_or(metadata),
+        );
     }
 
-    if cancel.load(Ordering::Relaxed) {
-        return Err("Cancelled".to_owned());
+    #[cfg(unix)]
+    let disk = {
+        use std::os::unix::fs::MetadataExt;
+        metadata.blocks().saturating_mul(512)
+    };
+    #[cfg(target_os = "windows")]
+    let disk = {
+        use std::os::windows::fs::MetadataExt;
+        use windows::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_SPARSE_FILE,
+        };
+        // GetCompressedFileSizeW returns the logical size for ordinary files.
+        // Reparse points were handled above with the original path-based rules.
+        if metadata.file_attributes() & (FILE_ATTRIBUTE_COMPRESSED.0 | FILE_ATTRIBUTE_SPARSE_FILE.0)
+            != 0
+        {
+            size_on_disk(&entry.path(), metadata).unwrap_or(metadata.len())
+        } else {
+            metadata.len()
+        }
+    };
+    #[cfg(not(any(unix, target_os = "windows")))]
+    let disk = metadata.len();
+
+    PropertyTreeSummary {
+        files: 1,
+        size: metadata.len(),
+        size_on_disk: disk,
+        ..Default::default()
     }
-    Ok(Some(summary))
 }
 
 fn property_tree_entry_summary_from_metadata(
@@ -9035,20 +9005,7 @@ fn path_is_hidden(path: &Path, metadata: Option<&fs::Metadata>) -> bool {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
-fn metadata_is_directory_link(metadata: &fs::Metadata) -> bool {
-    metadata.file_type().is_symlink()
-}
-
-#[cfg(target_os = "windows")]
-fn metadata_is_directory_link(metadata: &fs::Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt;
-    use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-
-    metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
-}
-
-fn size_on_disk(path: &Path, metadata: &fs::Metadata) -> Option<u64> {
+fn size_on_disk(_path: &Path, metadata: &fs::Metadata) -> Option<u64> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -9062,7 +9019,7 @@ fn size_on_disk(path: &Path, metadata: &fs::Metadata) -> Option<u64> {
         use windows::core::PCWSTR;
 
         let mut high = 0;
-        let encoded = crate::os_paths::native_path_wide(path);
+        let encoded = crate::os_paths::native_path_wide(_path);
         unsafe {
             SetLastError(ERROR_SUCCESS);
             let low = GetCompressedFileSizeW(PCWSTR::from_raw(encoded.as_ptr()), Some(&mut high));
@@ -11180,6 +11137,44 @@ mod tests {
             selection_count_value_label(snapshot.selection_counts.as_ref().unwrap()),
             "Calculating..."
         );
+    }
+
+    #[test]
+    fn full_tree_summary_matches_individual_file_sizes_and_disk_usage() {
+        let temp = TempDir::new();
+        let root = temp.path();
+        let nested = root.join("nested");
+        fs::create_dir(&nested).unwrap();
+        let files = [
+            root.join("empty"),
+            nested.join(".hidden"),
+            nested.join("large"),
+        ];
+        fs::write(&files[0], b"").unwrap();
+        fs::write(&files[1], b"abc").unwrap();
+        let large = fs::File::create(&files[2]).unwrap();
+        large.set_len(1024 * 1024 + 1).unwrap();
+        drop(large);
+        let disk: u64 = files
+            .iter()
+            .map(|path| {
+                let metadata = fs::symlink_metadata(path).unwrap();
+                size_on_disk(path, &metadata).unwrap()
+            })
+            .sum();
+        let metadata = fs::symlink_metadata(root).unwrap();
+        let summary = collect_property_tree_summary(
+            root,
+            &metadata,
+            &metadata,
+            PropertyTreeMode::Full(&AtomicBool::new(false)),
+        )
+        .unwrap();
+        assert_eq!(summary.files, 3);
+        assert_eq!(summary.folders, 2);
+        assert_eq!(summary.size, 1024 * 1024 + 4);
+        assert_eq!(summary.size_on_disk, disk);
+        assert!(!summary.incomplete);
     }
 
     #[test]

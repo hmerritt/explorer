@@ -455,8 +455,8 @@ entries both shown and hidden. The image-thumbnail benchmark
 measures cold thumbnail extraction for large raster/SVG/TIFF files and parallel
 JPEG batch extraction. The image-viewer benchmark measures native-resolution
 opens, deferred ICC correction, and `RenderImage` construction. The properties
-benchmark measures fast directory properties snapshots separately from exact
-recursive totals.
+benchmark measures the initial Properties snapshot, full recursive totals and
+uncached inline folder sizes separately.
 
 Run it with:
 
@@ -568,7 +568,9 @@ cargo bench --profile release --features benchmarks --bench video_thumbnails
 ```
 
 The properties benchmark creates a deterministic large directory fixture under
-`target/properties-benchmark-v1`.
+`target/properties-benchmark-v1`. It also compares full Properties and inline
+scans of empty, small, flat and deeply nested folders in a temporary directory.
+Fixture creation is outside the timed part of each benchmark.
 
 The resumable-copy benchmark creates deterministic large-file, many-small-file,
 same-size edit, shifted insert, and cancel/resume fixtures under
