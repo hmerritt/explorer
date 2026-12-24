@@ -5,7 +5,6 @@ use super::*;
 #[derive(Default)]
 pub(super) struct Flow {
     pub after: Vec<Segment>,
-    pub selection_href: Option<String>,
     pub waiting: bool,
     pub at_end: bool,
     fetch: Option<Task<()>>,
@@ -32,10 +31,9 @@ impl Slice {
         let bottom = page
             .items
             .iter()
-            .map(|item| match item {
-                PageItem::Rule { y, height, .. }
-                | PageItem::Text { y, height, .. }
-                | PageItem::Image { y, height, .. } => y + height,
+            .map(|item| {
+                let (_, y, _, h) = page.item_bounds(item);
+                y + h
             })
             .fold(0.0, f32::max);
         let stride = (bottom + geometry.margin_y).max(24.);
@@ -49,10 +47,6 @@ impl Slice {
 }
 
 impl Reader {
-    pub(super) fn selection_href(&self) -> &str {
-        self.flow.selection_href.as_deref().unwrap_or(&self.href)
-    }
-
     pub(super) fn surface_at(&self, pos: Point<Pixels>) -> Option<(&str, &Page)> {
         if let Some(segment) = self
             .flow
@@ -296,6 +290,8 @@ impl Reader {
                     .map(|s| &mut s.page)
             };
             if let Some(target) = same {
+                target.end = slice.page.end;
+                target.transforms.extend(slice.page.transforms);
                 target.items.extend(slice.page.items);
                 target.pending_images.extend(slice.page.pending_images);
             } else {

@@ -622,6 +622,7 @@ pub(super) enum ImageSource {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct TextKind {
+    pub math: Vec<super::math::Expr>,
     pub heading: u8,
     pub font_scale: Option<u16>,
     pub line_scale: Option<u16>,
@@ -688,6 +689,7 @@ pub(super) struct Chapter {
 
 #[derive(Default)]
 struct TextBuilder {
+    math: super::math::Capture,
     text: String,
     spans: Vec<Span>,
     space: bool,
@@ -721,10 +723,12 @@ impl TextBuilder {
     }
     fn flush(&mut self, chapter: &mut Chapter, kind: &TextKind) {
         if !self.text.is_empty() || kind.table_row.is_some() {
+            let mut kind = kind.clone();
+            kind.math = std::mem::take(&mut self.math).finish();
             chapter.blocks.push(Block::Text {
                 text: std::mem::take(&mut self.text),
                 spans: std::mem::take(&mut self.spans),
-                kind: kind.clone(),
+                kind,
             });
         }
         self.space = false;
@@ -863,26 +867,27 @@ fn parse_styled_chapter(
                 // Nested tables keep their text and boundaries in the containing
                 // cell without disturbing the outer grid or its active row spans.
                 let nested = table_depth > 1;
-                let block = matches!(
-                    name.as_str(),
-                    "p" | "div"
-                        | "section"
-                        | "h1"
-                        | "h2"
-                        | "h3"
-                        | "h4"
-                        | "h5"
-                        | "h6"
-                        | "li"
-                        | "blockquote"
-                        | "pre"
-                        | "tr"
-                        | "figure"
-                        | "figcaption"
-                        | "aside"
-                        | "td"
-                        | "th"
-                );
+                let block = (name == "math" && attr(&tag, b"display").as_deref() == Some("block"))
+                    || matches!(
+                        name.as_str(),
+                        "p" | "div"
+                            | "section"
+                            | "h1"
+                            | "h2"
+                            | "h3"
+                            | "h4"
+                            | "h5"
+                            | "h6"
+                            | "li"
+                            | "blockquote"
+                            | "pre"
+                            | "tr"
+                            | "figure"
+                            | "figcaption"
+                            | "aside"
+                            | "td"
+                            | "th"
+                    );
                 if block
                     && kind.table_row.is_some()
                     && (nested || !matches!(name.as_str(), "td" | "th" | "tr"))
@@ -916,6 +921,8 @@ fn parse_styled_chapter(
                 }
                 if let (Some(parent), Some(child)) = (ancestry.last(), math_children.last_mut()) {
                     match (parent.tag.as_str(), *child) {
+                        ("mtable", 1..) => text.push(';', &style),
+                        ("mtr", 1..) => text.push(',', &style),
                         ("mfrac", 1) => text.push('/', &style),
                         ("mroot", 1) | ("mfenced", 1..) => text.push(',', &style),
                         ("msup", 1) | ("msubsup", 2) => style.baseline = -1,
@@ -923,6 +930,13 @@ fn parse_styled_chapter(
                         _ => {}
                     }
                     *child += 1;
+                }
+                if name == "math" && text.space {
+                    text.push(' ', &style);
+                    text.space = false;
+                }
+                if !empty {
+                    text.math.start(&name, text.text.len());
                 }
                 match name.as_str() {
                     "b" | "strong" => style.bold = true,
@@ -1198,6 +1212,7 @@ fn parse_styled_chapter(
                 ) {
                     text.push(')', &style);
                 }
+                text.math.end(text.text.len());
                 if matches!(name.as_str(), "ul" | "ol") {
                     lists.pop();
                 }
@@ -1216,6 +1231,9 @@ fn parse_styled_chapter(
             }
             Event::Text(value) if ignored == 0 => {
                 let value = value.html_content();
+                if text.math.active() && value.trim().is_empty() {
+                    continue;
+                }
                 text.append(&value, &style, kind.pre);
             }
             Event::CData(value) if ignored == 0 => {

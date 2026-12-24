@@ -11,11 +11,13 @@ mod accessible;
 mod book;
 mod fixed;
 mod input;
+mod math;
 mod pagination;
 mod search;
 mod state;
 mod styling;
 mod theme;
+mod transform;
 mod view;
 
 pub(crate) use book::resource_bytes;

@@ -122,6 +122,7 @@ impl ImageSlot {
 #[derive(Clone)]
 pub(super) enum PageItem {
     Rule {
+        math: bool,
         x: f32,
         y: f32,
         width: f32,
@@ -131,6 +132,7 @@ pub(super) enum PageItem {
         block: usize,
         range: Range<usize>,
         line: ShapedLine,
+        radical: Option<f32>,
         x: f32,
         y: f32,
         height: f32,
@@ -151,6 +153,43 @@ pub(super) struct Page {
     pub end: ContentPoint,
     pub items: Vec<PageItem>,
     pub pending_images: Vec<usize>,
+    pub transforms: HashMap<usize, super::transform::Painted>,
+}
+
+impl Page {
+    pub fn item_bounds(&self, item: &PageItem) -> (f32, f32, f32, f32) {
+        let (block, x, y, w, h) = match item {
+            PageItem::Text {
+                block,
+                x,
+                y,
+                line,
+                height,
+                ..
+            } => (block, *x, *y, f32::from(line.width), *height),
+            PageItem::Image {
+                block,
+                x,
+                y,
+                width,
+                height,
+                ..
+            } => (block, *x, *y, *width, *height),
+            PageItem::Rule {
+                x,
+                y,
+                width,
+                height,
+                ..
+            } => return (*x, *y, *width, *height),
+        };
+        if let Some(t) = self.transforms.get(block) {
+            let (dx, dy, w, h) = super::transform::bounds(t.matrix, w, h);
+            (x + dx, y + dy, w, h)
+        } else {
+            (x, y, w, h)
+        }
+    }
 }
 
 pub(super) fn fit_image(width: f32, height: f32, geometry: PageGeometry) -> (f32, f32) {
@@ -188,7 +227,7 @@ fn monospace_family() -> &'static str {
     }
 }
 
-fn runs_for_range(
+pub(super) fn runs_for_range(
     spans: &[Span],
     range: Range<usize>,
     family: &str,
@@ -230,6 +269,15 @@ fn runs_for_range(
             })
         })
         .collect()
+}
+
+fn paragraph_gap(kind: &TextKind, prefs: &Preferences, font_size: f32) -> f32 {
+    if prefs.publisher_styles
+        && let Some(value) = kind.margin_after
+    {
+        return (value as f32 / 1000. * font_size).max(0.);
+    }
+    font_size * prefs.paragraph_gap as f32 / 10.
 }
 
 fn segment_end(text: &str, start: usize) -> usize {
@@ -327,6 +375,7 @@ pub(super) fn layout_page_with_preferences(
         end: start,
         items: Vec::new(),
         pending_images: Vec::new(),
+        transforms: HashMap::new(),
     };
     let mut cursor = start;
     let mut y = 0.0;
@@ -375,6 +424,7 @@ pub(super) fn layout_page_with_preferences(
                     vertical_column
                 };
                 page.items.push(PageItem::Text {
+                    radical: None,
                     block: cursor.block,
                     range,
                     line,
@@ -404,6 +454,7 @@ pub(super) fn layout_page_with_preferences(
                     break;
                 }
                 page.items.push(PageItem::Rule {
+                    math: false,
                     x: geometry.width * 0.35,
                     y: y + height * 0.5,
                     width: geometry.width * 0.3,
@@ -511,6 +562,7 @@ pub(super) fn layout_page_with_preferences(
                         for cell in &cells {
                             if let Block::Text { kind, .. } = cell {
                                 items.push(PageItem::Rule {
+                                    math: false,
                                     x: kind.table_column as f32 * cell_width,
                                     y,
                                     width: 1.0,
@@ -519,18 +571,21 @@ pub(super) fn layout_page_with_preferences(
                             }
                         }
                         items.push(PageItem::Rule {
+                            math: false,
                             x: geometry.width - 1.0,
                             y,
                             width: 1.0,
                             height: row_height,
                         });
                         items.push(PageItem::Rule {
+                            math: false,
                             x: 0.0,
                             y,
                             width: geometry.width,
                             height: 1.0,
                         });
                         items.push(PageItem::Rule {
+                            math: false,
                             x: 0.0,
                             y: y + row_height,
                             width: geometry.width,
@@ -604,6 +659,51 @@ pub(super) fn layout_page_with_preferences(
                         0.0
                     })
                 .clamp(0.0, geometry.width * 0.3);
+                if !kind.math.is_empty() && kind.rtl != Some(true) && !kind.pre {
+                    let typesetter = super::math::Typesetter {
+                        block: cursor.block,
+                        text,
+                        spans,
+                        family,
+                        kind,
+                        color,
+                        link: link_color,
+                        window,
+                    };
+                    if let Some((mut items, end, line_height)) =
+                        typesetter.line(cursor.offset, x, y, geometry.width - x, size, height)
+                        && line_height <= geometry.height
+                    {
+                        if y + line_height > geometry.height {
+                            if !page.items.is_empty() {
+                                break;
+                            }
+                            // Reduce the leading margin for a full-height formula.
+                            for item in &mut items {
+                                match item {
+                                    PageItem::Rule { y: top, .. }
+                                    | PageItem::Text { y: top, .. } => *top -= y,
+                                    PageItem::Image { .. } => unreachable!(),
+                                }
+                            }
+                            y = 0.;
+                        }
+                        page.items.extend(items);
+                        y += line_height;
+                        cursor.offset = end;
+                        if end == text.len() {
+                            cursor = ContentPoint {
+                                block: cursor.block + 1,
+                                offset: 0,
+                            };
+                            y += paragraph_gap(kind, preferences, font_size);
+                            if preferences.publisher_styles && kind.break_after {
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+                }
                 let first_line_indent = cursor.offset == 0
                     && preferences.publisher_styles
                     && kind.text_indent.is_some_and(|indent| indent != 0);
@@ -801,6 +901,7 @@ pub(super) fn layout_page_with_preferences(
                             _ => 0.0,
                         };
                         page.items.push(PageItem::Text {
+                            radical: None,
                             block: cursor.block,
                             range: start..end,
                             line,
@@ -844,15 +945,7 @@ pub(super) fn layout_page_with_preferences(
                         block: cursor.block + 1,
                         offset: 0,
                     };
-                    let gap = font_size * preferences.paragraph_gap as f32 / 10.;
-                    y += if preferences.publisher_styles {
-                        kind.margin_after
-                            .map(|value| value as f32 / 1000.0 * font_size)
-                            .unwrap_or(gap)
-                            .max(0.0)
-                    } else {
-                        gap
-                    };
+                    y += paragraph_gap(kind, preferences, font_size);
                     if preferences.publisher_styles && kind.break_after {
                         break;
                     }

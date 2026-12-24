@@ -71,6 +71,7 @@ impl Reader {
         shift(&mut second, if rtl { 0. } else { spread.unwrap_or(0.) }, 0.);
         page.end = second.end;
         page.pending_images.extend(second.pending_images);
+        page.transforms.extend(second.transforms);
         page.items.extend(second.items);
         page
     }
@@ -96,7 +97,6 @@ impl Reader {
         let height = layout.geometry.height + 2. * layout.geometry.margin_y;
         self.scroll_y =
             (self.scroll_y - step.clamp(-height, height)).clamp(-height * 3., height * 3.);
-        self.clear_selection();
         self.scrolled = true;
         cx.notify();
     }
@@ -148,20 +148,16 @@ impl Reader {
     pub(super) fn marks(&self, href: &str, cx: &App) -> Vec<(ContentPoint, ContentPoint, u32)> {
         let light = self.preferences.light;
         let mut marks = vec![];
-        if let Some(data) = state::data(cx, &self.key)
-            && let Some(chapter) = self.chapters.get(href)
-        {
+        if let Some(data) = state::data(cx, &self.key) {
             let colors = if light {
                 [0xffe38a, 0xb6eab9, 0xbadfff, 0xf5bedc]
             } else {
                 [0x705929, 0x295e43, 0x305785, 0x703953]
             };
-            for a in data.annotations.iter().filter(|a| a.start.href == href) {
-                marks.push((
-                    a.start.recover(chapter),
-                    a.end.recover(chapter),
-                    colors[a.color.min(3) as usize],
-                ));
+            for a in &data.annotations {
+                if let Some((start, end)) = self.chapter_range(href, &a.start, &a.end) {
+                    marks.push((start, end, colors[a.color.min(3) as usize]));
+                }
             }
         }
         if self.search_highlight.is_some() || self.active == Panel::Search {
@@ -176,9 +172,7 @@ impl Reader {
                 marks.push((r.start, r.end, if light { 0xffc451 } else { 0x976525 }));
             }
         }
-        if href == self.selection_href()
-            && let Some((a, b)) = self.selection
-        {
+        if let Some((a, b)) = self.selected_range(href) {
             marks.push((a, b, if light { 0xb6d8ff } else { 0x334a70 }));
         }
         marks
@@ -379,7 +373,7 @@ impl Reader {
 impl Reader {
     fn layout_id(&self, geometry: PageGeometry) -> u64 {
         let key = format!(
-            "2|{}|{}|{}|{}|{:?}|{:?}",
+            "3|{}|{}|{}|{}|{:?}|{:?}",
             env!("CARGO_PKG_VERSION"),
             std::env::consts::OS,
             self.href,
@@ -433,32 +427,20 @@ impl Reader {
 
 // Scroll positions follow the first visible line across font and viewport changes.
 fn line_positions(page: &Page) -> impl Iterator<Item = (ContentPoint, f32, f32)> + '_ {
-    page.items.iter().filter_map(|item| match item {
-        PageItem::Text {
-            block,
-            range,
-            y,
-            height,
-            ..
-        } => Some((
-            ContentPoint {
+    page.items.iter().filter_map(|item| {
+        let point = match item {
+            PageItem::Text { block, range, .. } => ContentPoint {
                 block: *block,
                 offset: range.start,
             },
-            *y,
-            *height,
-        )),
-        PageItem::Image {
-            block, y, height, ..
-        } => Some((
-            ContentPoint {
+            PageItem::Image { block, .. } => ContentPoint {
                 block: *block,
                 offset: 0,
             },
-            *y,
-            *height,
-        )),
-        PageItem::Rule { .. } => None,
+            PageItem::Rule { .. } => return None,
+        };
+        let (_, y, _, height) = page.item_bounds(item);
+        Some((point, y, height))
     })
 }
 

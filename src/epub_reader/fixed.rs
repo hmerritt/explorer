@@ -1,11 +1,13 @@
 //! A fixed page is used only when every block fits its declared viewport.
 //! Incomplete positioning falls back to the regular accessible text flow.
+use super::transform;
 use super::{
     book::{Block, Chapter, ContentPoint},
     pagination::{ImageSlot, Page, PageGeometry, PageItem, layout_page_with_preferences},
     state::Preferences,
 };
 use gpui::{Hsla, Window};
+use resvg::tiny_skia::Transform;
 use std::collections::{BTreeMap, HashMap};
 
 #[derive(Clone, Debug)]
@@ -22,6 +24,7 @@ struct Placement {
     width: f32,
     height: f32,
     font: f32,
+    transform: Transform,
 }
 
 fn pixels(s: &str) -> Option<f32> {
@@ -82,6 +85,9 @@ impl FixedPage {
             return;
         };
         if x + width <= self.width && y + height <= self.height && width > 0. && height > 0. {
+            let Some(transform) = transform::parse(css, width, height) else {
+                return;
+            };
             self.boxes.insert(
                 block,
                 Placement {
@@ -90,6 +96,7 @@ impl FixedPage {
                     width,
                     height,
                     font,
+                    transform,
                 },
             );
         }
@@ -122,7 +129,9 @@ impl FixedPage {
             },
             items: vec![],
             pending_images: vec![],
+            transforms: HashMap::new(),
         };
+        let mut raster_budget = 4_194_304;
         for (i, block) in chapter.blocks.iter().enumerate() {
             let area = match self.boxes.get(&i) {
                 Some(area) => *area,
@@ -132,11 +141,23 @@ impl FixedPage {
                     width: self.width,
                     height: self.height,
                     font: 0.,
+                    transform: Transform::identity(),
                 },
                 None => return None,
             };
-            let dx = left + area.x * scale;
-            let dy = top + area.y * scale;
+            let start = page.items.len();
+            let t = area.transform;
+            let dx = left + (area.x + t.tx) * scale;
+            let dy = top + (area.y + t.ty) * scale;
+            let matrix = Transform {
+                tx: 0.,
+                ty: 0.,
+                ..t
+            };
+            let mut painted = transform::Painted {
+                matrix,
+                image: None,
+            };
             let width = area.width * scale;
             let height = area.height * scale;
             match block {
@@ -144,6 +165,11 @@ impl FixedPage {
                     let slot = images.get(&i);
                     if slot.is_none_or(|slot| !slot.failed && slot.asset.is_none()) {
                         page.pending_images.push(i);
+                    }
+                    if !matrix.is_identity()
+                        && let Some(asset) = slot.and_then(|s| s.asset.as_ref())
+                    {
+                        painted.raster(&asset.image, width, height, &mut raster_budget)?;
                     }
                     page.items.push(PageItem::Image {
                         block: i,
@@ -205,6 +231,13 @@ impl FixedPage {
                                 return None;
                             }
                             *block = i;
+                            let (u, v) = transform::map(matrix, *x, *y);
+                            *x = dx + u;
+                            *y = dy + v;
+                        } else if let PageItem::Rule { x, y, .. } = item {
+                            if !matrix.is_identity() {
+                                return None;
+                            }
                             *x += dx;
                             *y += dy;
                         }
@@ -212,6 +245,21 @@ impl FixedPage {
                     page.items.extend(positioned.items);
                 }
                 _ => return None,
+            }
+            if !matrix.is_identity() {
+                page.transforms.insert(i, painted);
+            }
+            // A transform must never move readable content outside the viewport.
+            if !t.is_identity()
+                && page.items[start..].iter().any(|item| {
+                    let (x, y, w, h) = page.item_bounds(item);
+                    x < left - 0.5
+                        || y < top - 0.5
+                        || x + w > left + self.width * scale + 0.5
+                        || y + h > top + self.height * scale + 0.5
+                })
+            {
+                return None;
             }
         }
         Some(page)

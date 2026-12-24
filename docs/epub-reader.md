@@ -18,7 +18,6 @@ the original file.
   in both directions. Page Up and Page Down move by a viewport with a small
   overlap. Empty sections are skipped. Several short chapters can share a
   screen. The top passage determines the current chapter and saved position.
-  Selection and individual annotations stay within one chapter.
   Two-page mode uses one page for the cover and whenever the reading area
   is narrower than 850 logical pixels.
 - **Contents** follows the current heading and lists named bookmarks. Use
@@ -34,8 +33,12 @@ the original file.
   the full index builds. Search includes linked readable supplements.
   **Return to reading** restores the passage before a search jump.
 - Double-click a word, triple-click a block or drag to select text.
-  Shift-click extends a selection. Drag past the page edge to continue
-  within a chapter. Right-click for Copy, search and annotation actions.
+  Drag across a chapter boundary in continuous mode, or hold the pointer
+  at the top or bottom edge to keep moving. Shift-click and Shift+Left or
+  Shift+Right also extend a selection across chapters. Right-click for Copy,
+  search and annotation actions. Copy and highlights use reading order even
+  when dragging backwards. Selections up to 16 MiB can be copied or saved.
+  The reader reloads uncached chapters before completing the action.
 - Marked footnote links open a preview. Other internal links jump to the
   referenced passage. Double-click an image to enlarge it. Use the wheel
   to zoom, drag to pan, or select fit or actual size.
@@ -47,10 +50,12 @@ the original file.
 Use the More menu for reading history, chapter jumps, highlights, book
 information, the containing folder and an HTML reading copy.
 
-**Highlights and notes** groups saved passages by chapter. Choose a colour,
-attach or edit a note, filter by text, revisit a passage, delete an annotation
-or export to Markdown. Exports use a new file. Neither annotations nor exports
-modify the EPUB.
+**Highlights and notes** groups saved passages by their starting chapter.
+A passage spanning chapters is one note. Editing its colour or deleting it
+affects the entire range. Markdown exports include both chapter titles.
+You can choose a colour, attach or edit a note, filter by text, revisit a
+passage, delete an annotation or export to Markdown. Exports use a new file.
+Neither annotations nor exports modify the EPUB.
 
 **Book information** shows available cover and publication metadata, file
 details, word count, time estimates and last opening time. Estimates start
@@ -129,13 +134,22 @@ The reader tries to keep headings with following text and avoid lone lines.
 - Tables preserve cells, headers and column placement with basic span handling.
   Oversized rows flow across pages. Nested tables are flattened into their
   containing cell in reading order. Row heights and borders are approximate.
-  Ruby and common MathML constructs, including roots and fractions, use text
-  equivalents and omit redundant fallback text.
+- Ruby uses a text equivalent. Presentation MathML supports inline and
+  standalone formulas, stacked fractions, roots, scripts, limits, default
+  fences and rectangular matrices. Selection, search and export use a linear
+  text representation. Screen readers receive a description of each formula,
+  including the numerator and denominator. Oversized or unsupported formulas
+  display as linear text. Layout uses system glyphs and approximate spacing.
+  TeX input and full OpenType MATH layout are unsupported.
 - With publisher layout enabled, each spine item can override the book's
   fixed or reflowable layout. Simple fixed pages support a declared viewport,
   absolute positions in pixels or percentages, and right or bottom offsets.
   Small text, overflowing blocks or incomplete placement trigger reflow.
-  Transforms and complex overlays remain unsupported.
+  Positioned text and images support 2D CSS transform lists, transform
+  origins, translation, rotation, scaling, skew and affine matrices. Text
+  stays selectable. Perspective, true 3D transforms, nested transformed
+  containers and complex overlays are unsupported. Colour emoji keep their
+  upright orientation. Transformed images share a four-megapixel page budget.
 - Scripts, remote resources and encrypted book text are unsupported. Missing
   sections can be skipped. Section errors offer Retry, Back and Skip.
 - AccessKit adapters expose visible text, headings, images, links, table cells,

@@ -1577,3 +1577,118 @@ fn spine_follows_foreign_resource_fallback_to_readable_text() {
             .contains("Readable alternative")
     );
 }
+
+#[gpui::test]
+fn mathml_layout_keeps_linear_offsets_for_inline_fractions_scripts_radicals_and_matrices(
+    cx: &mut TestAppContext,
+) {
+    let ch = chapter(
+        r#"<p>Given <math>
+    <mfrac><msup><mi>x</mi><mn>2</mn></msup><msqrt><mn>9</mn></msqrt></mfrac>
+    </math> now.</p><math display="block"><mtable>
+    <mtr><mtd><mn>1</mn></mtd><mtd><mn>3</mn></mtd></mtr>
+    <mtr><mtd><mn>4</mn></mtd><mtd><mn>5</mn></mtd></mtr>
+    </mtable></math>"#,
+    );
+    let quote = selected_text(
+        &ch,
+        ContentPoint::default(),
+        ContentPoint {
+            block: 2,
+            offset: 0,
+        },
+    );
+    assert_eq!(quote, "Given (x2/√(9)) now.\n\n1,3;4,5");
+    let Block::Text { kind, text, .. } = &ch.blocks[0] else {
+        panic!()
+    };
+    assert_eq!(
+        kind.math[0].description(text),
+        "fraction x superscript 2 over square root of 9 end root end fraction"
+    );
+    cx.add_empty_window().update(|w, _| {
+        let page = layout_page(
+            &ch,
+            ContentPoint::default(),
+            PageGeometry::new(600., 520.),
+            "Arial",
+            22.,
+            rgb(0).into(),
+            rgb(0).into(),
+            &HashMap::new(),
+            w,
+        )
+        .unwrap();
+        assert_eq!(page.end.block, 2);
+        assert_eq!(
+            page.items
+                .iter()
+                .filter(|i| matches!(i, PageItem::Rule { .. }))
+                .count(),
+            2
+        );
+        let pos = |s: &str| {
+            page.items
+                .iter()
+                .find_map(|i| {
+                    let PageItem::Text {
+                        block,
+                        line,
+                        x,
+                        y,
+                        range,
+                        ..
+                    } = i
+                    else {
+                        return None;
+                    };
+                    let Block::Text { text, .. } = &ch.blocks[*block] else {
+                        panic!()
+                    };
+                    assert_eq!(line.text.as_ref(), &text[range.clone()]);
+                    (line.text.as_ref() == s).then_some((*x, *y))
+                })
+                .unwrap()
+        };
+        assert!(pos("2").1 < pos("x").1 && pos("x").1 < pos("9").1);
+        assert!(pos("1").1 < pos("4").1 && pos("1").0 < pos("3").0);
+        assert_eq!(pos("1").0, pos("4").0);
+        assert_eq!(pos("3").1, pos("1").1);
+    });
+}
+
+#[gpui::test]
+fn mathml_reflows_on_narrow_pages_and_advances_past_oversized_formulas(cx: &mut TestAppContext) {
+    let ch = chapter(&format!(
+        "<p>Start <math><mfrac><mn>1</mn><mn>2</mn></mfrac></math> after a formula <math><mfrac><mn>{}</mn><mn>5</mn></mfrac></math> end</p>",
+        "6".repeat(60)
+    ));
+    cx.add_empty_window().update(|w, _| {
+        let mut cursor = ContentPoint::default();
+        for _ in 0..100 {
+            let p = layout_page(
+                &ch,
+                cursor,
+                PageGeometry {
+                    width: 95.,
+                    height: 64.,
+                    margin_x: 0.,
+                    margin_y: 0.,
+                },
+                "Arial",
+                18.,
+                rgb(0).into(),
+                rgb(0).into(),
+                &HashMap::new(),
+                w,
+            )
+            .unwrap();
+            assert!(p.end > cursor);
+            cursor = p.end;
+            if cursor.block == 1 {
+                return;
+            }
+        }
+        panic!("pagination stalled");
+    });
+}

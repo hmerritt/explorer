@@ -310,6 +310,16 @@ impl Reader {
                                 .iter()
                                 .find(|s| s.href == a.start.href)
                                 .map_or(&a.start.href, |s| &s.title);
+                            let title = if a.start.href != a.end.href {
+                                let end = book
+                                    .sections
+                                    .iter()
+                                    .find(|s| s.href == a.end.href)
+                                    .map_or(&a.end.href, |s| &s.title);
+                                format!("{title} – {end}")
+                            } else {
+                                title.clone()
+                            };
                             writeln!(
                                 file,
                                 "## {title}\n\n> {}\n\n{}\n",

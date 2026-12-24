@@ -1,5 +1,4 @@
 use super::*;
-use unicode_segmentation::UnicodeSegmentation;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Panel {
@@ -153,47 +152,34 @@ impl Reader {
         }
     }
 
-    pub(super) fn extend_selection(&mut self, forward: bool, cx: &mut Context<Self>) {
-        if self.active != Panel::None {
+    pub(super) fn finish_selection(
+        &mut self,
+        item: Annotation,
+        tool: Option<Tool>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if item.quote.is_empty() {
             return;
         }
-        let Some(chapter) = self.chapters.get(self.selection_href()) else {
-            return;
-        };
-        let (a, mut b) = self.selection.unwrap_or((self.anchor, self.anchor));
-        loop {
-            if let Some(Block::Text { text, .. }) = chapter.blocks.get(b.block) {
-                if forward && b.offset < text.len() {
-                    b.offset += text[b.offset..].graphemes(true).next().unwrap().len();
-                    break;
-                }
-                if !forward && b.offset > 0 {
-                    b.offset -= text[..b.offset].graphemes(true).next_back().unwrap().len();
-                    break;
-                }
+        match tool {
+            None => cx.write_to_clipboard(ClipboardItem::new_string(item.quote)),
+            Some(Tool::FindSelection) => {
+                self.input.update(cx, |e, _| {
+                    e.text = crate::explorer::text_input::EditableTextState::new(item.quote)
+                });
+                self.search_options.offset = 0;
+                self.search_results.clear();
+                self.match_cursor = None;
+                self.toggle_search(window, cx);
             }
-            if forward && b.block + 1 < chapter.blocks.len() {
-                b.block += 1;
-                b.offset = 0;
-            } else if !forward && b.block > 0 {
-                b.block -= 1;
-                b.offset = match &chapter.blocks[b.block] {
-                    Block::Text { text, .. } => text.len(),
-                    _ => 0,
-                };
-            } else {
-                return;
+            Some(_) => {
+                self.active = Panel::Extra(Tool::Annotate);
+                self.set_editor(item.note.clone(), window, cx);
+                self.draft = Some(item);
+                cx.notify();
             }
         }
-        self.selection = Some((a, b));
-        if self
-            .current_page
-            .as_ref()
-            .is_none_or(|p| b < p.start || b >= p.end)
-        {
-            self.request = Some(PageRequest::Anchor(b));
-        }
-        cx.notify();
     }
 
     pub(super) fn resolve_family(&mut self) {
@@ -383,9 +369,9 @@ impl Reader {
                 return;
             }
             SelectAll => {
-                self.flow.selection_href = None;
                 if let Some(ch) = self.chapters.get(&self.href) {
-                    self.selection = Some((
+                    self.selection = Some(self.local_selection(
+                        &self.href,
                         ContentPoint::default(),
                         ContentPoint {
                             block: ch.blocks.len(),
@@ -395,50 +381,19 @@ impl Reader {
                     self.active = Panel::None;
                 }
             }
-            FindSelection | Annotate | Edit(_) => {
+            FindSelection | Annotate => {
                 self.editing = None;
-                let item = if let Edit(i) = t {
+                self.use_selection(Some(t), window, cx);
+                return;
+            }
+            Edit(i) => {
+                if let Some(item) = state::data(cx, &self.key)
+                    .and_then(|d| d.annotations.get(i))
+                    .cloned()
+                {
                     self.editing = Some(i);
-                    let Some(a) = state::data(cx, &self.key)
-                        .and_then(|d| d.annotations.get(i))
-                        .cloned()
-                    else {
-                        return;
-                    };
-                    a
-                } else {
-                    let Some((a, b)) = self.selection else {
-                        return;
-                    };
-                    let Some(ch) = self.chapters.get(self.selection_href()) else {
-                        return;
-                    };
-                    let quote = selected_text(ch, a, b);
-                    if quote.is_empty() {
-                        return;
-                    }
-                    if t == FindSelection {
-                        self.input.update(cx, |e, _| {
-                            e.text = crate::explorer::text_input::EditableTextState::new(quote)
-                        });
-                        self.search_options.offset = 0;
-                        self.search_results.clear();
-                        self.match_cursor = None;
-                        self.toggle_search(window, cx);
-                        return;
-                    }
-                    Annotation {
-                        start: Location::at(self.selection_href().into(), a.min(b), Some(ch)),
-                        end: Location::at(self.selection_href().into(), a.max(b), Some(ch)),
-                        quote,
-                        note: String::new(),
-                        color: 0,
-                    }
-                };
-                self.active = Panel::Extra(Annotate);
-                self.set_editor(item.note.clone(), window, cx);
-                self.draft = Some(item);
-                cx.notify();
+                    self.finish_selection(item, Some(t), window, cx);
+                }
                 return;
             }
             Color(i) => {
@@ -821,12 +776,22 @@ impl Reader {
                             );
                             items.sort_by_key(|(_, a)| a.start.point);
                             for (i, a) in items {
+                                let end = if a.start.href != a.end.href {
+                                    let title = book
+                                        .sections
+                                        .iter()
+                                        .find(|s| s.href == a.end.href)
+                                        .map_or(&a.end.href, |s| &s.title);
+                                    format!(" → {title}")
+                                } else {
+                                    String::new()
+                                };
                                 panel = panel
                                     .child(self.row(
                                         "jump-note",
                                         i,
                                         format!(
-                                            "“{}” {}",
+                                            "“{}” {}{end}",
                                             a.quote.chars().take(120).collect::<String>(),
                                             a.note
                                         ),

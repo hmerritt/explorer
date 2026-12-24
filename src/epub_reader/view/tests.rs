@@ -1033,13 +1033,21 @@ fn chapter_totals_finish_without_turning_and_recalculate_after_reflow(cx: &mut T
             offset: 8,
         },
     );
-    reader.update(visual, |reader, _| reader.selection = Some(selection));
+    reader.update(visual, |reader, _| {
+        reader.selection = Some(reader.local_selection(&reader.href, selection.0, selection.1))
+    });
     let total = finish_page_count(&reader, visual);
     assert!(total > 2);
     reader.update(visual, |reader, _| {
         assert_eq!(reader.page_index, 0);
         assert_eq!(reader.anchor, ContentPoint::default());
-        assert_eq!(reader.selection, Some(selection));
+        assert_eq!(
+            reader
+                .selection
+                .as_ref()
+                .map(|s| (s.anchor.point, s.focus.point)),
+            Some(selection)
+        );
         assert_eq!(reader.page_label(), format!("Page 1 of {total}"));
         assert!(reader.layouts[&reader.href].pages.len() <= PAGE_CACHE_SIZE);
     });
@@ -1143,7 +1151,8 @@ fn empty_edge_sections_do_not_add_blank_pages(cx: &mut TestAppContext) {
     settle(&reader, cx);
     let location = reader.update(cx, |reader, _| {
         assert_eq!(reader.href, "/book/c.xhtml");
-        reader.selection = Some((
+        reader.selection = Some(reader.local_selection(
+            &reader.href,
             ContentPoint::default(),
             ContentPoint {
                 block: 0,
@@ -1233,7 +1242,8 @@ fn window_wheel_paging_clamps_boundaries_and_skips_empty_sections(cx: &mut TestA
     settle(&reader, cx);
     reader.update(cx, |reader, _| {
         assert_eq!(reader.page_index, 0);
-        reader.selection = Some((
+        reader.selection = Some(reader.local_selection(
+            &reader.href,
             ContentPoint::default(),
             ContentPoint {
                 block: 0,
@@ -2324,37 +2334,39 @@ fn continuous_scroll_keeps_both_sides_of_chapter_seams_interactive(cx: &mut Test
     });
     settle(&reader, v);
     v.run_until_parked();
-    let seam = reader.update(v, |r, cx| {
-        assert_eq!(r.href, "/book/one.xhtml");
-        assert_eq!(r.flow.after.len(), 2);
-        let second = &r.flow.after[0];
-        assert_eq!(second.href, "/book/two.xhtml");
-        let PageItem::Text { x, y, .. } = &second.page.items[0] else {
-            panic!()
-        };
-        let pos = point(px(x + 1.), px(y + 1.));
-        let (href, page) = r.surface_at(pos).unwrap();
-        assert_eq!(href, second.href);
-        assert_eq!(
-            link_at(page, &r.chapters[href], pos).as_deref(),
-            Some("/book/one.xhtml")
-        );
-        let y = *y;
-        assert!((20.0..140.0).contains(&y));
-        r.flow.selection_href = Some(href.to_owned());
-        r.selection = Some((
-            ContentPoint::default(),
-            ContentPoint {
-                block: 0,
-                offset: 6,
-            },
-        ));
-        r.copy(cx);
-        assert_eq!(cx.read_from_clipboard().unwrap().text().unwrap(), "Second");
-        assert!(r.marks(&r.href, cx).is_empty());
-        assert_eq!(r.marks("/book/two.xhtml", cx).len(), 1);
-        r.scroll(ScrollDelta::Pixels(point(px(0.), px(-y - 9.))), cx);
-        y
+    let seam = v.update(|w, cx| {
+        reader.update(cx, |r, cx| {
+            assert_eq!(r.href, "/book/one.xhtml");
+            assert_eq!(r.flow.after.len(), 2);
+            let second = &r.flow.after[0];
+            assert_eq!(second.href, "/book/two.xhtml");
+            let PageItem::Text { x, y, .. } = &second.page.items[0] else {
+                panic!()
+            };
+            let pos = point(px(x + 1.), px(y + 1.));
+            let (href, page) = r.surface_at(pos).unwrap();
+            assert_eq!(href, second.href);
+            assert_eq!(
+                link_at(page, &r.chapters[href], pos).as_deref(),
+                Some("/book/one.xhtml")
+            );
+            let y = *y;
+            assert!((20.0..140.0).contains(&y));
+            r.selection = Some(r.local_selection(
+                href,
+                ContentPoint::default(),
+                ContentPoint {
+                    block: 0,
+                    offset: 6,
+                },
+            ));
+            r.use_selection(None, w, cx);
+            assert_eq!(cx.read_from_clipboard().unwrap().text().unwrap(), "Second");
+            assert!(r.marks(&r.href, cx).is_empty());
+            assert_eq!(r.marks("/book/two.xhtml", cx).len(), 1);
+            r.scroll(ScrollDelta::Pixels(point(px(0.), px(-y - 9.))), cx);
+            y
+        })
     });
     settle(&reader, v);
     reader.update(v, |r, cx| {
@@ -2531,5 +2543,220 @@ fn continuous_lookahead_loads_images_under_their_own_chapter(cx: &mut TestAppCon
         assert!(r.images[&diagram.href][&0].asset.is_some());
         assert!(matches!(&diagram.page.items[0],PageItem::Image{asset:Some(_),width,height,..} if *width==120. && *height==80.));
         assert!(r.at_boundary(true));
+    });
+}
+
+#[gpui::test]
+fn reverse_drag_copy_and_save_one_note_across_chapters(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.bind_keys(crate::app::platform_key_bindings()));
+    cx.update(state::initialize);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("range.epub");
+    super::super::tests::write_book(
+        &path,
+        "3.0",
+        "",
+        &[
+            ("z.xhtml", "<html><body><p>First.</p></body></html>"),
+            ("empty.xhtml", "<html><body/></html>"),
+            ("m.xhtml", "<html><body><p>Middle.</p></body></html>"),
+            ("a.xhtml", "<html><body><p>Last.</p></body></html>"),
+        ],
+        &[],
+    );
+    let (reader, v) = cx.add_window_view(|w, cx| Reader::new(path, "Range".into(), w, cx));
+    v.simulate_resize(size(px(720.), px(550.)));
+    settle(&reader, v);
+    reader.update(v, |r, cx| {
+        r.preferences.mode = ReadingMode::Continuous;
+        r.apply_preferences(cx);
+    });
+    settle(&reader, v);
+    v.run_until_parked();
+    let bounds = v.debug_bounds("epub-body").unwrap();
+    let (first, last) = reader.update(v, |r, _| {
+        let (g, _) = r.geometry(bounds);
+        let pos = |p: &Page| {
+            let PageItem::Text { line, x, y, .. } = &p.items[0] else {
+                panic!()
+            };
+            bounds.origin
+                + point(
+                    px(g.margin_x + x) + line.x_for_index(2),
+                    px(g.margin_y + y + 8.),
+                )
+        };
+        (
+            pos(r.current_page.as_ref().unwrap()),
+            pos(&r.flow.after[1].page),
+        )
+    });
+    v.simulate_mouse_down(last, MouseButton::Left, Modifiers::default());
+    v.simulate_mouse_move(first, MouseButton::Left, Modifiers::default());
+    v.simulate_mouse_up(first, MouseButton::Left, Modifiers::default());
+    v.dispatch_action(EpubCopy);
+    v.run_until_parked();
+    let quote = "rst.\n\nMiddle.\n\nLa";
+    assert_eq!(
+        v.read_from_clipboard().unwrap().text().as_deref(),
+        Some(quote)
+    );
+    v.update(|w, cx| {
+        reader.update(cx, |r, cx| {
+            // Force the asynchronous path used when a long drag has evicted
+            // a middle chapter, then restore the visible test viewport.
+            let middle = r.chapters.remove("/book/m.xhtml").unwrap();
+            r.tool(Tool::Annotate, w, cx);
+            assert!(r.draft.is_none());
+            r.chapters.insert("/book/m.xhtml".into(), middle);
+        })
+    });
+    v.run_until_parked();
+    v.simulate_input("Across");
+    v.simulate_keystrokes("enter");
+    settle(&reader, v);
+    reader.update(v, |r, cx| {
+        let notes = &state::data(cx, &r.key).unwrap().annotations;
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].quote, quote);
+        assert_eq!(notes[0].note, "Across");
+        assert_eq!(notes[0].start.href, "/book/z.xhtml");
+        assert_eq!(notes[0].end.href, "/book/a.xhtml");
+        for h in ["/book/z.xhtml", "/book/m.xhtml", "/book/a.xhtml"] {
+            assert_eq!(r.marks(h, cx).len(), 1);
+        }
+        let end = ContentPoint {
+            block: 0,
+            offset: 6,
+        };
+        r.selection = Some(r.local_selection(&r.href, end, end));
+        r.extend_selection(true, cx);
+        let s = r.selection.as_ref().unwrap();
+        assert_eq!(s.focus.href, "/book/m.xhtml");
+        assert_eq!(s.focus.point.offset, 1);
+        r.extend_selection(false, cx);
+        r.extend_selection(false, cx);
+        let s = r.selection.as_ref().unwrap();
+        assert_eq!(s.focus.href, "/book/z.xhtml");
+        assert_eq!(s.focus.point.offset, 5);
+    });
+    v.update(|w, cx| {
+        reader.update(cx, |r, cx| {
+            r.clear_selection();
+            r.tool(Tool::Edit(0), w, cx);
+            r.tool(Tool::Color(2), w, cx);
+            r.tool(Tool::Submit, w, cx);
+            let notes = &state::data(cx, &r.key).unwrap().annotations;
+            assert_eq!(notes.len(), 1);
+            assert_eq!(notes[0].color, 2);
+            assert_eq!(notes[0].quote, quote);
+            r.tool(Tool::Delete(0), w, cx);
+            for h in ["/book/z.xhtml", "/book/m.xhtml", "/book/a.xhtml"] {
+                assert!(r.marks(h, cx).is_empty());
+            }
+        })
+    });
+}
+
+#[gpui::test]
+fn holding_the_page_edge_extends_across_chapters_and_stops_on_release(cx: &mut TestAppContext) {
+    cx.update(state::initialize);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("drag.epub");
+    super::super::tests::write_book(
+        &path,
+        "3.0",
+        "",
+        &[
+            ("one.xhtml", "<html><body><p>Start</p></body></html>"),
+            ("two.xhtml", "<html><body><p>Next page</p></body></html>"),
+            ("three.xhtml", "<html><body><p>End</p></body></html>"),
+        ],
+        &[],
+    );
+    let (reader, v) = cx.add_window_view(|w, cx| Reader::new(path, "Drag".into(), w, cx));
+    settle(&reader, v);
+    let bounds = v.debug_bounds("epub-body").unwrap();
+    let start = reader.update(v, |r, _| {
+        let (g, _) = r.geometry(bounds);
+        bounds.origin + point(px(g.margin_x), px(g.margin_y + 5.))
+    });
+    let edge = bounds.bottom_right() - point(px(4.), px(3.));
+    v.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+    v.simulate_mouse_move(edge, MouseButton::Left, Modifiers::default());
+    v.run_until_parked();
+    v.executor().advance_clock(Duration::from_millis(270));
+    settle(&reader, v);
+    v.simulate_mouse_up(edge, MouseButton::Left, Modifiers::default());
+    v.executor().advance_clock(Duration::from_secs(1));
+    settle(&reader, v);
+    reader.update(v, |r, _| assert_eq!(r.href, "/book/two.xhtml"));
+    v.dispatch_action(EpubCopy);
+    v.run_until_parked();
+    assert_eq!(
+        v.read_from_clipboard().unwrap().text().as_deref(),
+        Some("Start\n\nNext page")
+    );
+}
+
+#[gpui::test]
+fn fixed_css_rotation_moves_links_and_selection_with_text(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rotated.epub");
+    let xml = r#"<html><head><meta name="viewport" content="width=600,height=400"/></head><body>
+    <p style="position:absolute;left:200px;top:30px;width:240px;height:90px;font-size:24px;transform-origin:top left;transform:translate(10px,20px) rotate(90deg)"><a href="two.xhtml">Rotate me</a></p></body></html>"#;
+    super::super::tests::write_book(
+        &path,
+        "3.0",
+        r#"<meta property="rendition:layout">pre-paginated</meta>"#,
+        &[
+            ("one.xhtml", xml),
+            ("two.xhtml", "<html><body>Next</body></html>"),
+        ],
+        &[],
+    );
+    let cancel = AtomicBool::new(false);
+    let book = Book::open(&path, &cancel).unwrap();
+    let chapter = book.chapter(&book.sections[0].href, &cancel).unwrap();
+    cx.add_empty_window().update(|w, _| {
+        let mut page = layout_page_with_preferences(
+            &chapter,
+            ContentPoint::default(),
+            PageGeometry {
+                width: 600.,
+                height: 400.,
+                margin_x: 0.,
+                margin_y: 0.,
+            },
+            "Arial",
+            20.,
+            rgb(0).into(),
+            rgb(0).into(),
+            &HashMap::new(),
+            &Preferences {
+                publisher_styles: true,
+                ..Default::default()
+            },
+            w,
+        )
+        .unwrap();
+        assert_eq!(page.transforms.len(), 1);
+        let PageItem::Text { line, x, y, .. } = &page.items[0] else {
+            panic!()
+        };
+        assert_eq!((*x, *y), (210., 50.));
+        let pos = point(px(200.), px(50.) + line.x_for_index(4));
+        assert_eq!(hit_point(&page, pos).unwrap().offset, 4);
+        assert_eq!(
+            link_at(&page, &chapter, pos).as_deref(),
+            Some("/book/two.xhtml")
+        );
+        reading::shift(&mut page, 0., -24.);
+        assert_eq!(
+            hit_point(&page, pos - point(px(0.), px(24.)))
+                .unwrap()
+                .offset,
+            4
+        );
     });
 }

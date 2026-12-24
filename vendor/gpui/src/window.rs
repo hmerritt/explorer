@@ -3376,6 +3376,20 @@ impl Window {
         font_size: Pixels,
         color: Hsla,
     ) -> Result<()> {
+        self.paint_transformed_glyph(origin, font_id, glyph_id, font_size, color, [[1., 0.], [0., 1.]])
+    }
+
+    /// Paints a glyph with a row-major linear transform around its baseline origin.
+    /// The caller positions the origin in window coordinates.
+    pub fn paint_transformed_glyph(
+        &mut self,
+        origin: Point<Pixels>,
+        font_id: FontId,
+        glyph_id: GlyphId,
+        font_size: Pixels,
+        color: Hsla,
+        rotation_scale: [[f32; 2]; 2],
+    ) -> Result<()> {
         self.invalidator.debug_assert_paint();
 
         let element_opacity = self.element_opacity();
@@ -3409,6 +3423,8 @@ impl Window {
                 size: tile.bounds.size.map(Into::into),
             };
             let content_mask = self.content_mask().scale(scale_factor);
+            let [[a, c], [b, d]] = rotation_scale;
+            let (x, y) = (glyph_origin.x.0, glyph_origin.y.0);
             self.next_frame.scene.insert_primitive(MonochromeSprite {
                 order: 0,
                 pad: 0,
@@ -3416,7 +3432,10 @@ impl Window {
                 content_mask,
                 color: color.opacity(element_opacity),
                 tile,
-                transformation: TransformationMatrix::unit(),
+                transformation: TransformationMatrix {
+                    rotation_scale,
+                    translation: [x - a * x - c * y, y - b * x - d * y],
+                },
             });
         }
         Ok(())

@@ -145,29 +145,20 @@ impl Bridge {
         let (g, _) = r.geometry(bounds);
         self.links.clear();
         if let Some(page) = page {
+            let mut parts = Vec::new();
             for (href, page) in r.surfaces(page) {
                 let Some(chapter) = r.chapters.get(href) else {
                     continue;
                 };
+                let mut spoken = HashSet::new();
                 for item in &page.items {
-                    match item {
-                        PageItem::Text { y, height, .. } | PageItem::Image { y, height, .. }
-                            if *y + *height + g.margin_y <= 0. || *y >= g.height + g.margin_y =>
-                        {
-                            continue;
-                        }
-                        _ => {}
+                    let (mut x, mut y, mut width, mut height) = page.item_bounds(item);
+                    if y + height + g.margin_y <= 0. || y >= g.height + g.margin_y {
+                        continue;
                     }
-                    let (mut node, x, y, width, height) = match item {
+                    let mut node = match item {
                         PageItem::Rule { .. } => continue,
-                        PageItem::Image {
-                            block,
-                            x,
-                            y,
-                            width,
-                            height,
-                            ..
-                        } => {
+                        PageItem::Image { block, .. } => {
                             let mut node = Node::new(Role::Image);
                             if let Some(Block::Image { alt, .. }) = chapter.blocks.get(*block) {
                                 node.set_label(if alt.is_empty() {
@@ -176,16 +167,9 @@ impl Bridge {
                                     alt.as_str()
                                 });
                             }
-                            (node, *x, *y, *width, *height)
+                            node
                         }
-                        PageItem::Text {
-                            block,
-                            range,
-                            x,
-                            y,
-                            height,
-                            line,
-                        } => {
+                        PageItem::Text { block, range, .. } => {
                             let Block::Text { text, spans, kind } = &chapter.blocks[*block] else {
                                 continue;
                             };
@@ -200,7 +184,35 @@ impl Bridge {
                             if kind.heading > 0 {
                                 node.set_level(kind.heading as usize);
                             }
-                            node.set_label(&text[range.clone()]);
+                            let range = if let Some(formula) = kind.math.iter().find(|e| {
+                                e.range.contains(&range.start) && e.range.end >= range.end
+                            }) {
+                                if !spoken.insert((*block, formula.range.start)) {
+                                    continue;
+                                }
+                                node.set_label(formula.description(text));
+                                // A formula can contain many separately shaped tokens.
+                                for part in &page.items {
+                                    if let PageItem::Text {
+                                        block: b, range: r, ..
+                                    } = part
+                                        && b == block
+                                        && formula.range.contains(&r.start)
+                                    {
+                                        let (u, v, w, h) = page.item_bounds(part);
+                                        let right = (x + width).max(u + w);
+                                        let bottom = (y + height).max(v + h);
+                                        x = x.min(u);
+                                        y = y.min(v);
+                                        width = right - x;
+                                        height = bottom - y;
+                                    }
+                                }
+                                &formula.range
+                            } else {
+                                node.set_label(&text[range.clone()]);
+                                range
+                            };
                             for span in spans
                                 .iter()
                                 .filter(|s| s.range.start < range.end && s.range.end > range.start)
@@ -219,7 +231,7 @@ impl Bridge {
                                 node.push_child(id);
                                 tree.nodes.push((id, link));
                             }
-                            (node, *x, *y, f32::from(line.width), *height)
+                            node
                         }
                     };
                     let x = f32::from(bounds.left()) + g.margin_x + x;
@@ -234,13 +246,12 @@ impl Bridge {
                     children.push(id);
                     tree.nodes.push((id, node));
                 }
-                if href == r.selection_href()
-                    && let Some((a, b)) = r.selection
-                {
-                    tree.nodes[1]
-                        .1
-                        .set_description(selected_text(chapter, a, b));
+                if let Some((a, b)) = r.selected_range(href) {
+                    parts.push(selected_text(chapter, a, b));
                 }
+            }
+            if !parts.is_empty() {
+                tree.nodes[1].1.set_description(parts.join("\n\n"));
             }
         } else if let Some(error) = &r.error {
             tree.nodes[1].1.set_label(error.as_str());

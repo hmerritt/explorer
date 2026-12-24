@@ -67,7 +67,9 @@ impl Reader {
             index.saturating_add(steps.clamp(-10000, 10000)),
         ));
         self.sync_loading_feedback(cx);
-        self.clear_selection();
+        if !self.selecting {
+            self.clear_selection();
+        }
         cx.notify();
     }
 

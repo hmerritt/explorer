@@ -273,7 +273,8 @@ struct Reader {
     dragging_image: Option<Point<Pixels>>,
     fullscreen_timer: Option<Task<()>>,
     cursor_idle: bool,
-    last_drag_turn: Option<Instant>,
+    drag_edge: Option<(isize, Point<Pixels>)>,
+    drag_task: Option<Task<()>>,
     toolbar_height: f32,
     scrub: Option<u8>,
     flow: flow::Flow,
@@ -303,7 +304,7 @@ struct Reader {
     controls_revealed: bool,
     panel_trigger_bounds: Vec<Bounds<Pixels>>,
     history: Vec<Location>,
-    selection: Option<(ContentPoint, ContentPoint)>,
+    selection: Option<selection::Selection>,
     selecting: bool,
     mouse_down: Option<Point<Pixels>>,
     wheel: WheelPager,
@@ -422,7 +423,8 @@ impl Reader {
             dragging_image: None,
             fullscreen_timer: None,
             cursor_idle: false,
-            last_drag_turn: None,
+            drag_edge: None,
+            drag_task: None,
             toolbar_height: 0.,
             scrub: None,
             flow: flow::Flow::default(),
@@ -683,8 +685,8 @@ impl Reader {
 
     fn clear_selection(&mut self) {
         self.selection = None;
-        self.flow.selection_href = None;
-        self.last_drag_turn = None;
+        self.drag_edge = None;
+        self.drag_task = None;
         self.selecting = false;
         self.mouse_down = None;
     }
@@ -714,7 +716,9 @@ impl Reader {
         self.current_page = None;
         self.error = None;
         self.fragment = fragment;
-        self.clear_selection();
+        if !self.selecting {
+            self.clear_selection();
+        }
         self.sync_loading_feedback(cx);
         if self.empty_sections.contains(&href)
             && self.book.as_ref().is_some_and(|book| book.is_cover(&href))
@@ -1366,7 +1370,7 @@ impl Reader {
             }
             Control::Dismiss => self.dismiss(window, cx),
             Control::Copy => {
-                self.copy(cx);
+                self.use_selection(None, window, cx);
                 self.copy_menu = None;
                 cx.notify();
             }
@@ -1478,7 +1482,6 @@ impl Reader {
             if self.request.is_none() {
                 self.request = Some(PageRequest::Anchor(self.anchor));
             }
-            self.clear_selection();
         }
         if let Some(location) = self.resume_location.take() {
             if self
@@ -1668,6 +1671,9 @@ impl Reader {
             }
             self.scrolled &= self.flow.waiting;
             self.current_page = Some(page.clone());
+            if let Some((_, pos)) = self.drag_edge {
+                self.update_focus(pos);
+            }
             if changed {
                 self.reading_event(cx);
                 self.last_read = Instant::now();
@@ -1845,17 +1851,6 @@ impl Reader {
         }
     }
 
-    fn copy(&self, cx: &mut Context<Self>) {
-        if let (Some((a, b)), Some(chapter)) =
-            (self.selection, self.chapters.get(self.selection_href()))
-        {
-            let text = selected_text(chapter, a, b);
-            if !text.is_empty() {
-                cx.write_to_clipboard(ClipboardItem::new_string(text));
-            }
-        }
-    }
-
     fn change_font(&mut self, steps: i16, cx: &mut Context<Self>) {
         self.preferences.font_size =
             (self.preferences.font_size as i16 + steps).clamp(12, 36) as u8;
@@ -1950,6 +1945,7 @@ impl Reader {
                                 for item in &page.items {
                                     match item {
                                         PageItem::Rule {
+                                            math,
                                             x,
                                             y,
                                             width,
@@ -1960,18 +1956,25 @@ impl Reader {
                                                     origin + point(px(*x), px(*y)),
                                                     size(px(*width), px(*height)),
                                                 ),
-                                                rgb(if light { 0xaaaaaa } else { 0x666666 }),
+                                                if *math {
+                                                    reader.color()
+                                                } else {
+                                                    rgb(if light { 0xaaaaaa } else { 0x666666 })
+                                                        .into()
+                                                },
                                             ));
                                         }
                                         PageItem::Text {
                                             block,
                                             range,
                                             line,
+                                            radical,
                                             x,
                                             y,
                                             height,
                                         } => {
                                             let position = origin + point(px(*x), px(*y));
+                                            let transform = page.transforms.get(block);
                                             for &(a, b, color) in &marks {
                                                 let (a, b) = (a.min(b), a.max(b));
                                                 if *block >= a.block && *block <= b.block {
@@ -1990,6 +1993,13 @@ impl Reader {
                                                             line.x_for_index(start - range.start);
                                                         let right =
                                                             line.x_for_index(end - range.start);
+                                                        if let Some(t) = transform {
+                                                            t.highlight(
+                                                                position, left, right, *height,
+                                                                color, window,
+                                                            );
+                                                            continue;
+                                                        }
                                                         window.paint_quad(fill(
                                                             Bounds::new(
                                                                 position
@@ -2009,25 +2019,64 @@ impl Reader {
                                                     }
                                                 }
                                             }
-                                            let _ = line.paint(position, px(*height), window, cx);
+                                            if let Some(stroke) = radical {
+                                                super::math::paint_radical(
+                                                    window,
+                                                    position,
+                                                    line.width,
+                                                    *height,
+                                                    *stroke,
+                                                    reader.color(),
+                                                );
+                                            } else if let Some(t) = transform {
+                                                let spans = reader.chapters.get(href).and_then(
+                                                    |ch| match ch.blocks.get(*block)? {
+                                                        Block::Text { spans, .. } => Some(spans),
+                                                        _ => None,
+                                                    },
+                                                );
+                                                t.paint_line(
+                                                    position,
+                                                    line,
+                                                    *height,
+                                                    |i| {
+                                                        if spans.is_some_and(|spans| {
+                                                            let offset = range.start + i;
+                                                            spans
+                                                                .get(spans.partition_point(|s| {
+                                                                    s.range.end <= offset
+                                                                }))
+                                                                .is_some_and(|s| {
+                                                                    s.range.contains(&offset)
+                                                                        && s.style.link.is_some()
+                                                                })
+                                                        }) {
+                                                            reader.link_color()
+                                                        } else {
+                                                            reader.color()
+                                                        }
+                                                    },
+                                                    window,
+                                                );
+                                            } else {
+                                                let _ =
+                                                    line.paint(position, px(*height), window, cx);
+                                            }
                                         }
-                                        PageItem::Image {
-                                            asset,
-                                            x,
-                                            y,
-                                            width,
-                                            height,
-                                            block,
-                                        } => {
+                                        PageItem::Image { asset, block, .. } => {
+                                            let transform = page.transforms.get(block);
+                                            let (x, y, w, h) = page.item_bounds(item);
                                             let image_bounds = Bounds::new(
-                                                origin + point(px(*x), px(*y)),
-                                                size(px(*width), px(*height)),
+                                                origin + point(px(x), px(y)),
+                                                size(px(w), px(h)),
                                             );
                                             if let Some(asset) = asset {
                                                 let _ = window.paint_image(
                                                     image_bounds,
                                                     Default::default(),
-                                                    asset.image.clone(),
+                                                    transform
+                                                        .and_then(|t| t.image.clone())
+                                                        .unwrap_or_else(|| asset.image.clone()),
                                                     0,
                                                     false,
                                                 );
@@ -2142,7 +2191,12 @@ impl Reader {
                                         point(px(*x), px(*y)),
                                         size(px(*width), px(*height)),
                                     )
-                                    .contains(&pos)
+                                    .contains(
+                                        &page
+                                            .transforms
+                                            .get(block)
+                                            .map_or(pos, |t| t.local(pos, *x, *y)),
+                                    )
                                     && let Block::Image { source, .. } =
                                         reader.chapters.get(&href)?.blocks.get(*block)?
                                 {
@@ -2162,35 +2216,41 @@ impl Reader {
                             }
                         }
                         if let Some(point) = hit_point(page, pos) {
-                            let same = reader.selection_href() == href;
-                            reader.flow.selection_href = Some(href.clone());
-                            reader.selection = if event.modifiers.shift && same {
-                                Some((reader.selection.map_or(reader.anchor, |s| s.0), point))
-                            } else if event.click_count >= 3 {
-                                reader
-                                    .chapters
-                                    .get(&href)
-                                    .and_then(|chapter| chapter.blocks.get(point.block))
-                                    .and_then(|block| match block {
-                                        Block::Text { text, .. } => Some((
-                                            ContentPoint {
-                                                block: point.block,
-                                                offset: 0,
-                                            },
-                                            ContentPoint {
-                                                block: point.block,
-                                                offset: text.len(),
-                                            },
-                                        )),
-                                        _ => None,
-                                    })
-                            } else if event.click_count == 2 {
-                                reader
-                                    .chapters
-                                    .get(&href)
-                                    .and_then(|chapter| word_selection(chapter, point))
+                            let mut selection = reader.local_selection(&href, point, point);
+                            reader.selection = if event.modifiers.shift {
+                                selection.anchor = reader
+                                    .selection
+                                    .as_ref()
+                                    .map_or_else(|| reader.location(), |s| s.anchor.clone());
+                                Some(selection)
                             } else {
-                                Some((point, point))
+                                let range = if event.click_count >= 3 {
+                                    reader
+                                        .chapters
+                                        .get(&href)
+                                        .and_then(|chapter| chapter.blocks.get(point.block))
+                                        .and_then(|block| match block {
+                                            Block::Text { text, .. } => Some((
+                                                ContentPoint {
+                                                    block: point.block,
+                                                    offset: 0,
+                                                },
+                                                ContentPoint {
+                                                    block: point.block,
+                                                    offset: text.len(),
+                                                },
+                                            )),
+                                            _ => None,
+                                        })
+                                } else if event.click_count == 2 {
+                                    reader
+                                        .chapters
+                                        .get(&href)
+                                        .and_then(|chapter| word_selection(chapter, point))
+                                } else {
+                                    Some((point, point))
+                                };
+                                range.map(|(a, b)| reader.local_selection(&href, a, b))
                             };
                             reader.selecting = true;
                             reader.mouse_down = (event.click_count == 1 && !event.modifiers.shift)
@@ -2214,39 +2274,7 @@ impl Reader {
                             } else {
                                 0
                             };
-                            let can_turn = reader.layouts.get(&reader.href).is_some_and(|layout| {
-                                if direction > 0 {
-                                    reader.page_index + if reader.spread { 2 } else { 1 }
-                                        < layout.starts.len()
-                                } else {
-                                    reader.page_index > 0
-                                }
-                            });
-                            if direction != 0
-                                && reader.selection_href() == reader.href
-                                && can_turn
-                                && reader.request.is_none()
-                                && reader
-                                    .last_drag_turn
-                                    .is_none_or(|t| t.elapsed() > Duration::from_millis(400))
-                            {
-                                let selection = reader.selection;
-                                reader.turn(direction, cx);
-                                reader.selection = selection;
-                                reader.selecting = true;
-                                reader.last_drag_turn = Some(Instant::now());
-                                return;
-                            }
-                            if let Some(point) = reader
-                                .surface_at(event.position - origin)
-                                .filter(|(href, _)| *href == reader.selection_href())
-                                .and_then(|(_, page)| hit_point(page, event.position - origin))
-                            {
-                                if let Some((anchor, _)) = reader.selection {
-                                    reader.selection = Some((anchor, point));
-                                    cx.notify();
-                                }
-                            }
+                            reader.drag_selection(event.position - origin, direction, cx);
                         }
                     });
                 });
@@ -2260,6 +2288,8 @@ impl Reader {
                             return;
                         }
                         reader.selecting = false;
+                        reader.drag_task = None;
+                        reader.drag_edge = None;
                         let clicked = reader.mouse_down.take().is_some_and(|down| {
                             (f32::from(down.x - event.position.x)).abs() < 4.0
                                 && (f32::from(down.y - event.position.y)).abs() < 4.0
@@ -2299,7 +2329,7 @@ impl Reader {
                         && bounds.contains(&event.position)
                     {
                         entity.update(cx, |reader, cx| {
-                            if reader.selection.is_some_and(|(a, b)| a != b) {
+                            if reader.selection.as_ref().is_some_and(|s| !s.collapsed()) {
                                 reader.copy_menu = Some(event.position - bounds.origin);
                                 cx.notify();
                                 cx.stop_propagation();
@@ -2935,7 +2965,9 @@ impl Render for Reader {
             .on_action(cx.listener(|reader, _: &EpubBeginning, _, cx| reader.boundary(false, cx)))
             .on_action(cx.listener(|reader, _: &EpubEnd, _, cx| reader.boundary(true, cx)))
             .on_action(cx.listener(|reader, _: &EpubBack, _, cx| reader.back(cx)))
-            .on_action(cx.listener(|reader, _: &EpubCopy, _, cx| reader.copy(cx)))
+            .on_action(cx.listener(|reader, _: &EpubCopy, window, cx| {
+                reader.use_selection(None, window, cx)
+            }))
             .on_action(
                 cx.listener(|reader, _: &EpubDismiss, window, cx| reader.dismiss(window, cx)),
             )
