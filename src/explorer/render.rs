@@ -114,7 +114,7 @@ use crate::explorer::{
     sidebar::{
         SidebarDragIdentity, SidebarItem, SidebarItemKind, sidebar_hidden_item, sidebar_order_item,
     },
-    sidebar_group_view::{drive_capacity_text, used_capacity_fraction},
+    sidebar_group_view::{DriveCapacity, drive_capacity_text, used_capacity_fraction},
     sidebar_tree::{SidebarTreeKey, sidebar_item_can_expand, sidebar_tree_roots},
     text_hover_preview::{
         HoverPreviewKind, TEXT_HOVER_PREVIEW_LINE_HEIGHT, TEXT_HOVER_PREVIEW_PADDING,
@@ -166,7 +166,8 @@ const SIDEBAR_GROUP_DRIVE_ICON_SIZE: f32 = 48.0;
 const SIDEBAR_GROUP_DRIVE_DETAILS_GAP: f32 = 10.0;
 const SIDEBAR_GROUP_CAPACITY_BAR_WIDTH: f32 = 196.0;
 const SIDEBAR_GROUP_CAPACITY_BAR_HEIGHT: f32 = 10.0;
-const SIDEBAR_GROUP_CAPACITY_BLUE: u32 = 0x0078d7;
+const SIDEBAR_GROUP_CAPACITY_BLUE: u32 = 0x0078d4;
+const SIDEBAR_GROUP_CAPACITY_RED: u32 = 0xc42b1c;
 const SIDEBAR_GROUP_CAPACITY_GREY: u32 = 0xe5e5e5;
 const FILE_COLUMN_RESIZE_HIT_WIDTH: f32 = 6.0;
 const FILE_COLUMN_HEADER_HOVER_BG: u32 = 0xd9ebf9;
@@ -3893,7 +3894,7 @@ impl ExplorerView {
         ix: usize,
         entry: FileEntry,
         item: SidebarItem,
-        capacity: Option<crate::explorer::sidebar_group_view::DriveCapacity>,
+        capacity: Option<DriveCapacity>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let selected = self.entry_is_selected(ix);
@@ -3961,7 +3962,7 @@ impl ExplorerView {
                                         .top(px(0.0))
                                         .bottom(px(0.0))
                                         .w(px(used_width))
-                                        .bg(rgb(SIDEBAR_GROUP_CAPACITY_BLUE)),
+                                        .bg(rgb(drive_capacity_fill_color(capacity))),
                                 ),
                         )
                         .child(
@@ -5298,6 +5299,14 @@ fn sidebar_context_menu_is_active(
         context_menu.and_then(|menu| menu.source),
         Some(ContextMenuSource::SidebarItem { row_id: active_id }) if active_id == row_id
     )
+}
+
+fn drive_capacity_fill_color(capacity: DriveCapacity) -> u32 {
+    if u128::from(capacity.available_bytes) * 100 < u128::from(capacity.total_bytes) * 12 {
+        SIDEBAR_GROUP_CAPACITY_RED
+    } else {
+        SIDEBAR_GROUP_CAPACITY_BLUE
+    }
 }
 
 fn sidebar_row_background_color(is_current: bool, context_menu_active: bool) -> u32 {
@@ -9293,6 +9302,7 @@ mod tests {
         navigation::DirectoryOpenMode,
         selection::SelectionModifiers,
         sidebar::{SidebarDragIdentity, SidebarItem, SidebarItemKind, SidebarSections},
+        sidebar_group_view::DriveCapacity,
         test_support::{TempDir, selected_names, test_view_entity, test_view_entity_at_path},
         view::{ExplorerView, OperationNoticeKind, ViewModeSelection},
     };
@@ -9313,13 +9323,14 @@ mod tests {
         context_menu_action_width_for_text_width, context_menu_detail_width_for_text_widths,
         context_menu_text_width, context_menu_width, context_menu_width_for_natural_width,
         copied_directory_address, details_name_physical_text_width, details_name_width_policy,
-        directory_open_mode_for_entry_click, drop_indicator_target_width,
-        effective_sidebar_is_visible, effective_sidebar_layout_width, entry_row_hover_enabled,
-        file_entry_background_color, file_entry_tile_border_color, filename_text_width,
-        folder_status_summary, format_address_path, git_branch_tooltip, git_divergence_label,
-        git_divergence_tooltip, image_hover_preview_origin, image_hover_preview_render_size,
-        is_alt_entry_double_click, is_normal_entry_click, is_secondary_entry_double_click,
-        lines_of_code_tooltip, open_current_folder_context_menu_from_event, operation_notice_style,
+        directory_open_mode_for_entry_click, drive_capacity_fill_color,
+        drop_indicator_target_width, effective_sidebar_is_visible, effective_sidebar_layout_width,
+        entry_row_hover_enabled, file_entry_background_color, file_entry_tile_border_color,
+        filename_text_width, folder_status_summary, format_address_path, git_branch_tooltip,
+        git_divergence_label, git_divergence_tooltip, image_hover_preview_origin,
+        image_hover_preview_render_size, is_alt_entry_double_click, is_normal_entry_click,
+        is_secondary_entry_double_click, lines_of_code_tooltip,
+        open_current_folder_context_menu_from_event, operation_notice_style,
         recursive_result_path_tooltip, recursive_result_text_width, search_working_detail,
         selection_modifiers_for_click, sidebar_auto_hide_is_active, sidebar_context_menu_is_active,
         sidebar_context_menu_target, sidebar_group_is_expanded, sidebar_item_is_current,
@@ -9336,6 +9347,30 @@ mod tests {
             .iter()
             .map(|entry| entry.name.clone())
             .collect()
+    }
+
+    #[test]
+    fn drive_capacity_fill_turns_red_only_below_twelve_percent_free() {
+        let color = |available_bytes| {
+            drive_capacity_fill_color(DriveCapacity {
+                total_bytes: 10_000,
+                available_bytes,
+            })
+        };
+        assert_eq!(color(0), 0xc42b1c);
+        assert_eq!(color(1_199), 0xc42b1c);
+        assert_eq!(color(1_200), 0x0078d4);
+        assert_eq!(color(1_201), 0x0078d4);
+    }
+
+    #[test]
+    fn drive_capacity_fill_detects_one_byte_below_threshold_on_large_drives() {
+        let unit = u64::MAX / 100;
+        let capacity = DriveCapacity {
+            total_bytes: 100 * unit,
+            available_bytes: 12 * unit - 1,
+        };
+        assert_eq!(drive_capacity_fill_color(capacity), 0xc42b1c);
     }
 
     #[test]
