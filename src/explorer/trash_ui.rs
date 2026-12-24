@@ -1221,6 +1221,73 @@ mod tests {
         assert_eq!(view.address_text_for_path(&trash::root()), trash::ADDRESS);
     }
     #[gpui::test]
+    fn bin_sort_menu_preserves_the_properties_target(cx: &mut gpui::TestAppContext) {
+        cx.set_global(SettingsState::for_test(ExplorerSettings::default()));
+        let temp = TempDir::new();
+        let items = ["a", "b"].map(|name| {
+            let payload = temp.path().join(name);
+            std::fs::write(&payload, name).unwrap();
+            trash::fixture_entry(name, &payload, Some(temp.path().join(name).join(name)))
+        });
+        let _snapshot = trash::SnapshotFixture::new(items.to_vec());
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            let mut view = bin_view(Some(cx.focus_handle()));
+            view.entries = items.iter().map(trash::TrashEntry::file_entry).collect();
+            view.all_entries = view.entries.clone().into();
+            view.select_single_index(0);
+            view
+        });
+        cx.simulate_resize(size(px(1000.0), px(600.0)));
+        cx.run_until_parked();
+        let selected = cx.read_entity(&view, |view, _| view.selected_paths());
+        let click = |cx: &mut gpui::VisualTestContext, id| {
+            let position = cx.debug_bounds(id).unwrap().center();
+            cx.simulate_click(position, gpui::Modifiers::default());
+            cx.run_until_parked();
+        };
+        click(cx, "trash-header-original-location");
+        click(cx, "utility-sort");
+        assert!(cx.debug_bounds("utility-sort-field-mark").is_none());
+        assert!(cx.debug_bounds("utility-sort-direction-mark").is_some());
+        click(cx, "utility-sort-descending");
+        cx.read_entity(&view, |view, _| {
+            assert_eq!(view.entries[0].path, items[1].path());
+            assert_eq!(view.selected_paths(), selected);
+            assert!(view.header_file_sort().is_none());
+            assert_eq!(
+                view.active_sort_direction(),
+                Some(SortDirection::Descending)
+            );
+        });
+        click(cx, "utility-sort");
+        click(cx, "utility-sort-type");
+        cx.read_entity(&view, |view, app| {
+            assert_eq!(
+                view.header_file_sort(),
+                Some(FileSortSettings {
+                    column: FileSortColumn::Type,
+                    direction: SortDirection::Ascending,
+                })
+            );
+            assert_eq!(view.selected_paths(), selected);
+            assert_eq!(
+                app.global::<SettingsState>().value.view.sort,
+                FileSortSettings::default()
+            );
+        });
+        click(cx, "utility-properties");
+        let dialog = cx.read_entity(&view, |view, _| view.active_dialog_window.unwrap());
+        cx.read(|app| {
+            let dialog = dialog.downcast::<TrashDialog>().unwrap();
+            let DialogKind::Properties(target) = &dialog.read(app).unwrap().kind else {
+                panic!("expected Bin properties");
+            };
+            assert_eq!(target.len(), 1);
+            assert_eq!(target[0].path(), selected[0]);
+        });
+    }
+
+    #[gpui::test]
     fn bin_toolbar_order_view_menu_and_disabled_actions(cx: &mut gpui::TestAppContext) {
         cx.set_global(SettingsState::for_test(ExplorerSettings::default()));
         let (view, cx) = cx.add_window_view(|window, cx| {
@@ -1237,7 +1304,9 @@ mod tests {
                 "utility-new",
                 "utility-bin-cut",
                 "utility-bin-delete",
+                "utility-sort",
                 "utility-view",
+                "utility-properties",
                 "utility-bin-restore",
                 "utility-bin-restore-to",
                 "utility-bin-empty",
@@ -1304,6 +1373,7 @@ mod tests {
         for id in [
             "utility-bin-cut",
             "utility-bin-delete",
+            "utility-properties",
             "utility-bin-restore",
             "utility-bin-restore-to",
         ] {

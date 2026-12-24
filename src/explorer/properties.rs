@@ -743,6 +743,13 @@ pub(super) struct PropertiesDialog {
 }
 
 impl ExplorerView {
+    pub(super) fn can_open_properties(&self) -> bool {
+        !self.selection.selected_indices.is_empty()
+            || (!self.is_sidebar_group_view()
+                && !self.is_trash_view()
+                && !super::archive_fs::is_archive_path(&self.path))
+    }
+
     pub(super) fn open_selected_properties(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.commit_active_rename_before_interaction(window, cx) {
             return;
@@ -10976,6 +10983,48 @@ mod tests {
         let view = ExplorerView::new(path.clone());
 
         assert_eq!(view.selected_or_current_property_paths(), vec![path]);
+    }
+
+    #[gpui::test]
+    fn toolbar_properties_uses_the_current_folder_or_full_selection(cx: &mut gpui::TestAppContext) {
+        cx.set_global(FileChecksumCache::new());
+        let (temp, view, cx) =
+            crate::explorer::test_support::test_view_entity(cx, &["a.txt", "b.txt"]);
+        cx.simulate_resize(gpui::size(px(1000.0), px(600.0)));
+        let folder = temp.path().to_owned();
+        let a = folder.join("a.txt");
+        let b = folder.join("b.txt");
+        for selection in [vec![], vec![a.clone()], vec![a, b], vec![]] {
+            cx.update(|_, app| {
+                view.update(app, |view, cx| {
+                    view.restore_selection_from_paths(&selection);
+                    cx.notify();
+                })
+            });
+            cx.run_until_parked();
+            click_visual_selector(cx, "utility-properties");
+            cx.run_until_parked();
+            let dialogs: Vec<_> = cx
+                .windows()
+                .iter()
+                .filter_map(|w| w.downcast::<PropertiesDialog>())
+                .collect();
+            assert_eq!(dialogs.len(), 1);
+            dialogs[0]
+                .update(cx, |dialog, window, _| {
+                    if selection.is_empty() {
+                        assert_eq!(dialog.target.paths, [folder.clone()]);
+                    } else {
+                        assert_eq!(dialog.target.paths, selection);
+                    }
+                    window.remove_window();
+                })
+                .unwrap();
+            cx.run_until_parked();
+            cx.read_entity(&view, |view, _| {
+                assert_eq!(view.selected_paths(), selection)
+            });
+        }
     }
 
     #[test]

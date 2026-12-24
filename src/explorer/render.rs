@@ -81,7 +81,7 @@ use crate::explorer::{
         EJECT_ICON, EXTRACT_ICON, FAVORITE_PIN_REMOVE_ICON, FTP_CONNECT_ICON, GIT_BRANCH_ICON,
         GIT_ICON, HAMBURGER_ICON, LARGE_ICONS_ICON, MOUNT_DISC_ICON, NEW_ITEM_ICON, NEW_TAB_ICON,
         NavIcon, OPEN_WITH_ICON, PASTE_ICON, PROPERTIES_ICON, RENAME_ICON, RUN_ELEVATED_ICON,
-        SETTINGS_ICON, SHORTCUT_ICON, SORT_CHEVRON_DOWN_ICON, SORT_CHEVRON_UP_ICON,
+        SETTINGS_ICON, SHORTCUT_ICON, SORT_CHEVRON_DOWN_ICON, SORT_CHEVRON_UP_ICON, SORT_ICON,
         directory_kind_icon, directory_kind_icon_sized, directory_shortcut_icon,
         directory_shortcut_icon_sized, drive_disc_icon_for_path, drive_disc_icon_sized_for_path,
         drive_icon, drive_windows_icon, drive_wsl_icon_for_path, drive_wsl_icon_sized_for_path,
@@ -323,17 +323,6 @@ impl Render for SidebarItemDragPreview {
             )
     }
 }
-const UTILITY_SEPARATOR_WIDTH: f32 = 1.0;
-const UTILITY_NEW_BUTTON_WIDTH: f32 = 71.0;
-const UTILITY_CONNECT_BUTTON_WIDTH: f32 = 100.0;
-const UTILITY_NEW_MENU_LEFT: f32 = UTILITY_BAR_HORIZONTAL_PADDING;
-const UTILITY_VIEW_MENU_LEFT: f32 = UTILITY_BAR_HORIZONTAL_PADDING
-    + UTILITY_NEW_BUTTON_WIDTH
-    + (UTILITY_SEPARATOR_WIDTH * 2.0)
-    + (UTILITY_ICON_BUTTON_SIZE * 5.0)
-    + (UTILITY_BAR_ITEM_GAP * 8.0);
-const UTILITY_SIDEBAR_TOGGLE_MENU_OFFSET: f32 =
-    UTILITY_ICON_BUTTON_SIZE + UTILITY_SEPARATOR_WIDTH + (UTILITY_BAR_ITEM_GAP * 2.0);
 const UTILITY_ICON_CHEVRON_DOWN: &str = "\u{E70D}";
 const UTILITY_ICON_CHECK: &str = "\u{E73E}";
 const UTILITY_TEXT_BUTTON_ICON_SIZE: f32 = 16.0;
@@ -818,7 +807,7 @@ impl ExplorerView {
                         ))
                         .child(utility_separator())
                     })
-                    .child(self.render_new_utility_button(menu_bounds, cx))
+                    .child(self.render_utility_menu_button(UtilityMenu::New, menu_bounds, cx))
                     .child(utility_separator())
                     .child(utility_icon_button(
                         "utility-bin-cut",
@@ -847,7 +836,10 @@ impl ExplorerView {
                         }),
                     ))
                     .child(utility_separator())
-                    .child(self.render_view_utility_button(true, menu_bounds, cx))
+                    .child(self.render_utility_menu_button(UtilityMenu::Sort, menu_bounds, cx))
+                    .child(self.render_utility_menu_button(UtilityMenu::View, menu_bounds, cx))
+                    .child(utility_separator())
+                    .child(self.render_properties_utility_button(cx))
                     .child(utility_separator())
                     .child(bin_action_button(
                         "utility-bin-restore",
@@ -875,26 +867,28 @@ impl ExplorerView {
             )
     }
 
-    fn render_new_utility_button(
+    fn render_utility_menu_button(
         &self,
+        menu: UtilityMenu,
         menu_bounds: Option<&Rc<UtilityMenuBounds>>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let (id, icon, label) = match menu {
+            UtilityMenu::New => ("utility-new", NEW_ITEM_ICON.clone(), "New"),
+            UtilityMenu::Sort => ("utility-sort", SORT_ICON.clone(), "Sort"),
+            UtilityMenu::View => ("utility-view", DETAILS_ICON.clone(), "View"),
+        };
         utility_text_button(
-            "utility-new",
-            Some(utility_new_icon().into_any_element()),
-            "New",
-            self.open_utility_menu == Some(UtilityMenu::New),
-            true,
+            id,
+            Some(utility_menu_image_icon(icon)),
+            label,
+            self.open_utility_menu == Some(menu),
+            menu == UtilityMenu::New || !self.is_sidebar_group_view(),
             menu_bounds,
-            cx.listener(|this, _: &ClickEvent, _, cx| {
+            cx.listener(move |this, _: &ClickEvent, _, cx| {
                 this.close_context_menu();
                 this.cancel_pending_click_rename();
-                this.open_utility_menu = if this.open_utility_menu == Some(UtilityMenu::New) {
-                    None
-                } else {
-                    Some(UtilityMenu::New)
-                };
+                this.open_utility_menu = (this.open_utility_menu != Some(menu)).then_some(menu);
                 cx.stop_propagation();
                 cx.notify();
             }),
@@ -942,29 +936,18 @@ impl ExplorerView {
         cx.notify();
     }
 
-    fn render_view_utility_button(
-        &self,
-        enabled: bool,
-        menu_bounds: Option<&Rc<UtilityMenuBounds>>,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        utility_text_button(
-            "utility-view",
-            Some(utility_view_icon().into_any_element()),
-            "View",
-            self.open_utility_menu == Some(UtilityMenu::View),
-            enabled,
-            menu_bounds,
-            cx.listener(|this, _: &ClickEvent, _, cx| {
+    fn render_properties_utility_button(&self, cx: &mut Context<Self>) -> AnyElement {
+        utility_icon_button(
+            "utility-properties",
+            PROPERTIES_ICON.clone(),
+            "Properties",
+            self.can_open_properties(),
+            cx.listener(|this, _: &ClickEvent, window, cx| {
                 this.close_context_menu();
                 this.cancel_pending_click_rename();
-                this.open_utility_menu = if this.open_utility_menu == Some(UtilityMenu::View) {
-                    None
-                } else {
-                    Some(UtilityMenu::View)
-                };
+                this.open_utility_menu = None;
+                this.handle_open_properties(&super::OpenProperties, window, cx);
                 cx.stop_propagation();
-                cx.notify();
             }),
         )
     }
@@ -975,23 +958,25 @@ impl ExplorerView {
         sidebar_visible: bool,
         menu_bounds: Option<&Rc<UtilityMenuBounds>>,
         cx: &mut Context<Self>,
-    ) -> Div {
+    ) -> AnyElement {
         let dismissal =
             menu_bounds.map(|bounds| self.render_utility_menu_dismissal(bounds.clone(), cx));
         if self.is_trash_view() {
             return self
                 .render_bin_utility_bar(sidebar_auto_hide_active, sidebar_visible, menu_bounds, cx)
-                .children(dismissal);
+                .children(dismissal)
+                .into_any_element();
         }
         let has_selection = !self.selection.selected_indices.is_empty();
         let can_rename = self.can_start_selected_rename();
         let can_extract = self.selected_archive_paths().is_some();
         let can_mount = self.selected_mountable_image_path().is_some();
-        let read_only_group = self.is_sidebar_group_view();
         let can_mutate_location = self.can_mutate_current_location();
         let can_paste = can_mutate_location && super::clipboard::clipboard_can_paste(cx);
 
         div()
+            .id("utility-bar-actions")
+            .overflow_x_scroll()
             .flex()
             .flex_row()
             .items_center()
@@ -1026,7 +1011,7 @@ impl ExplorerView {
                 ))
                 .child(utility_separator())
             })
-            .child(self.render_new_utility_button(menu_bounds, cx))
+            .child(self.render_utility_menu_button(UtilityMenu::New, menu_bounds, cx))
             .when(self.show_toolbar_connect(), |this| {
                 this.child(
                     utility_separator().debug_selector(|| "utility-new-connect-separator".into()),
@@ -1125,7 +1110,10 @@ impl ExplorerView {
                 }),
             ))
             .child(utility_separator())
-            .child(self.render_view_utility_button(!read_only_group, menu_bounds, cx))
+            .child(self.render_utility_menu_button(UtilityMenu::Sort, menu_bounds, cx))
+            .child(self.render_utility_menu_button(UtilityMenu::View, menu_bounds, cx))
+            .child(utility_separator())
+            .child(self.render_properties_utility_button(cx))
             .when(can_extract, |this| {
                 this.child(utility_separator()).child(utility_action_button(
                     "utility-extract",
@@ -1168,6 +1156,7 @@ impl ExplorerView {
                     }),
                 ))
             })
+            .into_any_element()
     }
 
     pub(super) fn render_shared_chrome(
@@ -1192,8 +1181,7 @@ impl ExplorerView {
             .map(|_| Rc::new(UtilityMenuBounds::default()));
         let mut overlays = Vec::new();
         if let Some(bounds) = &menu_bounds
-            && let Some(menu) =
-                self.render_utility_menu_overlay(sidebar_auto_hide_active, bounds.clone(), cx)
+            && let Some(menu) = self.render_utility_menu_overlay(bounds.clone(), cx)
         {
             overlays.push(menu);
         }
@@ -1211,14 +1199,12 @@ impl ExplorerView {
 
         ExplorerSharedChrome {
             navbar: self.render_navbar(window, cx).into_any_element(),
-            utility_bar: self
-                .render_utility_bar(
-                    sidebar_auto_hide_active,
-                    sidebar_visible,
-                    menu_bounds.as_ref(),
-                    cx,
-                )
-                .into_any_element(),
+            utility_bar: self.render_utility_bar(
+                sidebar_auto_hide_active,
+                sidebar_visible,
+                menu_bounds.as_ref(),
+                cx,
+            ),
             sidebar: sidebar_visible.then(|| self.render_sidebar(cx)),
             status_bar: self.render_status_bar(cx),
             overlays,
@@ -1264,26 +1250,76 @@ impl ExplorerView {
         .into_any_element()
     }
 
+    fn render_sort_menu(&self, cx: &mut Context<Self>) -> Div {
+        let active_column = self.header_file_sort().map(|sort| sort.column);
+        let active_direction = self.active_sort_direction();
+        let mut menu = utility_dropdown();
+        for (id, label, column) in [
+            ("utility-sort-name", "Name", FileSortColumn::Name),
+            (
+                "utility-sort-date-modified",
+                "Date modified",
+                FileSortColumn::DateModified,
+            ),
+            ("utility-sort-type", "Type", FileSortColumn::Type),
+            ("utility-sort-size", "Size", FileSortColumn::Size),
+        ] {
+            menu = menu.child(utility_menu_row(
+                id,
+                utility_menu_checkmark("utility-sort-field", active_column == Some(column)),
+                label,
+                cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.open_utility_menu = None;
+                    if this.commit_active_rename_before_interaction(window, cx) {
+                        let sort = this.sort_header(column, Some(cx));
+                        this.persist_view_sort(sort, cx);
+                    }
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            ));
+        }
+        menu = menu.child(utility_menu_separator());
+        for (id, label, direction) in [
+            (
+                "utility-sort-ascending",
+                "Ascending",
+                SortDirection::Ascending,
+            ),
+            (
+                "utility-sort-descending",
+                "Descending",
+                SortDirection::Descending,
+            ),
+        ] {
+            let icon = utility_menu_checkmark(
+                "utility-sort-direction",
+                active_direction == Some(direction),
+            );
+            menu = menu.child(utility_menu_row_base(
+                id,
+                icon,
+                label,
+                active_direction.is_some(),
+                cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.open_utility_menu = None;
+                    if this.commit_active_rename_before_interaction(window, cx) {
+                        this.set_sort_direction(direction, cx);
+                    }
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            ));
+        }
+        menu
+    }
+
     fn render_utility_menu_overlay(
         &self,
-        sidebar_auto_hide_active: bool,
         bounds: Rc<UtilityMenuBounds>,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let menu = self.open_utility_menu?;
-        let left = utility_menu_left(
-            menu,
-            sidebar_auto_hide_active,
-            self.is_trash_view(),
-            self.show_toolbar_connect(),
-        );
-        let host_offset = if self.shared_chrome_hosted {
-            TITLEBAR_HEIGHT
-        } else {
-            0.0
-        };
-        let top = host_offset + NAVBAR_HEIGHT + UTILITY_BAR_HEIGHT - 2.0;
-
         let menu = match menu {
             UtilityMenu::New => utility_dropdown()
                 .when(self.can_mutate_current_location(), |menu| {
@@ -1338,6 +1374,7 @@ impl ExplorerView {
                         this.open_utility_connect_dialog(false, cx);
                     }),
                 )),
+            UtilityMenu::Sort => self.render_sort_menu(cx),
             UtilityMenu::View => utility_dropdown()
                 .child(utility_menu_row(
                     "utility-large-icons",
@@ -1450,26 +1487,36 @@ impl ExplorerView {
                 )),
         };
 
-        Some(
-            deferred(
-                div()
-                    .absolute()
-                    .left(px(0.0))
-                    .top(px(0.0))
-                    .size_full()
-                    .overflow_hidden()
-                    .on_children_prepainted(move |children, window, _| {
-                        bounds.popup.set(
-                            children
-                                .first()
-                                .map(|child| child.intersect(&window.content_mask().bounds))
-                                .filter(|child| !child.is_empty()),
-                        );
-                    })
-                    .child(menu.absolute().left(px(left)).top(px(top))),
-            )
-            .into_any_element(),
-        )
+        // The deferred pass runs after the toolbar has measured its buttons,
+        // including any scroll offset and platform-specific text widths.
+        let overlay = canvas(
+            move |_, window, cx| {
+                let trigger = bounds.trigger.get()?;
+                let mut menu = menu.into_any_element();
+                let size = menu.layout_as_root(
+                    gpui::size(
+                        gpui::AvailableSpace::MaxContent,
+                        gpui::AvailableSpace::MaxContent,
+                    ),
+                    window,
+                    cx,
+                );
+                let left = trigger
+                    .left()
+                    .min(window.viewport_size().width - size.width)
+                    .max(px(0.0));
+                let origin = gpui::point(left, trigger.bottom() + px(4.0));
+                bounds.popup.set(Some(Bounds::new(origin, size)));
+                menu.prepaint_at(origin, window, cx);
+                Some(menu)
+            },
+            |_, menu, window, cx| {
+                if let Some(mut menu) = menu {
+                    menu.paint(window, cx);
+                }
+            },
+        );
+        Some(deferred(overlay.absolute().size_full()).into_any_element())
     }
 
     fn render_context_menu_overlay(
@@ -4218,7 +4265,7 @@ impl ExplorerView {
             .when(notice == IndexNotice::Incomplete, |menu| {
                 menu.child(utility_menu_row(
                     "index-refresh",
-                    Some(utility_menu_glyph_icon(NavIcon::Refresh.glyph())),
+                    Some(utility_menu_glyph_icon(NavIcon::Refresh.glyph()).into_any_element()),
                     "Refresh index",
                     cx.listener(|view, _: &ClickEvent, _, cx| {
                         view.search.index_menu_open = false;
@@ -4230,7 +4277,7 @@ impl ExplorerView {
             })
             .child(utility_menu_row(
                 "search-live",
-                Some(utility_menu_glyph_icon("\u{E721}")),
+                Some(utility_menu_glyph_icon("\u{E721}").into_any_element()),
                 "Search live",
                 cx.listener(|view, _: &ClickEvent, _, cx| {
                     cx.stop_propagation();
@@ -5044,9 +5091,7 @@ impl Render for ExplorerView {
             )
             .when(!self.shared_chrome_hosted, |this| {
                 this.when_some(
-                    menu_bounds.and_then(|bounds| {
-                        self.render_utility_menu_overlay(sidebar_auto_hide_active, bounds, cx)
-                    }),
+                    menu_bounds.and_then(|bounds| self.render_utility_menu_overlay(bounds, cx)),
                     |this, menu| this.child(menu),
                 )
                 .when_some(
@@ -6366,6 +6411,7 @@ fn utility_text_button_base(
         .justify_center()
         .px(px(8.0))
         .h(px(UTILITY_BUTTON_HEIGHT))
+        .flex_shrink_0()
         .gap(px(6.0))
         .rounded(px(4.0))
         .cursor_default()
@@ -6399,49 +6445,6 @@ fn utility_text_button_base(
         })
 }
 
-fn utility_menu_left(
-    menu: UtilityMenu,
-    sidebar_toggle_visible: bool,
-    bin: bool,
-    show_connect: bool,
-) -> f32 {
-    let left = match menu {
-        UtilityMenu::New => UTILITY_NEW_MENU_LEFT,
-        UtilityMenu::View if bin => {
-            UTILITY_BAR_HORIZONTAL_PADDING
-                + UTILITY_NEW_BUTTON_WIDTH
-                + UTILITY_ICON_BUTTON_SIZE * 2.0
-                + UTILITY_SEPARATOR_WIDTH * 2.0
-                + UTILITY_BAR_ITEM_GAP * 5.0
-        }
-        UtilityMenu::View if show_connect => {
-            UTILITY_VIEW_MENU_LEFT
-                + UTILITY_CONNECT_BUTTON_WIDTH
-                + UTILITY_SEPARATOR_WIDTH
-                + UTILITY_BAR_ITEM_GAP * 2.0
-        }
-        UtilityMenu::View => UTILITY_VIEW_MENU_LEFT,
-    };
-
-    if sidebar_toggle_visible {
-        left + UTILITY_SIDEBAR_TOGGLE_MENU_OFFSET
-    } else {
-        left
-    }
-}
-
-fn utility_new_icon() -> gpui::Img {
-    gpui::img(NEW_ITEM_ICON.clone())
-        .w(px(UTILITY_TEXT_BUTTON_ICON_SIZE))
-        .h(px(UTILITY_TEXT_BUTTON_ICON_SIZE))
-}
-
-fn utility_view_icon() -> gpui::Img {
-    gpui::img(DETAILS_ICON.clone())
-        .w(px(UTILITY_TEXT_BUTTON_ICON_SIZE))
-        .h(px(UTILITY_TEXT_BUTTON_ICON_SIZE))
-}
-
 fn utility_icon_button(
     id: &'static str,
     icon: Arc<Image>,
@@ -6457,6 +6460,7 @@ fn utility_icon_button(
         .justify_center()
         .w(px(UTILITY_ICON_BUTTON_SIZE))
         .h(px(UTILITY_ICON_BUTTON_SIZE))
+        .flex_shrink_0()
         .rounded(px(4.0))
         .cursor_default()
         .when(enabled, |this| {
@@ -7199,6 +7203,16 @@ fn utility_menu_row(
     label: &'static str,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
+    utility_menu_row_base(id, icon, label, true, on_click)
+}
+
+fn utility_menu_row_base(
+    id: &'static str,
+    icon: Option<AnyElement>,
+    label: &'static str,
+    enabled: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
     div()
         .id(id)
         .debug_selector(move || id.to_owned())
@@ -7211,9 +7225,12 @@ fn utility_menu_row(
         .gap(px(8.0))
         .rounded(px(4.0))
         .cursor_default()
-        .hover(|style| style.bg(rgb(0xe5f3ff)))
-        .active(|style| style.opacity(NAV_BUTTON_ACTIVE_OPACITY))
-        .on_click(on_click)
+        .when(enabled, |row| {
+            row.hover(|style| style.bg(rgb(0xe5f3ff)))
+                .active(|style| style.opacity(NAV_BUTTON_ACTIVE_OPACITY))
+                .on_click(on_click)
+        })
+        .when(!enabled, |row| row.opacity(0.4))
         .child(utility_menu_icon_slot(icon))
         .child(
             div()
@@ -7284,20 +7301,15 @@ fn utility_checkbox_row(
     label: &'static str,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
-    utility_menu_row(
-        id,
-        Some(if checked {
-            utility_menu_glyph_icon(UTILITY_ICON_CHECK)
-        } else {
-            div()
-                .w(px(16.0))
-                .h(px(16.0))
-                .rounded(px(2.0))
-                .into_any_element()
-        }),
-        label,
-        on_click,
-    )
+    utility_menu_row(id, utility_menu_checkmark(id, checked), label, on_click)
+}
+
+fn utility_menu_checkmark(id: &'static str, checked: bool) -> Option<AnyElement> {
+    checked.then(|| {
+        utility_menu_glyph_icon(UTILITY_ICON_CHECK)
+            .debug_selector(move || format!("{id}-mark"))
+            .into_any_element()
+    })
 }
 
 fn utility_menu_icon_slot(icon: Option<AnyElement>) -> Div {
@@ -7311,7 +7323,7 @@ fn utility_menu_icon_slot(icon: Option<AnyElement>) -> Div {
         .when_some(icon, |this, icon| this.child(icon))
 }
 
-fn utility_menu_glyph_icon(icon: &'static str) -> AnyElement {
+fn utility_menu_glyph_icon(icon: &'static str) -> Div {
     div()
         .flex()
         .items_center()
@@ -7322,7 +7334,6 @@ fn utility_menu_glyph_icon(icon: &'static str) -> AnyElement {
         .text_size(px(13.0))
         .text_color(rgb(0x1f1f1f))
         .child(icon)
-        .into_any_element()
 }
 
 fn nav_button(
@@ -12859,6 +12870,26 @@ mod tests {
     }
 
     #[gpui::test]
+    fn narrow_toolbar_scrolls_to_properties_and_keeps_sort_aligned(cx: &mut gpui::TestAppContext) {
+        let (_temp, _, cx) = test_view_entity(cx, &[]);
+        let width = gpui::px(400.0);
+        cx.simulate_resize(gpui::size(width, gpui::px(600.0)));
+        let position = run_until_debug_bounds(cx, "utility-new").center();
+        cx.simulate_mouse_move(position, None, Modifiers::default());
+        cx.simulate_event(gpui::ScrollWheelEvent {
+            position,
+            delta: gpui::ScrollDelta::Pixels(gpui::point(-width, gpui::px(0.0))),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("utility-properties").unwrap().right() <= width);
+        click_toolbar_item(cx, "utility-sort");
+        let sort = cx.debug_bounds("utility-sort").unwrap();
+        let popup = cx.debug_bounds("utility-menu").unwrap();
+        assert_eq!(popup.left(), sort.left().min(width - popup.size.width));
+    }
+
+    #[gpui::test]
     fn toolbar_menus_align_with_and_without_standalone_connect(cx: &mut gpui::TestAppContext) {
         let temp = TempDir::new();
         for connect_visible in [false, true] {
@@ -12907,15 +12938,29 @@ mod tests {
                     assert_eq!(new.left(), gpui::px(UTILITY_BAR_HORIZONTAL_PADDING));
                 }
 
+                let sort = cx.debug_bounds("utility-sort").expect("Sort bounds");
                 let view_button = cx.debug_bounds("utility-view").expect("View bounds");
+                let properties = cx
+                    .debug_bounds("utility-properties")
+                    .expect("Properties bounds");
+                let gap = gpui::px(super::UTILITY_BAR_ITEM_GAP);
+                assert_eq!(view_button.left() - sort.right(), gap);
+                assert_eq!(
+                    properties.left() - view_button.right(),
+                    gap * 2.0 + gpui::px(1.0)
+                );
                 for (button, menu_row) in [
                     (new, "utility-new-connect"),
+                    (sort, "utility-sort-name"),
                     (view_button, "utility-large-icons"),
                 ] {
                     cx.simulate_click(button.center(), Modifiers::default());
                     cx.run_until_parked();
                     let row = cx.debug_bounds(menu_row).expect("Menu row bounds");
-                    assert!((row.left() - button.left()).abs() <= gpui::px(16.0));
+                    let left = button
+                        .left()
+                        .min(gpui::px(width - super::UTILITY_MENU_WIDTH));
+                    assert_eq!(row.left(), left + gpui::px(5.0));
                     cx.simulate_click(
                         gpui::point(gpui::px(width - 20.0), gpui::px(500.0)),
                         Modifiers::default(),
@@ -13149,6 +13194,132 @@ mod tests {
                 .widths[&crate::settings::FileColumnKind::Type]),
             default_width
         );
+    }
+
+    #[gpui::test]
+    fn sort_menu_tracks_headers_and_preserves_selection(cx: &mut gpui::TestAppContext) {
+        let (_temp, view, cx) =
+            test_view_entity_with_mode(cx, &["a.txt", "b.txt", "c.txt"], FileViewMode::Details);
+        cx.simulate_resize(gpui::size(gpui::px(1000.0), gpui::px(600.0)));
+        cx.update(|_, app| view.update(app, |view, _| view.select_single_index(0)));
+        click_toolbar_item(cx, "explorer-header-size");
+        click_toolbar_item(cx, "explorer-header-size");
+        click_toolbar_item(cx, "utility-sort");
+        let rows = [
+            "utility-sort-name",
+            "utility-sort-date-modified",
+            "utility-sort-type",
+            "utility-sort-size",
+            "utility-sort-ascending",
+            "utility-sort-descending",
+        ]
+        .map(|id| cx.debug_bounds(id).unwrap());
+        for (index, pair) in rows.windows(2).enumerate() {
+            let gap = pair[1].top() - pair[0].bottom();
+            assert_eq!(gap, gpui::px(if index == 3 { 9.0 } else { 0.0 }));
+        }
+        for (row, marker) in [
+            (rows[3], "utility-sort-field-mark"),
+            (rows[5], "utility-sort-direction-mark"),
+        ] {
+            let tick = cx.debug_bounds(marker).unwrap();
+            assert_eq!(tick.size, gpui::size(gpui::px(16.0), gpui::px(16.0)));
+            assert!(row.contains(&tick.center()));
+        }
+
+        for (row, direction, names) in [
+            (
+                "utility-sort-name",
+                SortDirection::Ascending,
+                ["a.txt", "b.txt", "c.txt"],
+            ),
+            (
+                "utility-sort-name",
+                SortDirection::Descending,
+                ["c.txt", "b.txt", "a.txt"],
+            ),
+            (
+                "utility-sort-descending",
+                SortDirection::Descending,
+                ["c.txt", "b.txt", "a.txt"],
+            ),
+            (
+                "utility-sort-ascending",
+                SortDirection::Ascending,
+                ["a.txt", "b.txt", "c.txt"],
+            ),
+        ] {
+            click_toolbar_item(cx, row);
+            assert!(
+                cx.debug_bounds("explorer-header-name-sort-chevron")
+                    .is_some()
+            );
+            cx.read_entity(&view, |view, app| {
+                assert!(view.open_utility_menu.is_none());
+                let sort = FileSortSettings {
+                    column: FileSortColumn::Name,
+                    direction,
+                };
+                assert_eq!(view.header_file_sort(), Some(sort));
+                assert_eq!(app.global::<SettingsState>().value.view.sort, sort);
+                assert_eq!(entry_names(view), names);
+                assert_eq!(selected_names(view), ["a.txt"]);
+            });
+            click_toolbar_item(cx, "utility-sort");
+            let direction_row = if direction == SortDirection::Ascending {
+                rows[4]
+            } else {
+                rows[5]
+            };
+            assert!(
+                rows[0].contains(&cx.debug_bounds("utility-sort-field-mark").unwrap().center())
+            );
+            assert!(
+                direction_row.contains(
+                    &cx.debug_bounds("utility-sort-direction-mark")
+                        .unwrap()
+                        .center()
+                )
+            );
+        }
+    }
+
+    fn click_toolbar_item(cx: &mut gpui::VisualTestContext, selector: &'static str) {
+        let bounds = run_until_debug_bounds(cx, selector);
+        cx.simulate_click(bounds.center(), Modifiers::default());
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn sort_menu_waits_for_a_field_in_recursive_results(cx: &mut gpui::TestAppContext) {
+        let (_temp, _, view, cx) =
+            recursive_result_test_view(cx, SearchMode::Compact, FileViewMode::LargeIcons);
+        cx.simulate_resize(gpui::size(gpui::px(1000.0), gpui::px(600.0)));
+        let folder_sort = cx.read_entity(&view, |view, _| view.file_sort);
+        click_toolbar_item(cx, "utility-sort");
+        assert!(cx.debug_bounds("utility-sort-field-mark").is_none());
+        assert!(cx.debug_bounds("utility-sort-direction-mark").is_none());
+        click_toolbar_item(cx, "utility-sort-descending");
+        cx.read_entity(&view, |view, _| {
+            assert!(view.open_utility_menu.is_some());
+            assert_eq!(view.header_file_sort(), None);
+        });
+        click_toolbar_item(cx, "utility-sort-date-modified");
+        click_toolbar_item(cx, "utility-sort");
+        let date = cx.debug_bounds("utility-sort-date-modified").unwrap();
+        assert!(date.contains(&cx.debug_bounds("utility-sort-field-mark").unwrap().center()));
+        click_toolbar_item(cx, "utility-sort-descending");
+        cx.read_entity(&view, |view, app| {
+            assert_eq!(
+                view.header_file_sort(),
+                Some(FileSortSettings {
+                    column: FileSortColumn::DateModified,
+                    direction: SortDirection::Descending,
+                })
+            );
+            assert_eq!(view.file_sort, folder_sort);
+            assert_eq!(app.global::<SettingsState>().value.view.sort, folder_sort);
+        });
     }
 
     #[gpui::test]

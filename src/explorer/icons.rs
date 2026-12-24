@@ -192,6 +192,7 @@ svg_icon!(RENAME_ICON, "utility", "rename.svg");
 svg_icon!(RUN_ELEVATED_ICON, "utility", "run_elevated.svg");
 svg_icon!(SETTINGS_ICON, "utility", "settings.svg");
 svg_icon!(SHORTCUT_ICON, "utility", "shortcut.svg");
+svg_icon!(SORT_ICON, "utility", "sort.svg");
 png_icon!(WSL_ALPINE_ICON, "wsl", "alpine.png");
 png_icon!(WSL_DEBIAN_ICON, "wsl", "debian.png");
 png_icon!(WSL_GENERIC_ICON, "wsl", "generic.png");

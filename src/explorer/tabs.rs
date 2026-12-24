@@ -9037,6 +9037,7 @@ mod tests {
 
         for (selector, expected_menu) in [
             ("utility-new", UtilityMenu::New),
+            ("utility-sort", UtilityMenu::Sort),
             ("utility-view", UtilityMenu::View),
         ] {
             let button = cx.debug_bounds(selector).expect("toolbar button bounds");
@@ -9076,6 +9077,9 @@ mod tests {
 
         for (button, expected) in [
             ("utility-new", Some(UtilityMenu::New)),
+            ("utility-sort", Some(UtilityMenu::Sort)),
+            ("utility-sort", None),
+            ("utility-sort", Some(UtilityMenu::Sort)),
             ("utility-view", Some(UtilityMenu::View)),
             ("utility-view", None),
             ("utility-new", Some(UtilityMenu::New)),

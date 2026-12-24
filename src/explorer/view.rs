@@ -547,6 +547,7 @@ async fn load_directory(
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum UtilityMenu {
     New,
+    Sort,
     View,
 }
 
@@ -2724,6 +2725,34 @@ impl ExplorerView {
             _ => SortDirection::Ascending,
         };
         let sort = FileSortSettings { column, direction };
+        self.apply_sort_settings(sort, cx);
+        sort
+    }
+
+    pub(super) fn active_sort_direction(&self) -> Option<SortDirection> {
+        self.header_file_sort()
+            .map(|sort| sort.direction)
+            .or_else(|| self.trash_view.as_ref()?.location_sort)
+    }
+
+    pub(super) fn set_sort_direction(&mut self, direction: SortDirection, cx: &mut Context<Self>) {
+        if let Some(mut sort) = self.header_file_sort() {
+            if sort.direction != direction {
+                sort.direction = direction;
+                self.apply_sort_settings(sort, Some(cx));
+                self.persist_view_sort(sort, cx);
+            }
+        } else if let Some(state) = self.trash_view.as_mut()
+            && state
+                .location_sort
+                .is_some_and(|current| current != direction)
+        {
+            state.location_sort = Some(direction);
+            self.apply_trash_location_sort();
+        }
+    }
+
+    fn apply_sort_settings(&mut self, sort: FileSortSettings, cx: Option<&mut Context<Self>>) {
         if let Some(state) = self.trash_view.as_mut() {
             state.location_sort = None;
         }
@@ -2737,8 +2766,6 @@ impl ExplorerView {
         }) {
             self.apply_file_sort_preserving_selection();
         }
-
-        sort
     }
 
     pub(super) fn schedule_listing(&mut self, cx: &mut Context<Self>) -> bool {
