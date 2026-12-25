@@ -5115,15 +5115,30 @@ mod tests {
 
     #[gpui::test]
     fn middle_clicking_sidebar_group_opens_a_background_tab(cx: &mut TestAppContext) {
-        check_sidebar_group_middle_click(cx, false);
+        check_sidebar_group_new_tab(cx, MouseButton::Middle, Modifiers::default(), false);
     }
 
     #[gpui::test]
     fn middle_clicking_sidebar_group_focuses_new_tab_when_configured(cx: &mut TestAppContext) {
-        check_sidebar_group_middle_click(cx, true);
+        check_sidebar_group_new_tab(cx, MouseButton::Middle, Modifiers::default(), true);
     }
 
-    fn check_sidebar_group_middle_click(cx: &mut TestAppContext, focus_new: bool) {
+    #[gpui::test]
+    fn ctrl_click_sidebar_group_opens_a_background_tab(cx: &mut TestAppContext) {
+        check_sidebar_group_new_tab(cx, MouseButton::Left, Modifiers::control(), false);
+    }
+
+    #[gpui::test]
+    fn ctrl_click_sidebar_group_focuses_new_tab_when_configured(cx: &mut TestAppContext) {
+        check_sidebar_group_new_tab(cx, MouseButton::Left, Modifiers::control(), true);
+    }
+
+    fn check_sidebar_group_new_tab(
+        cx: &mut TestAppContext,
+        button: MouseButton,
+        modifiers: Modifiers,
+        focus_new: bool,
+    ) {
         use crate::explorer::sidebar::{SidebarItem, SidebarItemKind, SidebarSections};
 
         let mut settings = ExplorerSettings::default();
@@ -5133,7 +5148,7 @@ mod tests {
         let view = active_test_view(&tabs, cx);
         cx.update(|window, app| {
             tabs.update(app, |_, cx| observe_tab_view(&view, window, cx));
-            view.update(app, |view, _| {
+            view.update(app, |view, cx| {
                 view.sidebar_sections = SidebarSections {
                     drives: vec![SidebarItem {
                         label: "Drive".to_owned(),
@@ -5144,6 +5159,7 @@ mod tests {
                     ..SidebarSections::default()
                 };
                 view.sidebar_settings.expanded_groups.clear();
+                cx.notify();
             });
         });
         cx.run_until_parked();
@@ -5152,8 +5168,8 @@ mod tests {
             .debug_bounds("explorer-sidebar-group-drives")
             .expect("Drives heading")
             .center();
-        cx.simulate_mouse_down(position, MouseButton::Middle, Modifiers::default());
-        cx.simulate_mouse_up(position, MouseButton::Middle, Modifiers::default());
+        cx.simulate_mouse_down(position, button, modifiers);
+        cx.simulate_mouse_up(position, button, modifiers);
         cx.run_until_parked();
 
         let new_tab = cx.read_entity(&tabs, |tabs, _| {

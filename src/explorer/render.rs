@@ -2724,9 +2724,13 @@ impl ExplorerView {
                 this.hover(|style| style.bg(rgb(SIDEBAR_ROW_HOVER_BG)))
             })
             .active(|style| style.opacity(NAV_BUTTON_ACTIVE_OPACITY))
-            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                 this.close_context_menu();
-                this.navigate_to_sidebar_group(kind, cx);
+                if event.modifiers().control {
+                    cx.emit(ExplorerViewEvent::OpenSidebarGroupInNewTab(kind));
+                } else {
+                    this.navigate_to_sidebar_group(kind, cx);
+                }
                 cx.stop_propagation();
                 cx.notify();
             }))
