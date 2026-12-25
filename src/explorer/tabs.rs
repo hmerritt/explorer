@@ -8176,6 +8176,7 @@ mod tests {
                     left_view.update(cx, |view, cx| {
                         view.codebase_summary = Some(CodebaseSummary {
                             repo_root: temp.path().to_path_buf(),
+                            folder: None,
                             total_code: 10,
                             languages: vec![CodebaseLanguageSummary {
                                 name: "Rust".to_owned(),

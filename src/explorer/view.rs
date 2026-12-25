@@ -2148,9 +2148,10 @@ impl ExplorerView {
             let status = cx
                 .background_executor()
                 .spawn(async move { scan_git_repository_status(&status_path) });
+            let summary_path = path.clone();
             let summary = cx
                 .background_executor()
-                .spawn(async move { codebase_summary_for_repository(root) });
+                .spawn(async move { codebase_summary_for_repository(root, &summary_path) });
             let mut status_cx = cx.clone();
             futures::join!(
                 async {
@@ -5066,6 +5067,51 @@ mod tests {
         cx.read_entity(&view, |view, _| {
             assert_eq!(view.codebase_summary.as_ref().unwrap().repo_root, path);
             assert!(view.repository_metadata_task.is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn navigating_between_siblings_replaces_only_the_folder_counts(cx: &mut gpui::TestAppContext) {
+        let temp = crate::explorer::test_support::TempDir::new();
+        git2::Repository::init(temp.path()).unwrap();
+        let src = temp.path().join("src");
+        let tests = temp.path().join("tests");
+        std::fs::create_dir(&src).unwrap();
+        std::fs::create_dir(&tests).unwrap();
+        std::fs::write(src.join("lib.rs"), "fn sample() {}\n").unwrap();
+        std::fs::write(tests.join("tests.rs"), "fn a() {}\nfn b() {}\n").unwrap();
+        let (view, cx) = cx.add_window_view(move |window, cx| {
+            let focus = cx.focus_handle();
+            focus.focus(window);
+            let mut view = ExplorerView::new_unloaded_with_settings_for_test(
+                src,
+                Some(focus),
+                &test_explorer_settings(),
+            );
+            view.reload_for_navigation_async(Vec::new(), false, cx);
+            view
+        });
+        cx.run_until_parked();
+        cx.update(|_, app| {
+            view.update(app, |view, cx| {
+                assert_eq!(
+                    view.codebase_summary.as_ref().unwrap().total_label(),
+                    "3 (1)"
+                );
+                view.navigate_to_directory_with_watcher(
+                    tests,
+                    crate::explorer::navigation::HistoryMode::Record,
+                    cx,
+                );
+                assert!(view.codebase_summary.is_none());
+            });
+        });
+        cx.run_until_parked();
+        cx.read_entity(&view, |view, _| {
+            assert_eq!(
+                view.codebase_summary.as_ref().unwrap().total_label(),
+                "3 (2)"
+            );
         });
     }
 

@@ -44,8 +44,8 @@ use crate::explorer::{
     SelectPreviousTab,
     app_icons::NativeIconSize,
     codebase_summary::{
-        CodebaseLanguageSummary, CodebaseSummary, direct_git_repository_root,
-        language_segment_widths, scan_direct_codebase_summary,
+        CodebaseLanguageSummary, CodebaseSummary, codebase_summary_for_repository,
+        find_git_repository_root, language_segment_widths,
     },
     constants::{
         NAV_BUTTON_ACTIVE_OPACITY, NAV_BUTTON_HOVER_BG, NAV_ICON_DISABLED_COLOR,
@@ -101,8 +101,7 @@ const PROPERTIES_CODE_MAKEUP_BAR_HEIGHT: f32 = 10.0;
 const PROPERTIES_CODE_MAKEUP_BAR_RADIUS: f32 = 5.0;
 const PROPERTIES_CODE_MAKEUP_SEPARATOR_WIDTH: f32 = 1.0;
 const PROPERTIES_CODE_MAKEUP_SEPARATOR_COLOR: u32 = 0xffffff;
-const PROPERTIES_CODE_LANGUAGE_LABEL_WIDTH: f32 = 178.0;
-const PROPERTIES_CODE_LANGUAGE_LOC_WIDTH: f32 = 86.0;
+const PROPERTIES_CODE_LANGUAGE_SHARE_WIDTH: f32 = 84.0;
 const PROPERTIES_CODE_LANGUAGE_SWATCH_SIZE: f32 = 10.0;
 const PROPERTIES_SPECTRUM_INITIAL_TIME_BINS: usize = 512;
 const PROPERTIES_SPECTRUM_FREQUENCY_BINS: usize = PROPERTIES_SPECTRUM_FFT_SIZE / 2 + 1;
@@ -175,6 +174,7 @@ pub(super) struct PropertyTarget {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct PropertySnapshot {
     pub(super) target: PropertyTarget,
+    repo_root: Option<PathBuf>,
     pub(super) title: String,
     pub(super) item_count: usize,
     pub(super) item_kind: PropertyItemKind,
@@ -1349,16 +1349,14 @@ impl PropertiesDialog {
         let PropertySnapshotState::Ready(snapshot) = &self.snapshot_state else {
             return;
         };
-        let Some(repo_root) =
-            single_folder_direct_git_repository_root(&snapshot.target, snapshot.item_kind)
-                .map(Path::to_path_buf)
-        else {
+        let Some(repo_root) = snapshot.repo_root.clone() else {
             self.code_state = PropertyCodeState::Failed(
                 "Code information is not available for this item.".to_owned(),
             );
             return;
         };
 
+        let folder = snapshot.target.paths[0].clone();
         self.code_state = PropertyCodeState::Loading;
         let generation = self.code_generation;
         let task = cx.spawn(async move |this, cx| {
@@ -1366,8 +1364,8 @@ impl PropertiesDialog {
             let result = cx
                 .background_executor()
                 .spawn({
-                    let repo_root = repo_root.clone();
-                    async move { collect_property_code_summary(&repo_root) }
+                    let folder = folder.clone();
+                    async move { collect_property_code_summary(repo_root, &folder) }
                 })
                 .await;
 
@@ -1376,7 +1374,7 @@ impl PropertiesDialog {
                     started.elapsed(),
                     format_args!(
                         "code ready path={} branch={} commits={} languages={}",
-                        repo_root.display(),
+                        folder.display(),
                         summary.git.branch,
                         summary.git.commit_count,
                         summary.codebase.languages.len()
@@ -1384,7 +1382,7 @@ impl PropertiesDialog {
                 ),
                 Err(error) => crate::debug_options::log_property_timing(
                     started.elapsed(),
-                    format_args!("code failed path={} error={}", repo_root.display(), error),
+                    format_args!("code failed path={} error={}", folder.display(), error),
                 ),
             }
 
@@ -3560,10 +3558,7 @@ impl PropertiesDialog {
         fit: &DialogHeight,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let has_code_tab =
-            single_folder_direct_git_repository_root(&snapshot.target, snapshot.item_kind)
-                .is_some();
-        if !has_code_tab {
+        if !snapshot_has_code_tab(snapshot) {
             return property_status_body(fit, "Code information is not available for this item.");
         }
 
@@ -3634,7 +3629,7 @@ impl PropertiesDialog {
                     .child(property_row(
                         "properties-code-row-total-loc",
                         "Total LoC:",
-                        summary.codebase.total_code.separate_with_commas(),
+                        summary.codebase.total_label(),
                         cx,
                     ));
 
@@ -3650,9 +3645,10 @@ impl PropertiesDialog {
                 } else {
                     body = body
                         .child(properties_code_makeup_bar(&summary.codebase))
-                        .child(code_language_header());
+                        .child(code_language_header(&summary.codebase));
                     for (index, language) in summary.codebase.languages.iter().enumerate() {
-                        body = body.child(code_language_row(index, language, cx));
+                        body =
+                            body.child(code_language_row(index, &summary.codebase, language, cx));
                     }
                 }
             }
@@ -4761,6 +4757,7 @@ fn collect_property_snapshot_with_date_format(
     let details = merged_details(&items);
 
     Ok(PropertySnapshot {
+        repo_root: single_folder_git_repository_root(&target, item_kind),
         target,
         title,
         item_count: items.len(),
@@ -5439,18 +5436,21 @@ fn single_file_video_path(target: &PropertyTarget, item_kind: PropertyItemKind) 
     path_may_have_video_metadata(path).then_some(path)
 }
 
-fn single_folder_direct_git_repository_root(
+fn single_folder_git_repository_root(
     target: &PropertyTarget,
     item_kind: PropertyItemKind,
-) -> Option<&Path> {
+) -> Option<PathBuf> {
     if !matches!(item_kind, PropertyItemKind::SingleFolder) {
         return None;
     }
     let path = target.paths.first()?.as_path();
-    if super::portable_devices::is_portable_path(path) {
+    if super::portable_devices::is_portable_path(path)
+        || super::remote_fs::is_remote(path)
+        || super::filesystem::path_is_wsl_unc_root(path)
+    {
         return None;
     }
-    direct_git_repository_root(path).map(|_| path)
+    find_git_repository_root(path)
 }
 
 fn single_file_path(target: &PropertyTarget, item_kind: PropertyItemKind) -> Option<&Path> {
@@ -5566,11 +5566,13 @@ fn compare_property_navigation_siblings(
     }
 }
 
-fn collect_property_code_summary(repo_root: &Path) -> Result<PropertyCodeSummary, String> {
-    let git = scan_git_repository_code_info(repo_root)
+fn collect_property_code_summary(
+    repo_root: PathBuf,
+    folder: &Path,
+) -> Result<PropertyCodeSummary, String> {
+    let git = scan_git_repository_code_info(&repo_root)
         .ok_or_else(|| "Git information is not available.".to_owned())?;
-    let codebase = scan_direct_codebase_summary(repo_root)
-        .ok_or_else(|| "Language makeup is not available.".to_owned())?;
+    let codebase = codebase_summary_for_repository(repo_root, folder);
 
     Ok(PropertyCodeSummary { git, codebase })
 }
@@ -9914,7 +9916,7 @@ fn property_tab_is_visible(tab: PropertyTab, snapshot: Option<&PropertySnapshot>
 }
 
 fn snapshot_has_code_tab(snapshot: &PropertySnapshot) -> bool {
-    single_folder_direct_git_repository_root(&snapshot.target, snapshot.item_kind).is_some()
+    snapshot.repo_root.is_some()
 }
 
 fn snapshot_has_image_tab(snapshot: &PropertySnapshot) -> bool {
@@ -10307,9 +10309,12 @@ fn properties_code_makeup_bar(summary: &CodebaseSummary) -> AnyElement {
         .languages
         .iter()
         .zip(widths)
-        .filter_map(|(language, width)| {
+        .enumerate()
+        .filter_map(|(index, (language, width))| {
             (width > 0.0).then(|| {
                 div()
+                    .id(("properties-code-language-segment", index))
+                    .tooltip(explorer_tooltip(summary.language_tooltip(language)))
                     .h_full()
                     .w(px(width))
                     .flex_shrink_0()
@@ -10337,7 +10342,15 @@ fn properties_code_makeup_bar(summary: &CodebaseSummary) -> AnyElement {
         .into_any_element()
 }
 
-fn code_language_header() -> AnyElement {
+fn code_language_loc_width(summary: &CodebaseSummary) -> f32 {
+    if summary.folder.is_some() {
+        152.0
+    } else {
+        86.0
+    }
+}
+
+fn code_language_header(summary: &CodebaseSummary) -> AnyElement {
     div()
         .flex()
         .flex_row()
@@ -10348,15 +10361,10 @@ fn code_language_header() -> AnyElement {
         .border_b_1()
         .border_color(rgb(PROPERTIES_BORDER))
         .text_color(rgb(PROPERTIES_MUTED_TEXT))
+        .child(div().flex_1().min_w(px(0.0)).child("Language"))
         .child(
             div()
-                .w(px(PROPERTIES_CODE_LANGUAGE_LABEL_WIDTH))
-                .flex_shrink_0()
-                .child("Language"),
-        )
-        .child(
-            div()
-                .w(px(PROPERTIES_CODE_LANGUAGE_LOC_WIDTH))
+                .w(px(code_language_loc_width(summary)))
                 .flex_shrink_0()
                 .flex()
                 .justify_end()
@@ -10364,8 +10372,8 @@ fn code_language_header() -> AnyElement {
         )
         .child(
             div()
-                .flex_1()
-                .min_w(px(0.0))
+                .w(px(PROPERTIES_CODE_LANGUAGE_SHARE_WIDTH))
+                .flex_shrink_0()
                 .flex()
                 .justify_end()
                 .child("Percentage"),
@@ -10375,18 +10383,17 @@ fn code_language_header() -> AnyElement {
 
 fn code_language_row(
     index: usize,
+    summary: &CodebaseSummary,
     language: &CodebaseLanguageSummary,
     cx: &mut Context<PropertiesDialog>,
 ) -> AnyElement {
     let copied_label = language.name.clone();
-    let copied_value = format!(
-        "{} LoC, {}%",
-        language.code.separate_with_commas(),
-        language.percentage
-    );
+    let (code, share) = summary.language_values(language);
+    let copied_value = format!("{code} LoC, {share}");
 
     div()
         .id(("properties-code-language-row", index))
+        .tooltip(explorer_tooltip(summary.language_tooltip(language)))
         .flex()
         .flex_row()
         .items_center()
@@ -10399,8 +10406,7 @@ fn code_language_row(
         }))
         .child(
             div()
-                .w(px(PROPERTIES_CODE_LANGUAGE_LABEL_WIDTH))
-                .flex_shrink_0()
+                .flex_1()
                 .flex()
                 .flex_row()
                 .items_center()
@@ -10422,19 +10428,19 @@ fn code_language_row(
         )
         .child(
             div()
-                .w(px(PROPERTIES_CODE_LANGUAGE_LOC_WIDTH))
+                .w(px(code_language_loc_width(summary)))
                 .flex_shrink_0()
                 .flex()
                 .justify_end()
-                .child(SharedString::from(language.code.separate_with_commas())),
+                .child(SharedString::from(code)),
         )
         .child(
             div()
-                .flex_1()
-                .min_w(px(0.0))
+                .w(px(PROPERTIES_CODE_LANGUAGE_SHARE_WIDTH))
+                .flex_shrink_0()
                 .flex()
                 .justify_end()
-                .child(SharedString::from(format!("{}%", language.percentage))),
+                .child(SharedString::from(share)),
         )
         .into_any_element()
 }
@@ -12626,7 +12632,28 @@ mod tests {
     }
 
     #[test]
-    fn code_tab_is_visible_only_for_direct_git_root_folder() {
+    fn property_code_uses_selected_folder_and_repository_git_info() {
+        let temp = TempDir::new();
+        let repo = init_property_test_repo(temp.path());
+        let source = "fn main() {}\n";
+        fs::write(temp.path().join("main.rs"), source).unwrap();
+        commit_on_ref(&repo, Some("HEAD"), "main.rs", source, "initial", &[]);
+        let src = temp.path().join("src");
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join("lib.rs"), "fn a() {}\nfn b() {}\n").unwrap();
+        let summary = collect_property_code_summary(temp.path().to_owned(), &src).unwrap();
+        assert_eq!(summary.git.branch, "main");
+        assert_eq!(summary.codebase.total_label(), "3 (2)");
+        assert_eq!(
+            summary
+                .codebase
+                .language_tooltip(&summary.codebase.languages[0]),
+            "Rust · 3 (2) LoC · 100% (100%)"
+        );
+    }
+
+    #[test]
+    fn code_tab_is_visible_for_single_repository_folders_only() {
         let temp = TempDir::new();
         let nested = temp.path().join("src");
         let file_path = temp.path().join("main.rs");
@@ -12659,12 +12686,10 @@ mod tests {
                 (PropertyTab::Code, "Code")
             ]
         );
+        assert_eq!(nested.repo_root.as_deref(), Some(temp.path()));
         assert_eq!(
             property_tabs_for_snapshot(Some(&nested)),
-            vec![
-                (PropertyTab::General, "General"),
-                (PropertyTab::Details, "Details")
-            ]
+            property_tabs_for_snapshot(Some(&root)),
         );
         assert_eq!(
             property_tabs_for_snapshot(Some(&file)),
@@ -15264,6 +15289,7 @@ mod tests {
 
     fn test_property_snapshot_with_file_detail(name: &str, value: &str) -> PropertySnapshot {
         PropertySnapshot {
+            repo_root: None,
             target: PropertyTarget {
                 paths: vec![PathBuf::from("file.txt")],
             },

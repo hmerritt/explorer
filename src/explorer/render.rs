@@ -8907,17 +8907,19 @@ fn text_cell(text: String, width: f32, right: bool, font: &gpui::Font, window: &
 }
 
 fn render_codebase_makeup_status(summary: &CodebaseSummary) -> AnyElement {
-    let Some(dominant_language) = summary.languages.first() else {
+    let Some(leading_language) = summary.leading_language_label() else {
         return div().into_any_element();
     };
-    let total_code = summary.total_code.separate_with_commas();
+    let total_code = summary.total_label();
 
     div()
         .flex()
         .flex_row()
         .items_center()
         .h_full()
-        .flex_shrink_0()
+        .min_w(px(0.0))
+        .flex_shrink()
+        .overflow_hidden()
         .child(render_codebase_makeup_bar(summary))
         .child(status_bar_separator())
         .child(
@@ -8926,14 +8928,18 @@ fn render_codebase_makeup_status(summary: &CodebaseSummary) -> AnyElement {
                 .debug_selector(|| "codebase-lines-of-code".to_owned())
                 .flex_shrink_0()
                 .cursor_default()
-                .tooltip(explorer_tooltip(lines_of_code_tooltip(summary.total_code)))
+                .tooltip(explorer_tooltip(lines_of_code_tooltip(&total_code)))
                 .child(SharedString::from(total_code)),
         )
         .child(status_bar_separator())
-        .child(div().flex_shrink_0().child(SharedString::from(format!(
-            "{}% {}",
-            dominant_language.percentage, dominant_language.name
-        ))))
+        .child(
+            div()
+                .id("codebase-leading-language")
+                .min_w(px(0.0))
+                .truncate()
+                .tooltip(explorer_tooltip(leading_language.clone()))
+                .child(SharedString::from(leading_language)),
+        )
         .into_any_element()
 }
 
@@ -8953,7 +8959,8 @@ fn render_codebase_makeup_bar(summary: &CodebaseSummary) -> Div {
         .relative()
         .h(px(CODEBASE_MAKEUP_BAR_HEIGHT))
         .w(px(CODEBASE_MAKEUP_BAR_WIDTH))
-        .flex_shrink_0()
+        .min_w(px(0.0))
+        .flex_shrink()
         .overflow_hidden()
         .rounded(px(CODEBASE_MAKEUP_BAR_RADIUS))
         .bg(rgb(CODEBASE_MAKEUP_SEPARATOR_COLOR))
@@ -8964,7 +8971,12 @@ fn render_codebase_makeup_bar(summary: &CodebaseSummary) -> Div {
                     move |_, _, _| segments
                 },
                 |bounds, segments, window, _| {
-                    for segment in segments {
+                    // Keep the LoC label readable when the status bar runs short of space.
+                    let scale = f32::from(bounds.size.width) / CODEBASE_MAKEUP_BAR_WIDTH;
+                    for mut segment in segments {
+                        let right = ((segment.left + segment.width) * scale).round();
+                        segment.left = (segment.left * scale).round();
+                        segment.width = right - segment.left;
                         if segment.width <= 0.0 {
                             continue;
                         }
@@ -8998,12 +9010,12 @@ fn render_codebase_makeup_bar(summary: &CodebaseSummary) -> Div {
                             .id(("codebase-makeup-segment", ix))
                             .debug_selector(move || format!("codebase-makeup-segment-{ix}"))
                             .absolute()
-                            .left(px(segment.left))
+                            .left(gpui::relative(segment.left / CODEBASE_MAKEUP_BAR_WIDTH))
                             .top(px(0.0))
                             .h_full()
-                            .w(px(segment.width))
+                            .w(gpui::relative(segment.width / CODEBASE_MAKEUP_BAR_WIDTH))
                             .cursor_default()
-                            .tooltip(explorer_tooltip(language.name.clone()))
+                            .tooltip(explorer_tooltip(summary.language_tooltip(language)))
                             .into_any_element()
                     })
                 }),
@@ -9225,11 +9237,8 @@ fn git_divergence_tooltip(divergence: GitDivergence) -> SharedString {
     ))
 }
 
-fn lines_of_code_tooltip(total_code: usize) -> SharedString {
-    SharedString::from(format!(
-        "{} Lines of Code",
-        total_code.separate_with_commas()
-    ))
+fn lines_of_code_tooltip(total_code: &str) -> SharedString {
+    SharedString::from(format!("{total_code} Lines of Code"))
 }
 
 fn status_bar_separator() -> Div {
@@ -16461,7 +16470,7 @@ mod tests {
             SharedString::from("1,234 outgoing / 56 incoming commits")
         );
         assert_eq!(
-            lines_of_code_tooltip(12_345),
+            lines_of_code_tooltip("12,345"),
             SharedString::from("12,345 Lines of Code")
         );
     }
@@ -16486,6 +16495,7 @@ mod tests {
             });
             view.codebase_summary = Some(CodebaseSummary {
                 repo_root: path,
+                folder: None,
                 total_code: 12_345,
                 languages: vec![
                     CodebaseLanguageSummary {
