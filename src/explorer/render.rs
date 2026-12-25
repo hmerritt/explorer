@@ -2730,6 +2730,13 @@ impl ExplorerView {
                 cx.stop_propagation();
                 cx.notify();
             }))
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(move |_, _: &MouseDownEvent, _, cx| {
+                    cx.emit(ExplorerViewEvent::OpenSidebarGroupInNewTab(kind));
+                    cx.stop_propagation();
+                }),
+            )
             .on_mouse_up(
                 MouseButton::Right,
                 cx.listener(move |this, _: &MouseUpEvent, _, cx| {

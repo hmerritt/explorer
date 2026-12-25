@@ -394,6 +394,7 @@ pub(super) enum ExplorerViewEvent {
     DownloadFinished { id: u64, paths: Vec<PathBuf> },
     MountedVolumeEjected(PathBuf),
     OpenDirectoryInNewTab(PathBuf),
+    OpenSidebarGroupInNewTab(SidebarGroupKind),
     ExpandTransfers,
 }
 
@@ -563,6 +564,7 @@ impl ExplorerView {
 
     pub fn new_watched_with_focus_handle(
         initial_path: PathBuf,
+        sidebar_group: Option<SidebarGroupKind>,
         focus_handle: FocusHandle,
         parent_window: Option<&Window>,
         cx: &mut Context<Self>,
@@ -570,7 +572,6 @@ impl ExplorerView {
         let settings = cx.global::<crate::settings::SettingsState>().value.clone();
         let mut view =
             Self::new_unloaded_inner_with_settings(initial_path, Some(focus_handle), &settings);
-        view.reset_folder_view_for_navigation(Some(cx));
         view.observe_folder_views(cx);
         view.observe_index(cx);
         if let Some(window) = parent_window {
@@ -578,6 +579,20 @@ impl ExplorerView {
             view.dialog_placement =
                 super::dialog_placement::DialogPlacement::from_window(window, cx);
         }
+        if let Some(kind) = sidebar_group {
+            view.show_sidebar_group(kind, cx);
+        } else {
+            view.reset_folder_view_for_navigation(Some(cx));
+            view.load_initial_path(parent_window, cx);
+        }
+        view.start_device_catalog_tasks(cx);
+        view.observe_icon_caches(cx);
+        view.observe_image_thumbnail_cache(cx);
+        view.observe_clipboard_summary(cx);
+        view
+    }
+
+    fn load_initial_path(&mut self, parent_window: Option<&Window>, cx: &mut Context<Self>) {
         #[cfg(target_os = "windows")]
         {
             #[cfg(not(test))]
@@ -587,30 +602,21 @@ impl ExplorerView {
                 let _ = parent_window;
                 None
             };
-            if view.connect_network_path_with_watcher(
-                view.path.clone(),
+            if self.connect_network_path_with_watcher(
+                self.path.clone(),
                 crate::explorer::navigation::HistoryMode::Preserve,
                 parent,
                 true,
                 cx,
             ) {
-                view.start_device_catalog_tasks(cx);
-                view.observe_icon_caches(cx);
-                view.observe_image_thumbnail_cache(cx);
-                view.observe_clipboard_summary(cx);
-                return view;
+                return;
             }
         }
         #[cfg(not(target_os = "windows"))]
         {
             let _ = parent_window;
         }
-        view.start_initial_directory_load(cx);
-        view.start_device_catalog_tasks(cx);
-        view.observe_icon_caches(cx);
-        view.observe_image_thumbnail_cache(cx);
-        view.observe_clipboard_summary(cx);
-        view
+        self.start_initial_directory_load(cx);
     }
 
     pub(super) fn observe_clipboard_summary(&mut self, cx: &mut Context<Self>) {

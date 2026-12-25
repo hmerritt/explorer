@@ -697,6 +697,7 @@ impl ExplorerTabs {
         let view = cx.new(|cx| {
             let mut view = ExplorerView::new_watched_with_focus_handle(
                 initial_path,
+                None,
                 focus_handle,
                 Some(window),
                 cx,
@@ -817,26 +818,33 @@ impl ExplorerTabs {
     fn create_pane(
         &mut self,
         path: PathBuf,
+        sidebar_group: Option<SidebarGroupKind>,
         focus_handle: FocusHandle,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> ExplorerPane {
         let pane_id = PaneId(self.next_pane_id);
         self.next_pane_id += 1;
-        self.create_pane_with_id(pane_id, path, focus_handle, window, cx)
+        self.create_pane_with_id(pane_id, path, sidebar_group, focus_handle, window, cx)
     }
 
     fn create_pane_with_id(
         &mut self,
         pane_id: PaneId,
         path: PathBuf,
+        sidebar_group: Option<SidebarGroupKind>,
         focus_handle: FocusHandle,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> ExplorerPane {
         let view = cx.new(|cx| {
-            let mut view =
-                ExplorerView::new_watched_with_focus_handle(path, focus_handle, Some(window), cx);
+            let mut view = ExplorerView::new_watched_with_focus_handle(
+                path,
+                sidebar_group,
+                focus_handle,
+                Some(window),
+                cx,
+            );
             view.set_shared_chrome_hosted(true);
             view
         });
@@ -851,45 +859,58 @@ impl ExplorerTabs {
         cx: &mut Context<Self>,
     ) -> ExplorerPane {
         let focus = cx.focus_handle();
-        let pane = self.create_pane_with_id(snapshot.id, snapshot.path, focus, window, cx);
-        if let Some(group) = snapshot.sidebar_group {
-            pane.view.update(cx, |view, cx| {
-                view.navigate_to_sidebar_group(group, cx);
-                view.back_stack.clear();
-                view.forward_stack.clear();
-            });
-        }
-        pane
+        self.create_pane_with_id(
+            snapshot.id,
+            snapshot.path,
+            snapshot.sidebar_group,
+            focus,
+            window,
+            cx,
+        )
     }
 
     fn add_foreground_tab(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        let id = TabId(self.next_tab_id);
-        self.next_tab_id += 1;
-        let focus_handle = cx.focus_handle();
-        focus_handle.focus(window);
-        let pane = self.create_pane(path, focus_handle, window, cx);
-
-        self.tabs.push(ExplorerTab::single(id, pane.id, pane.view));
-        self.cancel_active_tab_thumbnail_extraction(cx);
-        self.active_tab = id;
-        self.scroll_active_tab_into_view();
+        self.add_tab(path, None, true, window, cx);
     }
 
+    #[cfg(test)]
     fn add_background_tab(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.add_tab(path, None, false, window, cx);
+    }
+
+    fn add_tab(
+        &mut self,
+        path: PathBuf,
+        sidebar_group: Option<SidebarGroupKind>,
+        focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let id = TabId(self.next_tab_id);
         self.next_tab_id += 1;
         let focus_handle = cx.focus_handle();
-        let pane = self.create_pane(path, focus_handle, window, cx);
+        if focus {
+            focus_handle.focus(window);
+        }
+        let pane = self.create_pane(path, sidebar_group, focus_handle, window, cx);
 
         self.tabs.push(ExplorerTab::single(id, pane.id, pane.view));
+        if focus {
+            self.cancel_active_tab_thumbnail_extraction(cx);
+            self.active_tab = id;
+            self.scroll_active_tab_into_view();
+        }
     }
 
-    fn add_configured_tab(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        if cx.global::<SettingsState>().value.tabs.focus_new {
-            self.add_foreground_tab(path, window, cx);
-        } else {
-            self.add_background_tab(path, window, cx);
-        }
+    fn add_configured_tab(
+        &mut self,
+        path: PathBuf,
+        sidebar_group: Option<SidebarGroupKind>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let focus = cx.global::<SettingsState>().value.tabs.focus_new;
+        self.add_tab(path, sidebar_group, focus, window, cx);
     }
 
     fn activate_tab(&mut self, id: TabId, window: &mut Window, cx: &mut Context<Self>) {
@@ -1325,13 +1346,7 @@ impl ExplorerTabs {
         let path = view.path().to_path_buf();
         let sidebar_group = view.active_sidebar_group();
         let focus_handle = cx.focus_handle();
-        let helper_pane = self.create_pane(path, focus_handle, window, cx);
-        if let Some(group) = sidebar_group {
-            helper_pane.view.update(cx, |view, cx| {
-                view.navigate_to_sidebar_group(group, cx);
-                view.back_stack.clear();
-            });
-        }
+        let helper_pane = self.create_pane(path, sidebar_group, focus_handle, window, cx);
         debug_assert_eq!(helper_pane.id, helper_pane_id);
         self.next_split_id += 1;
 
@@ -1378,7 +1393,7 @@ impl ExplorerTabs {
 
         let path = crate::settings::tab_startup_path(cx);
         let focus_handle = cx.focus_handle();
-        let pane = self.create_pane(path, focus_handle, window, cx);
+        let pane = self.create_pane(path, None, focus_handle, window, cx);
         debug_assert_eq!(pane.id, inserted_pane);
         self.next_split_id += 1;
 
@@ -3201,7 +3216,12 @@ fn observe_tab_view(
                 }
             }
             ExplorerViewEvent::OpenDirectoryInNewTab(path) => {
-                this.add_configured_tab(path.clone(), window, cx);
+                this.add_configured_tab(path.clone(), None, window, cx);
+                cx.notify();
+            }
+            ExplorerViewEvent::OpenSidebarGroupInNewTab(kind) => {
+                let path = source_view.read(cx).path().to_path_buf();
+                this.add_configured_tab(path, Some(*kind), window, cx);
                 cx.notify();
             }
             ExplorerViewEvent::ExpandTransfers => {
@@ -3815,7 +3835,8 @@ mod tests {
                 tabs.close_active_tab(window, cx);
                 // Replace the remaining pane, leaving none of the recorded siblings.
                 let focus = cx.focus_handle();
-                let replacement = tabs.create_pane(temp.path().to_path_buf(), focus, window, cx);
+                let replacement =
+                    tabs.create_pane(temp.path().to_path_buf(), None, focus, window, cx);
                 let replacement_id = replacement.id;
                 tabs.tabs[0].panes = vec![replacement];
                 tabs.tabs[0].layout = PaneNode::Leaf(replacement_id);
@@ -5090,6 +5111,72 @@ mod tests {
         cx.read_entity(&new_tab_view, |view, _| {
             assert_eq!(view.path, temp.path().join("a"));
         });
+    }
+
+    #[gpui::test]
+    fn middle_clicking_sidebar_group_opens_a_background_tab(cx: &mut TestAppContext) {
+        check_sidebar_group_middle_click(cx, false);
+    }
+
+    #[gpui::test]
+    fn middle_clicking_sidebar_group_focuses_new_tab_when_configured(cx: &mut TestAppContext) {
+        check_sidebar_group_middle_click(cx, true);
+    }
+
+    fn check_sidebar_group_middle_click(cx: &mut TestAppContext, focus_new: bool) {
+        use crate::explorer::sidebar::{SidebarItem, SidebarItemKind, SidebarSections};
+
+        let mut settings = ExplorerSettings::default();
+        settings.tabs.focus_new = focus_new;
+        cx.set_global(SettingsState::for_test(settings));
+        let (temp, tabs, cx) = test_tabs_with_directories(cx, &[]);
+        let view = active_test_view(&tabs, cx);
+        cx.update(|window, app| {
+            tabs.update(app, |_, cx| observe_tab_view(&view, window, cx));
+            view.update(app, |view, _| {
+                view.sidebar_sections = SidebarSections {
+                    drives: vec![SidebarItem {
+                        label: "Drive".to_owned(),
+                        path: temp.path().to_path_buf(),
+                        kind: SidebarItemKind::Drive,
+                        configured_index: None,
+                    }],
+                    ..SidebarSections::default()
+                };
+                view.sidebar_settings.expanded_groups.clear();
+            });
+        });
+        cx.run_until_parked();
+
+        let position = cx
+            .debug_bounds("explorer-sidebar-group-drives")
+            .expect("Drives heading")
+            .center();
+        cx.simulate_mouse_down(position, MouseButton::Middle, Modifiers::default());
+        cx.simulate_mouse_up(position, MouseButton::Middle, Modifiers::default());
+        cx.run_until_parked();
+
+        let new_tab = cx.read_entity(&tabs, |tabs, _| {
+            assert_eq!(tabs.tabs.len(), 2);
+            let active = if focus_new { 1 } else { 0 };
+            assert_eq!(tabs.active_tab, tabs.tabs[active].id);
+            tabs.tabs[1].view.clone()
+        });
+        cx.read_entity(&view, |view, _| {
+            assert_eq!(view.path, temp.path());
+            assert_eq!(view.active_sidebar_group(), None);
+            assert!(view.sidebar_settings.expanded_groups.is_empty());
+        });
+        cx.read_entity(&new_tab, |view, _| {
+            assert_eq!(view.active_sidebar_group(), Some(SidebarGroupKind::Drives));
+            assert!(view.back_stack.is_empty());
+            assert!(view.forward_stack.is_empty());
+        });
+        assert_eq!(
+            cx.debug_bounds("explorer-sidebar-group-view").is_some(),
+            focus_new
+        );
+        assert_active_tab_focused(&tabs, cx);
     }
 
     #[gpui::test]

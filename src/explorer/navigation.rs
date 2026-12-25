@@ -422,6 +422,10 @@ impl ExplorerView {
         self.clear_repository_metadata();
         self.clear_git_entry_status();
         self.scroll_to_top();
+        self.show_sidebar_group(kind, cx);
+    }
+
+    pub(super) fn show_sidebar_group(&mut self, kind: SidebarGroupKind, cx: &mut Context<Self>) {
         self.sidebar_group_view = Some(SidebarGroupViewState::new(kind, &self.sidebar_sections));
         self.sync_trash_view_settings();
         self.reset_folder_view_for_navigation(Some(cx));
@@ -785,12 +789,7 @@ impl ExplorerView {
                 self.clear_selection();
                 self.read_error = None;
                 self.clear_operation_notice();
-                self.sidebar_group_view =
-                    Some(SidebarGroupViewState::new(kind, &self.sidebar_sections));
-                self.sync_trash_view_settings();
-                self.reset_folder_view_for_navigation(Some(cx));
-                self.rebuild_sidebar_group_entries(&[]);
-                self.schedule_sidebar_group_capacities(cx);
+                self.show_sidebar_group(kind, cx);
             }
         }
     }
