@@ -1,6 +1,5 @@
 ## 1
 
-- Delete window height is larger than the content being rendered
 - Google Drive icon has bas aliasing on the Large Icon view when in the Network page
 - Let's add the Large Icons variation of the home folders, Desktop, Documents, Downloads, Music, Pictures, Videos. keep the Details versions we currently have. Windows Explorer uses separate icon style for these when viewed in Large Icons. Previously I decided not to add these, but I have changed my mind, let's add them in now. I will privide the SVGs to use "./assets/icons/sidebar/large".
 - Large Icons hover/select bug. I noticed when in Large Icons view, I can hover over the gap between an item and the row, and the hover bg is present, but when I click it will not select (selects only when cursor is on the thumbnail directly). Either select when the hover bg is showing, or do not show the hover bg in this situation. I would perfer to remove the hover bg in this situation, and keep the no selection as-is.

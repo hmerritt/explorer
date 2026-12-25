@@ -901,6 +901,7 @@ impl ExplorerDialog {
         let show_terminate = progress.as_ref().is_some_and(show_terminate_button);
         let body = div()
             .id("file-operation-progress")
+            .debug_selector(|| "file-operation-progress".into())
             .flex()
             .flex_col()
             .w_full()
@@ -1104,7 +1105,19 @@ impl ExplorerDialog {
 
 pub(super) struct TransferWindow {
     rows: Vec<(u64, Entity<ExplorerDialog>)>,
-    height: usize,
+    height: f32,
+}
+
+const MAX_VISIBLE_TRANSFERS: usize = 3;
+
+fn transfer_row_height(job: &Transfer, has_progress: bool) -> f32 {
+    // Indeterminate deletions have no controls. Keep the button space for
+    // transfers that only hide their controls temporarily during a phase.
+    if !job.cancellable.get() && !has_progress {
+        progress_dialog_height() - PROGRESS_DIALOG_BUTTONS_TOP_MARGIN - DELETE_DIALOG_BUTTON_HEIGHT
+    } else {
+        progress_dialog_height()
+    }
 }
 
 impl TransferWindow {
@@ -1128,6 +1141,7 @@ impl TransferWindow {
                     false
                 }
             });
+            let height = f32::from(window.viewport_size().height);
             cx.new(|cx| {
                 cx.spawn(async move |this, cx| {
                     loop {
@@ -1148,7 +1162,7 @@ impl TransferWindow {
                 .detach();
                 let mut list = Self {
                     rows: Vec::new(),
-                    height: 1,
+                    height,
                 };
                 list.refresh(cx);
                 list
@@ -1189,28 +1203,35 @@ impl TransferWindow {
 }
 
 impl Render for TransferWindow {
-    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut root = div()
             .id("transfer-list")
             .size_full()
             .overflow_y_scroll()
             .bg(rgb(0xffffff));
-        let height = progress_dialog_height();
-        let count = self.rows.len().clamp(1, 3);
-        if count != self.height {
-            self.height = count;
-            window.resize(size(px(PROGRESS_DIALOG_WIDTH), px(height * count as f32)));
-        }
-        for (id, row) in &self.rows {
+        let mut height = 0.0;
+        for (index, (id, row)) in self.rows.iter().enumerate() {
+            let dialog = row.read(cx);
+            let row_height = transfer_row_height(
+                dialog.transfer.as_deref().unwrap(),
+                dialog.file_operation_progress.is_some(),
+            );
+            if index < MAX_VISIBLE_TRANSFERS {
+                height += row_height;
+            }
             root = root.child(
                 div()
                     .id(("transfer", *id))
                     .w_full()
-                    .h(px(height))
+                    .h(px(row_height))
                     .border_b_1()
                     .border_color(rgb(0xe5e5e5))
                     .child(row.clone()),
             );
+        }
+        if height > 0.0 && height != self.height {
+            self.height = height;
+            window.resize(size(px(PROGRESS_DIALOG_WIDTH), px(height)));
         }
         root
     }
@@ -1307,7 +1328,16 @@ fn dialog_window_size(
             let height = file_conflict_dialog_height(&text.title, font, cx);
             (CONFLICT_DIALOG_WIDTH, height)
         }
-        ExplorerDialogKind::FileOperation | ExplorerDialogKind::RemoteDeleteOperation(_) => {
+        ExplorerDialogKind::FileOperation => {
+            let height = Transfer::jobs(cx)
+                .iter()
+                .take(MAX_VISIBLE_TRANSFERS)
+                .map(|job| transfer_row_height(job, job.progress.lock().unwrap().is_some()))
+                .reduce(|total, height| total + height)
+                .unwrap_or_else(progress_dialog_height);
+            (PROGRESS_DIALOG_WIDTH, height)
+        }
+        ExplorerDialogKind::RemoteDeleteOperation(_) => {
             (PROGRESS_DIALOG_WIDTH, progress_dialog_height())
         }
     }
@@ -3478,7 +3508,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn transfer_window_waits_100_ms_then_adds_new_rows_immediately(cx: &mut TestAppContext) {
+    fn transfer_window_waits_100_ms_then_fits_delete_and_added_rows(cx: &mut TestAppContext) {
         cx.set_global(SettingsState::for_test(ExplorerSettings::default()));
         let (view, cx) = cx.add_window_view(|_, cx| {
             ExplorerView::new_with_focus_handle_for_test(
@@ -3491,11 +3521,12 @@ mod tests {
         cx.update(|_, app| {
             view.update(app, |view, cx| {
                 view.enqueue_transfer(
-                    "Copying",
+                    "Deleting",
                     &[PathBuf::from("source")],
                     None,
                     cx,
                     move |job, _, cx| {
+                        job.cancellable.set(false);
                         cx.spawn(async move |this, cx| {
                             job.with_progress(cx, work).await.unwrap();
                             this.update(cx, |view, cx| job.finish(view, cx)).unwrap();
@@ -3518,11 +3549,30 @@ mod tests {
             assert_eq!(handle.read(app).unwrap().rows.len(), 1);
             handle
         });
+        let mut window = VisualTestContext::from_window(handle.into(), cx);
+        let deletion = crate::dialog_height::settle_dialog_height(&mut window);
+        assert!(window.debug_bounds("transfer-preparing").is_some());
+        assert!(window.debug_bounds("file-operation-cancel").is_none());
+        let body = window.debug_bounds("file-operation-progress").unwrap();
+        let padding = deletion.height - body.bottom();
+        assert!(padding >= px(SHELL_DIALOG_BOTTOM_PADDING));
+        assert!(padding <= px(SHELL_DIALOG_BOTTOM_PADDING + SHELL_DIALOG_VERTICAL_SLACK));
+
         let second = cx.update(|_, app| {
             view.update(app, |view, cx| {
-                view.enqueue_transfer("Moving", &[PathBuf::from("source")], None, cx, |_, _, _| {})
+                view.enqueue_transfer(
+                    "Copying",
+                    &[PathBuf::from("source")],
+                    None,
+                    cx,
+                    |_, _, _| {},
+                )
             })
         });
+        let mixed = crate::dialog_height::settle_dialog_height(&mut window);
+        assert_eq!(mixed.height, deletion.height + px(progress_dialog_height()));
+        let cancel = window.debug_bounds("file-operation-cancel").unwrap();
+        assert!(cancel.top() > deletion.height && cancel.bottom() <= mixed.height);
         cx.update(|_, app| {
             assert_eq!(app.windows().len(), 2);
             assert_eq!(handle.read(app).unwrap().rows.len(), 2);
