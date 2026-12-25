@@ -10283,6 +10283,35 @@ mod tests {
     }
 
     #[gpui::test]
+    fn large_icon_gap_below_short_tile_neither_hovers_nor_selects(cx: &mut gpui::TestAppContext) {
+        let long_name = "b with a long filename that wraps onto multiple lines.txt";
+        let (_temp, view, cx) =
+            test_view_entity_with_mode(cx, &["a.txt", long_name], FileViewMode::LargeIcons);
+        let short = run_until_debug_bounds(cx, "explorer-large-icon-entry-0");
+        let tall = run_until_debug_bounds(cx, "explorer-large-icon-entry-1");
+        assert_eq!(short.top(), tall.top());
+        assert!(short.bottom() < tall.bottom());
+        let y = short.bottom() + (tall.bottom() - short.bottom()) / 2.0;
+        let gap = gpui::point(short.center().x, y);
+
+        for (position, expected) in [
+            (gpui::point(tall.center().x, y), Some(long_name)),
+            (short.center(), Some("a.txt")),
+            (gap, None),
+        ] {
+            cx.simulate_mouse_move(position, Option::<MouseButton>::None, Modifiers::default());
+            cx.run_until_parked();
+            cx.read_entity(&view, |view, _| {
+                assert_eq!(hovered_entry_name(view).as_deref(), expected);
+            });
+        }
+
+        cx.simulate_click(gap, Modifiers::default());
+        cx.run_until_parked();
+        cx.read_entity(&view, |view, _| assert!(selected_names(view).is_empty()));
+    }
+
+    #[gpui::test]
     fn details_name_hit_mouse_down_selects_immediately_without_rubber_band(
         cx: &mut gpui::TestAppContext,
     ) {

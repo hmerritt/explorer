@@ -294,7 +294,8 @@ impl LargeIconLayout {
         }
         let column = self.column_at_x(content_x)?;
         let ix = row * self.columns + column;
-        (ix < entry_count).then_some(ix)
+        // A wrapped filename can make the row taller than the tile under the pointer.
+        (ix < entry_count && content_y < bounds.top + self.tile_height(ix)?).then_some(ix)
     }
 
     fn column_at_x(&self, content_x: f32) -> Option<usize> {

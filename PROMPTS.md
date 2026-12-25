@@ -1,11 +1,11 @@
 ## 1
 
+- Currently you cannot middle-click the side-bar headings, e.g. Drives into a new tab. Let's make it so I can do this.
+
 - Google Drive icon has bas aliasing on the Large Icon view when in the Network page
-- Large Icons hover/select bug. I noticed when in Large Icons view, I can hover over the gap between an item and the row, and the hover bg is present, but when I click it will not select (selects only when cursor is on the thumbnail directly). Either select when the hover bg is showing, or do not show the hover bg in this situation. I would perfer to remove the hover bg in this situation, and keep the no selection as-is.
 - Trey icon functionality for all platforms
 - Integrated option for a keyboard mapping to open/focus existing explorer window
 - Git repo, show LoC for each subdirectory. "200,000 (1,230)", total (subdirectory). Take into account base .gitignore
-- Currently you cannot middle-click the side-bar headings, e.g. Drives into a new tab. Let's make it so I can do this.
 - Let's implement the "Details" right side-bar in the files panel
     - Details icon, which toggles the details sidebar should be right-aligned on the toolbar (same as Windows Explorer)
     - Shows inline properties for selection (or current directory)
