@@ -1,12 +1,69 @@
 ## 1
 
+- Delete window height is larger than the content being rendered
+- Google Drive icon has bas aliasing on the Large Icon view when in the Network page
+- Let's add the Large Icons variation of the home folders, Desktop, Documents, Downloads, Music, Pictures, Videos. keep the Details versions we currently have. Windows Explorer uses separate icon style for these when viewed in Large Icons. Previously I decided not to add these, but I have changed my mind, let's add them in now. I will privide the SVGs to use "./assets/icons/sidebar/large".
+- Large Icons hover/select bug. I noticed when in Large Icons view, I can hover over the gap between an item and the row, and the hover bg is present, but when I click it will not select (selects only when cursor is on the thumbnail directly). Either select when the hover bg is showing, or do not show the hover bg in this situation. I would perfer to remove the hover bg in this situation, and keep the no selection as-is.
+- Trey icon functionality for all platforms
+- Integrated option for a keyboard mapping to open/focus existing explorer window
+- Git repo, show LoC for each subdirectory. "200,000 (1,230)", total (subdirectory). Take into account base .gitignore
+- Properties icon in the toolbar is too visible, change the colour to an off-black so it is less pronounced
+- Currently you cannot middle-click the side-bar headings, e.g. Drives into a new tab. Let's make it so I can do this.
+- Let's implement the "Details" right side-bar in the files panel
+    - Details icon, which toggles the details sidebar should be right-aligned on the toolbar (same as Windows Explorer)
+    - Shows inline properties for selection (or current directory)
+    - Do not show while in the left side-bar headings pages (Pinned, Drives, etc...)
+- Things to optimise
+    - Optimise the speed of the copy verification
+    - Optimise
+- Implement Windows Powertoys "File Locksmith" within Explorer.
+    - A Windows-only feature
+    - Completely from sctatch, in rust
+    - Can be toggled in the settings as "view.file_locksmith: true/false"
+    - When enabled it renders an icon inbetween rename and delete on the toolbar
+    - Create a new lock icon in the stlye of the existing toolbar icons
+- Implement a "Power Rename" / "Bulk Rename" utility
+    - Use the same modern windows UI style as the Indexing window does
+    - Show name before and after current selection
+    - Regex match/replace
+    - Replace/With
+    - Case
+        - Same
+        - Lower
+        - Upper
+        - Title
+        - Sentence
+        - Snake
+        - Camel
+    - Remove
+        - First n
+        - Last n
+        - From (number)
+        - To (number)
+    - Add
+        - Prefix
+        - Insert - as position (number)
+        - Suffix
+    - Date
+    - Numbering
+        - Prefix/Suffix/Insert at
+        - Start
+        - Increment
+        - Pad
+        - Break
+- SFTP download + upload on change functionality. Copy WinSCP in this functionality. A file can be "opened" directly, which downloads it to a tempory location. If this file is edited, for example a textfile, it is then re-uploaded in-place.
+- Media server support (DLNA/UPnP)
+    - Add an option in both Drives and Netowrk (same as Connect for SFTP)
+    - The window automatically searches for available servers that can be viewed and saved
+    - Exact URI can be added manually
+    - Locations can be "saved" and get added to Network sidebar, same as SFTP locations
+
+## 2
+
 - Settings UI
     - The app already has a lot of power in JSON settings: view mode, hidden files, extensions, sidebar pins, WSL visibility, columns, native icons, context menu commands. A real settings window would make existing functionality discoverable immediately. This is probably the best 80/20 feature.
     - context-menu
         - Detect installed programs, suggest adding into menu
-
-## 2
-
 - Shell-extension system
 - Fix Chrome file drop not registering
 - UI refinement and improvements (tighten everything up, make it look nice)
