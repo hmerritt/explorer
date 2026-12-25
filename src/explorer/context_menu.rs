@@ -229,6 +229,7 @@ pub(super) enum ContextMenuCommand {
         paths: Vec<PathBuf>,
     },
     RunCustom {
+        hide_console: bool,
         executable: PathBuf,
         args: Vec<String>,
         targets: Vec<PathBuf>,
@@ -835,6 +836,7 @@ impl ExplorerView {
             ContextMenuCommand::NewFolder => self.create_new_folder(window, cx),
             ContextMenuCommand::Compress { paths } => self.compress_paths(paths, cx),
             ContextMenuCommand::RunCustom {
+                hide_console,
                 executable,
                 args,
                 targets,
@@ -842,7 +844,13 @@ impl ExplorerView {
             } => {
                 self.handle_custom_command_result(
                     &executable,
-                    run_custom_command(&executable, &args, &targets, &working_directory),
+                    run_custom_command(
+                        &executable,
+                        &args,
+                        &targets,
+                        &working_directory,
+                        hide_console,
+                    ),
                 );
             }
             ContextMenuCommand::EjectMountedVolume { path } => {
@@ -1194,7 +1202,10 @@ fn run_custom_command(
     args: &[String],
     targets: &[PathBuf],
     working_directory: &Path,
+    hide_console: bool,
 ) -> std::io::Result<()> {
+    #[cfg(not(windows))]
+    let _ = hide_console;
     run_custom_command_with(
         executable,
         args,
@@ -1204,6 +1215,13 @@ fn run_custom_command(
             let mut command = Command::new(executable);
             command.args(arguments);
             command.current_dir(working_directory);
+            #[cfg(windows)]
+            if hide_console {
+                use std::os::windows::process::CommandExt;
+                use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
+                command.creation_flags(CREATE_NO_WINDOW);
+            }
             command.spawn().map(|_| ())
         },
     )
@@ -2382,7 +2400,11 @@ fn configured_context_menu_item(
             })
         }
         CustomContextMenuItem::Item {
-            label, args, only, ..
+            label,
+            args,
+            hide_console,
+            only,
+            ..
         } => {
             if !context_menu_item_matches_only(only, target) {
                 return None;
@@ -2407,6 +2429,7 @@ fn configured_context_menu_item(
                 icon: Some(icon),
                 label: label.clone(),
                 command: ContextMenuCommand::RunCustom {
+                    hide_console: *hide_console,
                     executable,
                     // Resolve the omitted-args default using the menu's entry metadata.
                     // Explicit placeholders retain access to every selected target.
@@ -3050,6 +3073,7 @@ mod tests {
         selected_entries: Vec<FileEntry>,
     ) -> Vec<ContextMenuItem> {
         let configured = vec![CustomContextMenuItem::Item {
+            hide_console: false,
             in_paths: Vec::new(),
             label: label.to_owned(),
             exe: configured_executable_path(),
@@ -4636,6 +4660,7 @@ mod tests {
         let working_directory = PathBuf::from("invoked/folder");
         let configured = vec![
             CustomContextMenuItem::Item {
+                hide_console: true,
                 in_paths: Vec::new(),
                 label: "Inspect".to_owned(),
                 exe: executable.clone(),
@@ -4648,6 +4673,7 @@ mod tests {
                 label: "Tools".to_owned(),
                 icon: None,
                 items: vec![CustomContextMenuItem::Item {
+                    hide_console: false,
                     in_paths: Vec::new(),
                     label: "Deep inspect".to_owned(),
                     exe: executable.clone(),
@@ -4684,6 +4710,7 @@ mod tests {
                 command: ContextMenuCommand::RunCustom {
                     executable: command,
                     args,
+                    hide_console: true,
                     targets: command_targets,
                     working_directory: command_working_directory,
                 },
@@ -4729,6 +4756,7 @@ mod tests {
         let targets = vec![PathBuf::from("a.txt")];
         let configured = vec![
             CustomContextMenuItem::Item {
+                hide_console: false,
                 in_paths: Vec::new(),
                 label: "Image icon".to_owned(),
                 exe: command.clone(),
@@ -4737,6 +4765,7 @@ mod tests {
                 only: Vec::new(),
             },
             CustomContextMenuItem::Item {
+                hide_console: false,
                 in_paths: Vec::new(),
                 label: "Executable icon".to_owned(),
                 exe: command.clone(),
@@ -4784,6 +4813,7 @@ mod tests {
         let image_icon = unique_temp_dir("custom-submenu-image-icon").join("tools.ico");
         let targets = vec![PathBuf::from("a.txt")];
         let child = CustomContextMenuItem::Item {
+            hide_console: false,
             in_paths: Vec::new(),
             label: "Inspect".to_owned(),
             exe: executable,
@@ -4841,6 +4871,7 @@ mod tests {
         let action_url = "https://example.com/action.svg";
         let submenu_url = "https://example.com/submenu.ico";
         let child = CustomContextMenuItem::Item {
+            hide_console: false,
             in_paths: Vec::new(),
             label: "Inspect".to_owned(),
             exe: executable.clone(),
@@ -4850,6 +4881,7 @@ mod tests {
         };
         let configured = vec![
             CustomContextMenuItem::Item {
+                hide_console: false,
                 in_paths: Vec::new(),
                 label: "URL action".to_owned(),
                 exe: executable,
@@ -4901,6 +4933,7 @@ mod tests {
         let targets = vec![PathBuf::from("a.txt")];
         let configured = vec![
             CustomContextMenuItem::Item {
+                hide_console: false,
                 in_paths: Vec::new(),
                 label: "Missing".to_owned(),
                 exe: missing.clone(),
@@ -4909,6 +4942,7 @@ mod tests {
                 only: Vec::new(),
             },
             CustomContextMenuItem::Item {
+                hide_console: false,
                 in_paths: Vec::new(),
                 label: "Inspect".to_owned(),
                 exe: executable.clone(),
@@ -4922,6 +4956,7 @@ mod tests {
                 icon: None,
                 items: vec![
                     CustomContextMenuItem::Item {
+                        hide_console: false,
                         in_paths: Vec::new(),
                         label: "Missing child".to_owned(),
                         exe: missing.clone(),
@@ -4930,6 +4965,7 @@ mod tests {
                         only: Vec::new(),
                     },
                     CustomContextMenuItem::Item {
+                        hide_console: false,
                         in_paths: Vec::new(),
                         label: "Deep inspect".to_owned(),
                         exe: executable.clone(),
@@ -4944,6 +4980,7 @@ mod tests {
                 label: "Empty".to_owned(),
                 icon: None,
                 items: vec![CustomContextMenuItem::Item {
+                    hide_console: false,
                     in_paths: Vec::new(),
                     label: "Only missing".to_owned(),
                     exe: missing,
@@ -5231,6 +5268,7 @@ mod tests {
         let selected_entries = vec![FileEntry::test("README.TXT", false, Some(1), None)];
         let configured = vec![
             CustomContextMenuItem::Item {
+                hide_console: false,
                 in_paths: Vec::new(),
                 label: "Text tool".to_owned(),
                 exe: executable.clone(),
@@ -5239,6 +5277,7 @@ mod tests {
                 only: vec!["txt".to_owned(), ".MD".to_owned()],
             },
             CustomContextMenuItem::Item {
+                hide_console: false,
                 in_paths: Vec::new(),
                 label: "Image tool".to_owned(),
                 exe: executable.clone(),
@@ -5247,6 +5286,7 @@ mod tests {
                 only: vec!["png".to_owned()],
             },
             CustomContextMenuItem::Item {
+                hide_console: false,
                 in_paths: Vec::new(),
                 label: "Any tool".to_owned(),
                 exe: executable,
@@ -5570,6 +5610,7 @@ mod tests {
     fn configured_entry_only_filters_require_every_selected_file_to_match() {
         let executable = configured_executable_path();
         let configured = vec![CustomContextMenuItem::Item {
+            hide_console: false,
             in_paths: Vec::new(),
             label: "Code tool".to_owned(),
             exe: executable,
@@ -5644,6 +5685,7 @@ mod tests {
             label: "Tools".to_owned(),
             icon: None,
             items: vec![CustomContextMenuItem::Item {
+                hide_console: false,
                 in_paths: Vec::new(),
                 label: "Image tool".to_owned(),
                 exe: executable,
@@ -5681,6 +5723,7 @@ mod tests {
                 items: Vec::new(),
             },
             CustomContextMenuItem::Item {
+                hide_console: false,
                 in_paths: Vec::new(),
                 label: "Implicit entry-only".to_owned(),
                 exe: executable.clone(),
@@ -5689,6 +5732,7 @@ mod tests {
                 only: Vec::new(),
             },
             CustomContextMenuItem::Item {
+                hide_console: false,
                 in_paths: Vec::new(),
                 label: "Inspect directory".to_owned(),
                 exe: executable.clone(),
@@ -5697,6 +5741,7 @@ mod tests {
                 only: vec!["*directory".to_owned()],
             },
             CustomContextMenuItem::Item {
+                hide_console: false,
                 in_paths: Vec::new(),
                 label: "Png or directory".to_owned(),
                 exe: executable.clone(),
@@ -5705,6 +5750,7 @@ mod tests {
                 only: vec![".png".to_owned(), "*directory".to_owned()],
             },
             CustomContextMenuItem::Item {
+                hide_console: false,
                 in_paths: Vec::new(),
                 label: "Text-only directory".to_owned(),
                 exe: executable.clone(),
@@ -5713,6 +5759,7 @@ mod tests {
                 only: vec!["txt".to_owned()],
             },
             CustomContextMenuItem::Item {
+                hide_console: false,
                 in_paths: Vec::new(),
                 label: "Folder-only directory".to_owned(),
                 exe: executable,
@@ -5778,6 +5825,7 @@ mod tests {
         .unwrap();
         let targets = vec![PathBuf::from("a.txt")];
         let configured = vec![CustomContextMenuItem::Item {
+            hide_console: false,
             in_paths: Vec::new(),
             label: "Open in Zed".to_owned(),
             exe: executable.clone(),
@@ -6010,6 +6058,7 @@ mod tests {
                 Some(vec!["{paths}".to_owned()]),
             ] {
                 let configured = CustomContextMenuItem::Item {
+                    hide_console: false,
                     in_paths: Vec::new(),
                     label: "Inspect".to_owned(),
                     exe: configured_executable_path(),
@@ -6032,6 +6081,7 @@ mod tests {
                             executable,
                             args: command_args,
                             targets: command_targets,
+                            hide_console: false,
                             working_directory,
                         },
                     ..
@@ -6086,6 +6136,7 @@ mod tests {
             ),
         ] {
             let configured = CustomContextMenuItem::Item {
+                hide_console: false,
                 in_paths: Vec::new(),
                 label: "Inspect".to_owned(),
                 exe: configured_executable_path(),

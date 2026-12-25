@@ -203,6 +203,11 @@ Custom executables run in the context item's directory: a selected file's contai
 folder, a selected folder itself, or the current directory for a background menu.
 Multiple selections launch one process using the focused/right-clicked item's directory.
 
+On Windows, set `"hide_console": true` on a custom command to start it without a
+console window. This prevents a console flash when launching scripts. The setting
+defaults to `false`, leaves graphical windows visible, and has no effect on macOS
+or Linux.
+
 When `args` is omitted, selected file paths are passed automatically, in selection order;
 folder paths are excluded. When `args` is present, only the supplied arguments are used:
 

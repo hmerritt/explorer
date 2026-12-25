@@ -439,6 +439,7 @@ pub enum CustomContextMenuItem {
         exe: PathBuf,
         icon: Option<PathBuf>,
         args: Option<Vec<String>>,
+        hide_console: bool,
         only: Vec<String>,
     },
     Submenu {
@@ -484,6 +485,7 @@ fn default_context_menu_items_for(
             return vec![
                 if executable_available("7zG") {
                     CustomContextMenuItem::Item {
+                        hide_console: false,
                         in_paths: Vec::new(),
                         label: "Add to archive...".to_owned(),
                         exe: PathBuf::from("7zG"),
@@ -501,6 +503,7 @@ fn default_context_menu_items_for(
                     compress_context_menu_item()
                 },
                 CustomContextMenuItem::Item {
+                    hide_console: false,
                     in_paths: Vec::new(),
                     label: "Terminal".to_owned(),
                     exe: PathBuf::from("wt"),
@@ -519,6 +522,7 @@ fn default_context_menu_items_for(
                 ("Terminal", "Terminal", None)
             };
             CustomContextMenuItem::Item {
+                hide_console: false,
                 in_paths: Vec::new(),
                 label: label.to_owned(),
                 exe: PathBuf::from("/usr/bin/open"),
@@ -534,6 +538,7 @@ fn default_context_menu_items_for(
         ConfigPlatform::Linux => {
             if executable_available("ghostty") {
                 CustomContextMenuItem::Item {
+                    hide_console: false,
                     in_paths: Vec::new(),
                     label: "Ghostty".to_owned(),
                     exe: PathBuf::from("ghostty"),
@@ -543,6 +548,7 @@ fn default_context_menu_items_for(
                 }
             } else if executable_available("xdg-terminal-exec") {
                 CustomContextMenuItem::Item {
+                    hide_console: false,
                     in_paths: Vec::new(),
                     label: "Terminal".to_owned(),
                     exe: PathBuf::from("xdg-terminal-exec"),
@@ -552,6 +558,7 @@ fn default_context_menu_items_for(
                 }
             } else if executable_available("x-terminal-emulator") {
                 CustomContextMenuItem::Item {
+                    hide_console: false,
                     in_paths: Vec::new(),
                     label: "Terminal".to_owned(),
                     exe: PathBuf::from("x-terminal-emulator"),
@@ -641,6 +648,7 @@ impl Serialize for CustomContextMenuItem {
                 exe,
                 icon,
                 args,
+                hide_console,
                 only,
                 ..
             } => {
@@ -648,6 +656,7 @@ impl Serialize for CustomContextMenuItem {
                 if icon.is_some() {
                     length += 1;
                 }
+                length += usize::from(*hide_console);
                 if args.is_some() {
                     length += 1;
                 }
@@ -662,6 +671,9 @@ impl Serialize for CustomContextMenuItem {
                 }
                 if let Some(args) = args {
                     map.serialize_entry("args", args)?;
+                }
+                if *hide_console {
+                    map.serialize_entry("hide_console", hide_console)?;
                 }
                 if !only.is_empty() {
                     map.serialize_entry("only", only)?;
@@ -738,6 +750,11 @@ impl<'de> Deserialize<'de> for CustomContextMenuItem {
                 "contextmenu items cannot contain both action and items",
             ));
         }
+        if (action.is_some() || items.is_some()) && object.contains_key("hide_console") {
+            return Err(de::Error::custom(
+                "hide_console requires a contextmenu command",
+            ));
+        }
         if let Some(items) = items {
             let items = serde_json::from_value(items).map_err(de::Error::custom)?;
             return Ok(Self::Submenu {
@@ -790,7 +807,15 @@ impl<'de> Deserialize<'de> for CustomContextMenuItem {
             .transpose()
             .map_err(de::Error::custom)?;
 
+        let hide_console = object
+            .remove("hide_console")
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(de::Error::custom)?
+            .unwrap_or(false);
+
         Ok(Self::Item {
+            hide_console,
             in_paths,
             label,
             exe,
@@ -3621,6 +3646,7 @@ mod tests {
             ),
             vec![
                 CustomContextMenuItem::Item {
+                    hide_console: false,
                     in_paths: Vec::new(),
                     label: "Add to archive...".to_owned(),
                     exe: PathBuf::from("7zG"),
@@ -3635,6 +3661,7 @@ mod tests {
                     only: vec!["*file".to_owned(), "*folder".to_owned()],
                 },
                 CustomContextMenuItem::Item {
+                    hide_console: false,
                     in_paths: Vec::new(),
                     label: "Terminal".to_owned(),
                     exe: PathBuf::from("wt"),
@@ -3663,6 +3690,7 @@ mod tests {
             vec![
                 compress_context_menu_item(),
                 CustomContextMenuItem::Item {
+                    hide_console: false,
                     in_paths: Vec::new(),
                     label: "cmux".to_owned(),
                     exe: PathBuf::from("/usr/bin/open"),
@@ -3808,6 +3836,7 @@ mod tests {
         let mut windows_settings = ExplorerSettings {
             contextmenu: ContextMenuSettings {
                 items: vec![CustomContextMenuItem::Item {
+                    hide_console: false,
                     in_paths: Vec::new(),
                     label: "Ghostty".to_owned(),
                     exe: PathBuf::from("ghostty"),
@@ -3821,6 +3850,28 @@ mod tests {
         let original = windows_settings.contextmenu.clone();
         migrate_settings_for_platform(&mut windows_settings, ConfigPlatform::Windows);
         assert_eq!(windows_settings.contextmenu, original);
+    }
+
+    #[test]
+    fn context_menu_hide_console_is_opt_in_and_round_trips() {
+        let mut command = serde_json::json!({"label":"Tool", "exe":"tool"});
+        for value in [None, Some(false), Some(true)] {
+            if let Some(enabled) = value {
+                command["hide_console"] = enabled.into();
+            }
+            let item: CustomContextMenuItem = serde_json::from_value(command.clone()).unwrap();
+            let saved = serde_json::to_value(&item).unwrap();
+            assert_eq!(
+                saved.get("hide_console").and_then(|v| v.as_bool()),
+                value.filter(|v| *v)
+            );
+            assert_eq!(
+                serde_json::from_value::<CustomContextMenuItem>(saved).unwrap(),
+                item
+            );
+        }
+        command["hide_console"] = "true".into();
+        assert!(serde_json::from_value::<CustomContextMenuItem>(command).is_err());
     }
 
     #[test]
@@ -5211,6 +5262,7 @@ mod tests {
             contextmenu: ContextMenuSettings {
                 items: vec![
                     CustomContextMenuItem::Item {
+                        hide_console: false,
                         in_paths: Vec::new(),
                         label: "Missing absolute".to_owned(),
                         exe: missing_absolute.clone(),
@@ -5219,6 +5271,7 @@ mod tests {
                         only: Vec::new(),
                     },
                     CustomContextMenuItem::Item {
+                        hide_console: false,
                         in_paths: Vec::new(),
                         label: "Missing PATH command".to_owned(),
                         exe: PathBuf::from("definitely-not-an-explorer-test-command"),
@@ -5284,6 +5337,7 @@ mod tests {
         let settings = ExplorerSettings {
             contextmenu: ContextMenuSettings {
                 items: vec![CustomContextMenuItem::Item {
+                    hide_console: false,
                     in_paths: Vec::new(),
                     label: "Known tool".to_owned(),
                     exe: PathBuf::from("~/bin/known-tool"),
@@ -5511,6 +5565,7 @@ mod tests {
         let settings = ExplorerSettings {
             contextmenu: ContextMenuSettings {
                 items: vec![CustomContextMenuItem::Item {
+                    hide_console: false,
                     in_paths: Vec::new(),
                     label: "Inspect".to_owned(),
                     exe: PathBuf::from("~/bin/inspect"),
