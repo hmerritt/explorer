@@ -1,5 +1,4 @@
-use crate::explorer::constants::FILE_ICON_SIZE;
-use crate::explorer::constants::SIDEBAR_ICON_SIZE;
+use crate::explorer::constants::{FILE_ICON_SIZE, LARGE_ICON_SIZE, SIDEBAR_ICON_SIZE};
 use std::{
     path::Path,
     sync::{Arc, LazyLock},
@@ -163,6 +162,12 @@ png_icon!(DOWNLOADS_SIDEBAR_ICON, "sidebar", "downloads.png");
 png_icon!(MUSIC_SIDEBAR_ICON, "sidebar", "music.png");
 png_icon!(PICTURES_SIDEBAR_ICON, "sidebar", "pictures.png");
 png_icon!(VIDEOS_SIDEBAR_ICON, "sidebar", "videos.png");
+png_icon!(LARGE_DESKTOP_ICON, "sidebar/large", "desktop.png");
+png_icon!(LARGE_DOCUMENTS_ICON, "sidebar/large", "documents.png");
+png_icon!(LARGE_DOWNLOADS_ICON, "sidebar/large", "downloads.png");
+png_icon!(LARGE_MUSIC_ICON, "sidebar/large", "music.png");
+png_icon!(LARGE_PICTURES_ICON, "sidebar/large", "pictures.png");
+png_icon!(LARGE_VIDEOS_ICON, "sidebar/large", "videos.png");
 svg_icon!(GOOGLE_DRIVE_ICON, "sidebar", "google_drive.svg");
 svg_icon!(ONEDRIVE_ICON, "sidebar", "onedrive.svg");
 
@@ -564,6 +569,22 @@ pub(super) fn directory_kind_icon_sized(kind: DirectoryKind, size: f32) -> AnyEl
     image_icon(directory_kind_image(kind), size, size)
 }
 
+pub(super) fn large_home_folder_icon(kind: DirectoryKind) -> Option<AnyElement> {
+    large_home_folder_image(kind).map(|image| image_icon(image, LARGE_ICON_SIZE, LARGE_ICON_SIZE))
+}
+
+fn large_home_folder_image(kind: DirectoryKind) -> Option<Arc<Image>> {
+    Some(match kind {
+        DirectoryKind::Desktop => LARGE_DESKTOP_ICON.clone(),
+        DirectoryKind::Documents => LARGE_DOCUMENTS_ICON.clone(),
+        DirectoryKind::Downloads => LARGE_DOWNLOADS_ICON.clone(),
+        DirectoryKind::Music => LARGE_MUSIC_ICON.clone(),
+        DirectoryKind::Pictures => LARGE_PICTURES_ICON.clone(),
+        DirectoryKind::Videos => LARGE_VIDEOS_ICON.clone(),
+        _ => return None,
+    })
+}
+
 fn directory_kind_image(kind: DirectoryKind) -> Arc<Image> {
     match kind {
         DirectoryKind::Home => FOLDER_ICON.clone(),
@@ -685,6 +706,33 @@ mod tests {
         assert!(!DRIVE_DISC_ICON_BYTES.is_empty());
         assert!(!BLU_RAY_DISC_ICON_BYTES.is_empty());
         assert!(!DVD_DISC_ICON_BYTES.is_empty());
+    }
+
+    #[test]
+    fn known_home_folders_have_separate_large_and_small_images() {
+        use DirectoryKind::*;
+        for (kind, large, small) in [
+            (Desktop, &LARGE_DESKTOP_ICON, &DESKTOP_SIDEBAR_ICON),
+            (Documents, &LARGE_DOCUMENTS_ICON, &DOCUMENTS_SIDEBAR_ICON),
+            (Downloads, &LARGE_DOWNLOADS_ICON, &DOWNLOADS_SIDEBAR_ICON),
+            (Music, &LARGE_MUSIC_ICON, &MUSIC_SIDEBAR_ICON),
+            (Pictures, &LARGE_PICTURES_ICON, &PICTURES_SIDEBAR_ICON),
+            (Videos, &LARGE_VIDEOS_ICON, &VIDEOS_SIDEBAR_ICON),
+        ] {
+            let image = large_home_folder_image(kind).unwrap();
+            assert_eq!(image.format, ImageFormat::Png);
+            assert_eq!(image.id(), large.id());
+            assert_eq!(directory_kind_image(kind).id(), small.id());
+            assert_ne!(image.id(), small.id());
+        }
+    }
+
+    #[test]
+    fn other_directory_kinds_keep_their_existing_icons() {
+        use DirectoryKind::*;
+        for kind in [Home, Applications, Bin, Drive, DriveWindows, DriveWsl] {
+            assert!(large_home_folder_image(kind).is_none());
+        }
     }
 
     #[test]

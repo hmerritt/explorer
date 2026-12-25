@@ -87,7 +87,7 @@ use crate::explorer::{
         drive_icon, drive_windows_icon, drive_wsl_icon_for_path, drive_wsl_icon_sized_for_path,
         drives_group_icon, executable_icon_sized, file_icon, file_icon_for_path, file_icon_sized,
         folder_icon, folder_icon_sized, google_drive_icon, google_drive_icon_sized, image_icon,
-        large_file_icon_for_path_sized, nav_icon_font, network_drive_icon,
+        large_file_icon_for_path_sized, large_home_folder_icon, nav_icon_font, network_drive_icon,
         network_drive_icon_sized, network_group_icon, onedrive_icon, onedrive_icon_sized,
         pinned_group_icon, portable_device_icon, portable_device_icon_sized,
     },
@@ -3959,6 +3959,11 @@ impl ExplorerView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let selected = self.entry_is_selected(ix);
+        let icon = match item.kind {
+            SidebarItemKind::Directory(kind) => large_home_folder_icon(kind),
+            _ => None,
+        }
+        .unwrap_or_else(|| sidebar_group_item_icon_sized(&item, LARGE_ICON_SIZE));
         let mut tile = div()
             .id(("explorer-sidebar-group-entry", ix))
             .debug_selector(move || format!("explorer-sidebar-group-entry-{ix}"))
@@ -3984,7 +3989,7 @@ impl ExplorerView {
                 this.hover(|style| style.bg(rgb(FILE_ENTRY_HOVER_BG)))
             })
             .cursor_default()
-            .child(sidebar_group_item_icon_sized(&item, LARGE_ICON_SIZE))
+            .child(icon)
             .child(
                 div()
                     .mt(px(LARGE_ICON_TEXT_TOP_GAP))
@@ -8587,7 +8592,11 @@ fn large_entry_icon(
                 DirectoryKind::Drive | DirectoryKind::DriveWindows => {
                     return directory_kind_icon_sized(kind, LARGE_ICON_SIZE);
                 }
-                _ => {}
+                _ => {
+                    if let Some(icon) = large_home_folder_icon(kind) {
+                        return icon;
+                    }
+                }
             }
         } else if wsl_distro_kind_for_path(&entry.path).is_some() {
             return drive_wsl_icon_sized_for_path(&entry.path, LARGE_ICON_SIZE);
