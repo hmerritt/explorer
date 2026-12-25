@@ -7,7 +7,6 @@
 - Trey icon functionality for all platforms
 - Integrated option for a keyboard mapping to open/focus existing explorer window
 - Git repo, show LoC for each subdirectory. "200,000 (1,230)", total (subdirectory). Take into account base .gitignore
-- Properties icon in the toolbar is too visible, change the colour to an off-black so it is less pronounced
 - Currently you cannot middle-click the side-bar headings, e.g. Drives into a new tab. Let's make it so I can do this.
 - Let's implement the "Details" right side-bar in the files panel
     - Details icon, which toggles the details sidebar should be right-aligned on the toolbar (same as Windows Explorer)

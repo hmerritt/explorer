@@ -6508,6 +6508,9 @@ fn utility_icon_button(
             gpui::img(icon)
                 .w(px(16.0))
                 .h(px(16.0))
+                .when(enabled && id == "utility-properties", |this| {
+                    this.opacity(0.75)
+                })
                 .when(!enabled, |this| this.opacity(0.4)),
         )
         .into_any_element()
