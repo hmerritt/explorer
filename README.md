@@ -139,6 +139,36 @@ On Linux without a compatible panel, closing the last window exits Explorer.
 Set `app.tray` to `false` to disable the icon. Changes take effect after you
 exit and restart Explorer. The macOS Dock continues to work either way.
 
+### Global keyboard shortcut
+
+To bring Explorer forward from another app, choose **Settings** in the tray
+menu and add a key combination to the `app` section of `settings.json`:
+
+```json
+{
+    "app": {
+        "global_shortcut": "Ctrl+Alt+E"
+    }
+}
+```
+
+The shortcut is off by default. Save the file to apply a change immediately,
+or remove `global_shortcut` to release the keys. Use modifiers such as `Ctrl`,
+`Alt`, `Shift`, `Cmd` (macOS) or `Super` (Linux) followed by one key. Choose
+a combination that other apps and the desktop leave free. If a change fails,
+Explorer reports the error and keeps the previous shortcut when possible.
+
+While Explorer is running, the shortcut works like **Open** in the tray menu.
+It restores the last active file window or opens one at `app.start`, even if
+`app.new_window_behaviour` is `"open"`. It also works with the tray disabled
+while a window is open. Exiting Explorer releases the shortcut.
+
+On macOS, Windows and Linux X11, Explorer registers the keys directly. On
+Linux Wayland, the desktop must support the Global Shortcuts portal. The
+desktop may ask for approval, assign different keys or limit window focus.
+
+### Settings examples
+
 Minimal example:
 
 ```json

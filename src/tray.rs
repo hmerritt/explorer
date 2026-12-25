@@ -18,7 +18,6 @@ mod platform;
 mod platform;
 
 pub(crate) fn initialize(cx: &mut App) -> Result<(), String> {
-    cx.set_global(AboutWindowRegistry { handle: None });
     platform::initialize(cx)
 }
 
@@ -122,6 +121,7 @@ fn menu_commands() -> impl Iterator<Item = Option<(TrayEvent, String)>> {
     })
 }
 
+#[derive(Default)]
 struct AboutWindowRegistry {
     handle: Option<WindowHandle<AboutUpdateWindow>>,
 }
@@ -155,11 +155,19 @@ fn open_settings(cx: &mut App) {
         .global::<crate::settings::SettingsState>()
         .settings_path();
     if let Err(error) = open_settings_file_with(path, |path| open::that_detached(path)) {
-        #[cfg(target_os = "windows")]
-        platform::show_error_dialog(&error);
-        #[cfg(not(target_os = "windows"))]
-        open_about_window(AboutMode::SettingsError(error.into()), cx);
+        show_settings_error(error, cx);
     }
+}
+
+pub(crate) fn show_settings_error(error: String, cx: &mut App) {
+    // MessageBoxW runs a nested message loop. On the UI thread it can
+    // dispatch GPUI work while the settings observer still borrows the app.
+    #[cfg(target_os = "windows")]
+    cx.background_executor()
+        .spawn(async move { platform::show_error_dialog(&error) })
+        .detach();
+    #[cfg(not(target_os = "windows"))]
+    open_about_window(AboutMode::SettingsError(error.into()), cx);
 }
 
 fn open_settings_file_with(
@@ -366,7 +374,7 @@ fn tray_button(id: &'static str, label: &'static str) -> gpui::Stateful<gpui::Di
 }
 
 fn open_about_window(mode: AboutMode, cx: &mut App) {
-    if let Some(handle) = cx.global::<AboutWindowRegistry>().handle
+    if let Some(handle) = cx.default_global::<AboutWindowRegistry>().handle
         && handle
             .update(cx, |view, window, cx| {
                 view.show_mode(mode.clone(), cx);

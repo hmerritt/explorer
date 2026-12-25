@@ -9,6 +9,8 @@ mod epub_reader;
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 mod explorer;
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+mod global_shortcut;
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 mod http_client;
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 #[path = "image/mod.rs"]

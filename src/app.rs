@@ -92,7 +92,7 @@ pub(crate) struct Explorer {
 struct ExplorerWindowRegistry {
     /// Explorer windows in most-recently-active order. Handles do not keep windows alive.
     order: Vec<WindowHandle<Explorer>>,
-    tray_open_pending: bool,
+    open_or_focus_pending: bool,
 }
 
 impl Global for ExplorerWindowRegistry {}
@@ -664,7 +664,7 @@ fn open_explorer_window(cx: &mut App) {
     open_start_window(false, None, cx);
 }
 
-fn open_start_window(from_tray: bool, token: Option<String>, cx: &mut App) {
+fn open_start_window(reuse_existing: bool, token: Option<String>, cx: &mut App) {
     let start = cx.global::<SettingsState>().value.app.start.clone();
     cx.spawn(async move |cx| {
         let (path, state) = cx
@@ -677,8 +677,9 @@ fn open_start_window(from_tray: bool, token: Option<String>, cx: &mut App) {
             })
             .await;
         let _ = cx.update(|cx| {
-            if from_tray {
-                cx.global_mut::<ExplorerWindowRegistry>().tray_open_pending = false;
+            if reuse_existing {
+                cx.global_mut::<ExplorerWindowRegistry>()
+                    .open_or_focus_pending = false;
                 if focus_existing_window(token.as_deref(), cx) {
                     return;
                 }
@@ -686,7 +687,7 @@ fn open_start_window(from_tray: bool, token: Option<String>, cx: &mut App) {
             cx.set_global(crate::settings::StartupPath(path.clone()));
             let bounds = startup_window_bounds(cx, state);
             let handle = open_explorer_window_at(path, bounds, None, cx);
-            if from_tray {
+            if reuse_existing {
                 let _ = handle.update(cx, |_, window, _| activate_window(window, token.as_deref()));
             }
         });
@@ -837,10 +838,11 @@ fn focus_existing_window(token: Option<&str>, cx: &mut App) -> bool {
 
 pub(crate) fn open_or_focus_explorer_window(token: Option<String>, cx: &mut App) {
     if !focus_existing_window(token.as_deref(), cx)
-        && !cx.global::<ExplorerWindowRegistry>().tray_open_pending
+        && !cx.global::<ExplorerWindowRegistry>().open_or_focus_pending
     {
-        // Validating the start folder is asynchronous. Coalesce repeated tray clicks.
-        cx.global_mut::<ExplorerWindowRegistry>().tray_open_pending = true;
+        // Coalesce tray clicks and shortcut presses while validating the start folder.
+        cx.global_mut::<ExplorerWindowRegistry>()
+            .open_or_focus_pending = true;
         open_start_window(true, token, cx);
     }
     cx.activate(true);
@@ -1846,6 +1848,8 @@ pub fn run(args: Vec<OsString>) {
                 eprintln!("Explorer tray initialization failed: {error}");
             }
         }
+
+        crate::global_shortcut::initialize(cx);
 
         if let Some(primary) = single_instance_primary {
             install_single_instance_server(primary, cx);

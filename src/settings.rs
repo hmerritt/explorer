@@ -282,14 +282,19 @@ impl Serialize for SerializableAppSettings<'_> {
     where
         S: Serializer,
     {
-        let mut map =
-            serializer.serialize_map(Some(5 + usize::from(self.settings.copy_verify.is_some())))?;
+        let mut map = serializer.serialize_map(Some(
+            5 + usize::from(self.settings.copy_verify.is_some())
+                + usize::from(self.settings.global_shortcut.is_some()),
+        ))?;
         map.serialize_entry(
             "cache_cleanup_interval_days",
             &self.settings.cache_cleanup_interval_days,
         )?;
         if let Some(verify) = self.settings.copy_verify {
             map.serialize_entry("copy_verify", &verify)?;
+        }
+        if let Some(shortcut) = &self.settings.global_shortcut {
+            map.serialize_entry("global_shortcut", shortcut)?;
         }
         map.serialize_entry("new_window_behaviour", &self.settings.new_window_behaviour)?;
         map.serialize_entry("tray", &self.settings.tray)?;
@@ -842,6 +847,9 @@ pub struct AppSettings {
     pub cache_cleanup_interval_days: u32,
     #[serde(default, deserialize_with = "deserialize_copy_verify")]
     pub copy_verify: Option<bool>,
+    /// Validate separately so a bad binding can't discard unrelated preferences
+    /// or get rewritten as a request to unregister a working shortcut.
+    pub global_shortcut: Option<Value>,
     #[serde(default)]
     pub new_window_behaviour: NewWindowBehaviour,
     /// Keep Explorer available from the system tray after its windows close.
@@ -1151,6 +1159,7 @@ impl Default for AppSettings {
         Self {
             cache_cleanup_interval_days: DEFAULT_CACHE_CLEANUP_INTERVAL_DAYS,
             copy_verify: None,
+            global_shortcut: None,
             new_window_behaviour: NewWindowBehaviour::Focus,
             tray: default_tray_enabled(),
             start: default_app_start_path(),
@@ -4111,6 +4120,21 @@ mod tests {
             r#"{"app":{"ytdlp_options":["--format",42]}}"#,
         ] {
             assert!(serde_json::from_str::<ExplorerSettings>(invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn global_shortcut_survives_normalization_without_affecting_other_settings() {
+        let defaults = settings_document(&ExplorerSettings::default());
+        assert!(defaults["app"].get("global_shortcut").is_none());
+        for binding in [serde_json::json!("Ctrl+Alt+E"), serde_json::json!(false)] {
+            let mut document = serde_json::json!({
+                "app": { "global_shortcut": binding, "tray": false }
+            });
+            let settings: ExplorerSettings = serde_json::from_value(document.clone()).unwrap();
+            assert!(!settings.app.tray);
+            sync_settings_document(&mut document, &settings);
+            assert_eq!(document["app"]["global_shortcut"], binding);
         }
     }
 

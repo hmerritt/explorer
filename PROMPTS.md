@@ -1,7 +1,7 @@
 ## 1
 
-- Integrated option for a keyboard mapping to open/focus existing explorer window
 - Git repo, show LoC for each subdirectory. "200,000 (1,230)", total (subdirectory). Take into account base .gitignore
+
 - Things to optimise
     - Optimise the speed of the copy verification
 - SFTP download + upload on change functionality. Copy WinSCP in this functionality. A file can be "opened" directly, which downloads it to a tempory location. If this file is edited, for example a textfile, it is then re-uploaded in-place.
