@@ -469,10 +469,7 @@ fn program(request: &WorkerRequest) -> VecDeque<Step> {
 pub(super) fn prepare(request: &WorkerRequest, config: &Path) -> Result<(), String> {
     let mut settings = crate::settings::ExplorerSettings::default();
     settings.app.start = program(request).front().unwrap().expected.path.clone();
-    #[cfg(target_os = "windows")]
-    {
-        settings.app.tray = false;
-    }
+    settings.app.tray = false;
     settings.view.mode = if request.scenario.view == "large_icons" {
         crate::settings::FileViewMode::LargeIcons
     } else {

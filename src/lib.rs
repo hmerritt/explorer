@@ -24,7 +24,9 @@ mod persistence;
 mod settings;
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 mod startup_trace;
-#[cfg(any(target_os = "windows", test))]
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+mod tray;
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 mod update_check;
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 mod window_chrome;
@@ -34,8 +36,6 @@ mod window_state;
 mod windows_file_associations;
 #[cfg(any(target_os = "windows", test))]
 mod windows_squirrel;
-#[cfg(target_os = "windows")]
-mod windows_tray;
 
 // GPUI is vendored outside the workspace. Include its native move regression
 // here so the standard application test run also exercises the backend helper.

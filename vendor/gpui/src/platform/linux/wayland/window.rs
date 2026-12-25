@@ -924,6 +924,14 @@ impl PlatformWindow for WaylandWindow {
         None
     }
 
+    #[cfg(target_os = "linux")]
+    fn activate_with_token(&self, token: String) {
+        let state = self.borrow();
+        if let Some(activation) = &state.globals.activation {
+            activation.activate(token, &state.surface);
+        }
+    }
+
     fn activate(&self) {
         // Try to request an activation token. Even though the activation is likely going to be rejected,
         // KWin and Mutter can use the app_id to visually indicate we're requesting attention.

@@ -127,6 +127,18 @@ edits can require more free space.
 - Linux: `${XDG_CONFIG_HOME:-~/.config}/explorer/settings.json`
 - Windows: `%USERPROFILE%/.config/explorer/settings.json`
 
+Explorer shows a tray icon by default in the Windows notification area, the
+macOS menu bar, and Linux panels that support StatusNotifierItem. Click the
+icon to focus the last active Explorer window or open a fresh window at
+`app.start`. Right-click (or Control-click on macOS) for the version and About,
+Open, Settings, Check for updates, and Exit. Some Linux panels show the menu
+on every click. Choose Open there.
+
+Closing the last window leaves Explorer running when the tray is available.
+On Linux without a compatible panel, closing the last window exits Explorer.
+Set `app.tray` to `false` to disable the icon. Changes take effect after you
+exit and restart Explorer. The macOS Dock continues to work either way.
+
 Minimal example:
 
 ```json

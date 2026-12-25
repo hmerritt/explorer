@@ -301,10 +301,7 @@ fn write_settings(config: &Path, scenario: &Scenario, path: &Path) -> Result<(),
     fs::create_dir_all(config).map_err(|e| e.to_string())?;
     let mut settings = crate::settings::ExplorerSettings::default();
     settings.app.start = path.to_path_buf();
-    #[cfg(target_os = "windows")]
-    {
-        settings.app.tray = scenario.tray;
-    }
+    settings.app.tray = scenario.tray;
     settings.view.mode = if scenario.large_icons {
         crate::settings::FileViewMode::LargeIcons
     } else {

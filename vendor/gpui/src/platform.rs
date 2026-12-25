@@ -169,7 +169,6 @@ pub(crate) trait Platform: 'static {
     fn run(&self, on_finish_launching: Box<dyn 'static + FnOnce()>);
     fn quit(&self);
     /// Controls whether closing the final native window terminates the process.
-    /// Platforms other than Windows keep their existing behavior.
     fn set_quit_on_last_window_closed(&self, _quit: bool) {}
     fn restart(&self, binary_path: Option<PathBuf>);
     fn activate(&self, ignoring_other_apps: bool);
@@ -493,6 +492,10 @@ pub(crate) trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
         answers: &[PromptButton],
     ) -> Option<oneshot::Receiver<usize>>;
     fn activate(&self);
+    #[cfg(target_os = "linux")]
+    fn activate_with_token(&self, _token: String) {
+        self.activate();
+    }
     fn is_active(&self) -> bool;
     fn is_hovered(&self) -> bool;
     fn set_title(&mut self, title: &str);

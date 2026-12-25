@@ -92,6 +92,7 @@ pub(crate) struct Explorer {
 struct ExplorerWindowRegistry {
     /// Explorer windows in most-recently-active order. Handles do not keep windows alive.
     order: Vec<WindowHandle<Explorer>>,
+    tray_open_pending: bool,
 }
 
 impl Global for ExplorerWindowRegistry {}
@@ -660,6 +661,10 @@ fn try_open_explorer_window_at(
 }
 
 fn open_explorer_window(cx: &mut App) {
+    open_start_window(false, None, cx);
+}
+
+fn open_start_window(from_tray: bool, token: Option<String>, cx: &mut App) {
     let start = cx.global::<SettingsState>().value.app.start.clone();
     cx.spawn(async move |cx| {
         let (path, state) = cx
@@ -672,9 +677,18 @@ fn open_explorer_window(cx: &mut App) {
             })
             .await;
         let _ = cx.update(|cx| {
+            if from_tray {
+                cx.global_mut::<ExplorerWindowRegistry>().tray_open_pending = false;
+                if focus_existing_window(token.as_deref(), cx) {
+                    return;
+                }
+            }
             cx.set_global(crate::settings::StartupPath(path.clone()));
             let bounds = startup_window_bounds(cx, state);
-            open_explorer_window_at(path, bounds, None, cx);
+            let handle = open_explorer_window_at(path, bounds, None, cx);
+            if from_tray {
+                let _ = handle.update(cx, |_, window, _| activate_window(window, token.as_deref()));
+            }
         });
     })
     .detach();
@@ -791,17 +805,26 @@ fn handle_explorer_launch_request(cx: &mut App) {
     match cx.global::<SettingsState>().value.app.new_window_behaviour {
         NewWindowBehaviour::Open => open_explorer_window(cx),
         NewWindowBehaviour::Focus => {
-            if !focus_existing_window(cx) {
+            if !focus_existing_window(None, cx) {
                 open_explorer_window(cx);
             }
         }
     }
 }
 
-fn focus_existing_window(cx: &mut App) -> bool {
+fn activate_window(window: &Window, _token: Option<&str>) {
+    #[cfg(target_os = "linux")]
+    if let Some(token) = _token {
+        window.activate_window_with_token(token.to_owned());
+        return;
+    }
+    window.activate_window();
+}
+
+fn focus_existing_window(token: Option<&str>, cx: &mut App) -> bool {
     for handle in registered_explorer_windows(cx) {
         if handle
-            .update(cx, |_, window, _| window.activate_window())
+            .update(cx, |_, window, _| activate_window(window, token))
             .is_ok()
         {
             mark_explorer_window_active(handle, cx);
@@ -812,15 +835,18 @@ fn focus_existing_window(cx: &mut App) -> bool {
     false
 }
 
-#[cfg(target_os = "windows")]
-pub(crate) fn open_or_focus_explorer_window(cx: &mut App) {
-    if !focus_existing_window(cx) {
-        open_explorer_window(cx);
+pub(crate) fn open_or_focus_explorer_window(token: Option<String>, cx: &mut App) {
+    if !focus_existing_window(token.as_deref(), cx)
+        && !cx.global::<ExplorerWindowRegistry>().tray_open_pending
+    {
+        // Validating the start folder is asynchronous. Coalesce repeated tray clicks.
+        cx.global_mut::<ExplorerWindowRegistry>().tray_open_pending = true;
+        open_start_window(true, token, cx);
     }
     cx.activate(true);
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 pub(crate) fn apply_tray_initialization_result(
     result: Result<(), String>,
     cx: &mut App,
@@ -1814,13 +1840,10 @@ pub fn run(args: Vec<OsString>) {
     app.run(move |cx: &mut App| {
         initialize_application(cx, args.clone(), single_instance_primary.is_some());
 
-        #[cfg(target_os = "windows")]
         if cx.global::<SettingsState>().value.app.tray {
             let _span = crate::startup_trace::Span::new("tray_initialization");
-            if let Err(error) =
-                crate::windows_tray::initialize(cx)
-            {
-                eprintln!("Explorer tray initialization failed; closing the final window will still exit: {error}");
+            if let Err(error) = crate::tray::initialize(cx) {
+                eprintln!("Explorer tray initialization failed: {error}");
             }
         }
 
@@ -3182,7 +3205,7 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     #[gpui::test]
     fn tray_lifecycle_policy_retains_last_window_only_after_success(cx: &mut TestAppContext) {
         cx.update(|app| {
@@ -3192,7 +3215,7 @@ mod tests {
         });
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     #[gpui::test]
     fn tray_initialization_failure_preserves_last_window_exit(cx: &mut TestAppContext) {
         cx.update(|app| {
@@ -3201,7 +3224,7 @@ mod tests {
         });
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     #[gpui::test]
     fn explicit_quit_still_runs_shutdown_with_last_window_exit_disabled(cx: &mut TestAppContext) {
         let did_quit = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -3250,6 +3273,31 @@ mod tests {
                 .expect("read active state")
         );
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[gpui::test]
+    fn tray_open_coalesces_clicks_and_focuses_even_with_open_preference(cx: &mut TestAppContext) {
+        initialize_test_explorer_app(cx);
+        let dir = tempfile::tempdir().unwrap();
+        cx.set_global(SettingsState::for_test(settings_with_launch_behaviour(
+            NewWindowBehaviour::Open,
+            dir.path().to_owned(),
+        )));
+        cx.update(|cx| {
+            open_or_focus_explorer_window(None, cx);
+            open_or_focus_explorer_window(None, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.windows().len(), 1);
+        cx.update(|cx| open_or_focus_explorer_window(None, cx));
+        cx.run_until_parked();
+        assert_eq!(cx.windows().len(), 1);
+        cx.windows()[0]
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.update(|cx| open_or_focus_explorer_window(None, cx));
+        cx.run_until_parked();
+        assert_eq!(cx.windows().len(), 1);
     }
 
     #[gpui::test]

@@ -4729,6 +4729,12 @@ impl Window {
         subscription
     }
 
+    /// Use an activation token supplied by the desktop on Wayland.
+    #[cfg(target_os = "linux")]
+    pub fn activate_window_with_token(&self, token: String) {
+        self.platform_window.activate_with_token(token);
+    }
+
     /// Focus the current window and bring it to the foreground at the platform level.
     pub fn activate_window(&self) {
         self.platform_window.activate();

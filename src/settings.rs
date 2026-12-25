@@ -282,10 +282,8 @@ impl Serialize for SerializableAppSettings<'_> {
     where
         S: Serializer,
     {
-        let mut map = serializer.serialize_map(Some(
-            4 + usize::from(cfg!(target_os = "windows"))
-                + usize::from(self.settings.copy_verify.is_some()),
-        ))?;
+        let mut map =
+            serializer.serialize_map(Some(5 + usize::from(self.settings.copy_verify.is_some())))?;
         map.serialize_entry(
             "cache_cleanup_interval_days",
             &self.settings.cache_cleanup_interval_days,
@@ -294,7 +292,6 @@ impl Serialize for SerializableAppSettings<'_> {
             map.serialize_entry("copy_verify", &verify)?;
         }
         map.serialize_entry("new_window_behaviour", &self.settings.new_window_behaviour)?;
-        #[cfg(target_os = "windows")]
         map.serialize_entry("tray", &self.settings.tray)?;
         map.serialize_entry(
             "start",
@@ -847,8 +844,7 @@ pub struct AppSettings {
     pub copy_verify: Option<bool>,
     #[serde(default)]
     pub new_window_behaviour: NewWindowBehaviour,
-    /// Keep Explorer available from the Windows notification area after its windows close.
-    #[cfg(target_os = "windows")]
+    /// Keep Explorer available from the system tray after its windows close.
     #[serde(default = "default_tray_enabled")]
     pub tray: bool,
     #[serde(
@@ -1156,7 +1152,6 @@ impl Default for AppSettings {
             cache_cleanup_interval_days: DEFAULT_CACHE_CLEANUP_INTERVAL_DAYS,
             copy_verify: None,
             new_window_behaviour: NewWindowBehaviour::Focus,
-            #[cfg(target_os = "windows")]
             tray: default_tray_enabled(),
             start: default_app_start_path(),
             ytdlp_options: default_ytdlp_options(),
@@ -1164,7 +1159,6 @@ impl Default for AppSettings {
     }
 }
 
-#[cfg(target_os = "windows")]
 const fn default_tray_enabled() -> bool {
     true
 }
@@ -4137,7 +4131,6 @@ mod tests {
         assert_eq!(settings.app.new_window_behaviour, NewWindowBehaviour::Focus);
     }
 
-    #[cfg(target_os = "windows")]
     #[test]
     fn app_tray_setting_defaults_true_and_round_trips() {
         let settings: ExplorerSettings =

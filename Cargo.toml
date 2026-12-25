@@ -164,6 +164,7 @@ cocoa = "0.27.0"
 icns = "0.5.0"
 objc = "0.2.7"
 plist = "1.11.0"
+tray-icon = { version = "0.29.0", default-features = false }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 accesskit_unix = "0.24.2"
@@ -175,6 +176,7 @@ ashpd = { version = "0.14.3", default-features = false, features = [
 ] }
 freedesktop-desktop-entry = { version = "0.8.4", default-features = false }
 freedesktop-icons = "0.4.0"
+ksni = { version = "0.4.0", default-features = false, features = ["zruntime"] }
 
 [target.'cfg(target_os = "windows")'.build-dependencies]
 embed-resource = "3.0.12"

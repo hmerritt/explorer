@@ -98,6 +98,7 @@ pub(crate) struct PlatformHandlers {
 }
 
 pub(crate) struct LinuxCommon {
+    pub(crate) quit_on_last_window_closed: bool,
     pub(crate) background_executor: BackgroundExecutor,
     pub(crate) foreground_executor: ForegroundExecutor,
     pub(crate) text_system: Arc<dyn PlatformTextSystem>,
@@ -135,6 +136,7 @@ impl LinuxCommon {
         let background_executor = BackgroundExecutor::new(dispatcher.clone());
 
         let common = LinuxCommon {
+            quit_on_last_window_closed: true,
             background_executor,
             foreground_executor: ForegroundExecutor::new(dispatcher),
             text_system,
@@ -183,6 +185,10 @@ impl<P: LinuxClient + 'static> Platform for P {
         if let Some(mut fun) = quit {
             fun();
         }
+    }
+
+    fn set_quit_on_last_window_closed(&self, quit: bool) {
+        self.with_common(|common| common.quit_on_last_window_closed = quit);
     }
 
     fn quit(&self) {
