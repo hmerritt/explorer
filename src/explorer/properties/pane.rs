@@ -885,6 +885,7 @@ mod tests {
         let folder = editor(&view, cx);
         cx.read_entity(&folder, |dialog, _| {
             assert_eq!(dialog.target.paths[0], temp.path());
+            assert_eq!(dialog.checksum_state, PropertyChecksumState::NotStarted);
             assert!(dialog.tree_summary_task.is_some());
             assert!(dialog.tree_summary_cancel.is_none());
         });
@@ -894,10 +895,10 @@ mod tests {
         assert!(weak.upgrade().is_none());
         cx.read_entity(&editor(&view, cx), |dialog, _| {
             assert_eq!(dialog.target.paths[0], temp.path().join("a.txt"));
-            assert!(matches!(
-                dialog.checksum_state,
-                PropertyChecksumState::NotRequested
-            ));
+            let PropertyChecksumState::Ready(checksums) = &dialog.checksum_state else {
+                panic!("selecting a file should calculate checksums");
+            };
+            assert_eq!(checksums.crc32, "352441c2");
         });
         cx.dispatch_action(crate::explorer::SelectAll);
         cx.run_until_parked();
@@ -934,7 +935,7 @@ mod tests {
         ] {
             assert!(cx.debug_bounds(selector).is_none(), "{selector}");
         }
-        assert!(cx.debug_bounds("properties-calculate-checksums").is_some());
+        assert!(cx.debug_bounds("properties-calculate-checksums").is_none());
         cx.simulate_keystrokes("alt-shift-p");
         cx.run_until_parked();
         assert!(!cx.has_pending_prompt());

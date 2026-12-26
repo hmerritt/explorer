@@ -407,7 +407,7 @@ enum PropertyDetailsState {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum PropertyChecksumState {
-    NotRequested,
+    NotStarted,
     Loading,
     Ready(FileChecksums),
     Failed(String),
@@ -858,7 +858,7 @@ impl PropertiesDialog {
             tree_summary_generation: 0,
             details_state: PropertyDetailsState::NotStarted,
             details_generation: 0,
-            checksum_state: PropertyChecksumState::NotRequested,
+            checksum_state: PropertyChecksumState::NotStarted,
             checksum_generation: 0,
             code_state: PropertyCodeState::NotStarted,
             code_generation: 0,
@@ -991,7 +991,7 @@ impl PropertiesDialog {
 
     fn reset_checksum_state(&mut self) {
         self.cancel_checksum_task();
-        self.checksum_state = PropertyChecksumState::NotRequested;
+        self.checksum_state = PropertyChecksumState::NotStarted;
     }
 
     fn reset_code_state(&mut self) {
@@ -1271,6 +1271,7 @@ impl PropertiesDialog {
             });
         });
         self.details_task = Some(task);
+        self.start_checksum_task(cx);
     }
 
     fn start_checksum_task(&mut self, cx: &mut Context<Self>) {
@@ -5842,6 +5843,13 @@ const FILE_CHECKSUM_BUFFER_SIZE: usize = 1024 * 1024;
 
 fn file_checksum_cache_key(path: &Path) -> io::Result<FileChecksumCacheKey> {
     let metadata = fs::metadata(path)?;
+    // Special files such as pipes and devices can block or never reach EOF.
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Checksums require a regular file",
+        ));
+    }
     Ok(FileChecksumCacheKey {
         path: path.to_path_buf(),
         size: metadata.len(),
@@ -10760,14 +10768,7 @@ fn push_checksum_detail_rows(
     cx: &mut Context<PropertiesDialog>,
 ) {
     match state {
-        PropertyChecksumState::NotRequested => {
-            children.push(checksum_action_row(
-                "Not calculated",
-                Some("Calculate"),
-                label_width,
-                cx,
-            ));
-        }
+        PropertyChecksumState::NotStarted => {}
         PropertyChecksumState::Loading => {
             children.push(checksum_action_row("Calculating...", None, label_width, cx));
         }
@@ -11710,9 +11711,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn properties_dialog_details_tab_does_not_auto_collect_file_checksums(
-        cx: &mut gpui::TestAppContext,
-    ) {
+    fn properties_dialog_details_tab_starts_file_checksums(cx: &mut gpui::TestAppContext) {
         let temp = TempDir::new();
         let file = temp.path().join("a.txt");
         fs::write(&file, b"abc").unwrap();
@@ -11722,12 +11721,13 @@ mod tests {
 
         cx.update(|cx| {
             dialog.update(cx, |dialog, cx| {
-                dialog.active_tab = PropertyTab::Details;
-                dialog.start_details_task(cx);
+                assert_eq!(dialog.checksum_state, PropertyChecksumState::NotStarted);
+                dialog.set_active_tab(PropertyTab::Details, cx);
                 assert!(matches!(
                     dialog.details_state,
                     PropertyDetailsState::Loading
                 ));
+                assert_eq!(dialog.checksum_state, PropertyChecksumState::Loading);
             });
         });
         cx.run_until_parked();
@@ -11746,35 +11746,6 @@ mod tests {
                 detail_value(groups, PropertyDetailGroupKind::File, "SHA256"),
                 None
             );
-            assert!(matches!(
-                dialog.checksum_state,
-                PropertyChecksumState::NotRequested
-            ));
-        });
-    }
-
-    #[gpui::test]
-    fn properties_dialog_calculates_file_checksums_on_request(cx: &mut gpui::TestAppContext) {
-        let temp = TempDir::new();
-        let file = temp.path().join("a.txt");
-        fs::write(&file, b"abc").unwrap();
-
-        let dialog = test_properties_dialog(cx, PropertyTarget { paths: vec![file] });
-        cx.run_until_parked();
-
-        cx.update(|cx| {
-            dialog.update(cx, |dialog, cx| {
-                dialog.start_checksum_task(cx);
-                assert!(matches!(
-                    dialog.checksum_state,
-                    PropertyChecksumState::Loading
-                ));
-            });
-        });
-        cx.run_until_parked();
-
-        cx.update(|cx| {
-            let dialog = dialog.read(cx);
             let PropertyChecksumState::Ready(checksums) = &dialog.checksum_state else {
                 panic!("checksums should be ready");
             };
@@ -11806,7 +11777,7 @@ mod tests {
                 dialog.reset_checksum_state();
                 assert!(matches!(
                     dialog.checksum_state,
-                    PropertyChecksumState::NotRequested
+                    PropertyChecksumState::NotStarted
                 ));
             });
         });
@@ -11816,7 +11787,7 @@ mod tests {
             let dialog = dialog.read(cx);
             assert!(matches!(
                 dialog.checksum_state,
-                PropertyChecksumState::NotRequested
+                PropertyChecksumState::NotStarted
             ));
         });
     }
@@ -14780,6 +14751,15 @@ mod tests {
         assert_eq!(cache.entries.borrow().len(), 1);
         assert_eq!(cache.get_at(&key, now + FILE_CHECKSUM_CACHE_TTL * 3), None);
         assert!(cache.entries.borrow().is_empty());
+    }
+
+    #[test]
+    fn file_checksum_cache_key_rejects_non_regular_files() {
+        let temp = TempDir::new();
+        assert_eq!(
+            file_checksum_cache_key(temp.path()).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
     }
 
     #[test]
