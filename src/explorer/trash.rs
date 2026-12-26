@@ -1116,7 +1116,7 @@ fn keep_both_path_for(path: &Path, directory: bool) -> PathBuf {
 }
 
 #[cfg(target_os = "linux")]
-fn rename_exclusive(source: &Path, destination: &Path) -> io::Result<()> {
+pub(super) fn rename_exclusive(source: &Path, destination: &Path) -> io::Result<()> {
     use std::{ffi::CString, os::unix::ffi::OsStrExt};
     let source = CString::new(source.as_os_str().as_bytes()).map_err(io::Error::other)?;
     let destination = CString::new(destination.as_os_str().as_bytes()).map_err(io::Error::other)?;
@@ -1137,7 +1137,7 @@ fn rename_exclusive(source: &Path, destination: &Path) -> io::Result<()> {
     }
 }
 #[cfg(target_os = "macos")]
-fn rename_exclusive(source: &Path, destination: &Path) -> io::Result<()> {
+pub(super) fn rename_exclusive(source: &Path, destination: &Path) -> io::Result<()> {
     use std::{ffi::CString, os::unix::ffi::OsStrExt};
     let source = CString::new(source.as_os_str().as_bytes()).map_err(io::Error::other)?;
     let destination = CString::new(destination.as_os_str().as_bytes()).map_err(io::Error::other)?;
@@ -1149,8 +1149,14 @@ fn rename_exclusive(source: &Path, destination: &Path) -> io::Result<()> {
     }
 }
 #[cfg(target_os = "windows")]
-fn rename_exclusive(source: &Path, destination: &Path) -> io::Result<()> {
-    fs::rename(source, destination)
+pub(super) fn rename_exclusive(source: &Path, destination: &Path) -> io::Result<()> {
+    use windows::Win32::Storage::FileSystem::MoveFileW;
+    use windows::core::PCWSTR;
+    let from = crate::os_paths::native_path_wide(source);
+    let to = crate::os_paths::native_path_wide(destination);
+    // SAFETY: both buffers are NUL-terminated and live until the call returns.
+    unsafe { MoveFileW(PCWSTR(from.as_ptr()), PCWSTR(to.as_ptr())) }
+        .map_err(|_| io::Error::last_os_error())
 }
 
 #[cfg(target_os = "linux")]
@@ -1173,7 +1179,7 @@ fn is_pinned_inode(pinned: &fs::File, path: &Path) -> bool {
         .is_some_and(|(left, right)| left.dev() == right.dev() && left.ino() == right.ino())
 }
 
-fn fingerprint(path: &Path) -> io::Result<String> {
+pub(super) fn fingerprint(path: &Path) -> io::Result<String> {
     let metadata = fs::symlink_metadata(path)?;
     #[cfg(unix)]
     {

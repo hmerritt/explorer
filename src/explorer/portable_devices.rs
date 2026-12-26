@@ -1006,7 +1006,111 @@ fn upload_with_priority(
     Ok(path)
 }
 
+pub(super) fn can_rename_object(path: &Path) -> bool {
+    node(path).is_some_and(|item| item.capabilities.can_rename && item.object_handle.is_some())
+}
+
+pub(super) fn rename_siblings(parent: &Path) -> Result<Vec<String>, String> {
+    let folder = node(parent).ok_or("Missing portable parent.")?;
+    let (session, _turn) = device_request(&folder, Priority::Interactive)?;
+    let storage = block_on(
+        session
+            .device
+            .storage(folder.storage_id.ok_or("Missing storage.")?),
+    )
+    .map_err(|e| guidance_for_error(&e))?;
+    let listing = block_on(storage.collect_objects(folder.object_handle))
+        .map_err(|e| guidance_for_error(&e))?;
+    if !listing.skipped.is_empty() {
+        return Err("Could not verify all names in the portable folder.".into());
+    }
+    Ok(listing
+        .objects
+        .into_iter()
+        .map(|object| object.filename)
+        .collect())
+}
+
+// Provider paths contain the object handle. Never derive the display name from them.
+pub(super) fn rename_info(
+    path: &Path,
+    expected: &str,
+) -> Result<(String, Option<SystemTime>, Option<SystemTime>), String> {
+    let current = node(path).ok_or("Portable item no longer available.")?;
+    let (session, _turn) = device_request(&current, Priority::Interactive)?;
+    let storage = block_on(
+        session
+            .device
+            .storage(current.storage_id.ok_or("Missing storage.")?),
+    )
+    .map_err(|e| guidance_for_error(&e))?;
+    let handle = current.object_handle.ok_or("Cannot rename device roots.")?;
+    let info = block_on(storage.get_object_info(handle)).map_err(|e| guidance_for_error(&e))?;
+    if info.filename != expected
+        || info.parent
+            != path
+                .parent()
+                .and_then(node)
+                .and_then(|n| n.object_handle)
+                .unwrap_or(ObjectHandle::ROOT)
+    {
+        return Err("The portable item changed. Reopen the selection.".into());
+    }
+    let id = format!(
+        "{}:{}:{}:{}:{:?}",
+        current.device_location_id, session.generation, info.storage_id.0, handle.0, info.created
+    );
+    Ok((
+        id,
+        info.created.and_then(mtp_datetime_to_system_time),
+        info.modified.and_then(mtp_datetime_to_system_time),
+    ))
+}
+
+pub(super) fn photo_header(path: &Path, limit: u32) -> Result<Vec<u8>, String> {
+    let current = node(path).ok_or("Portable item no longer available.")?;
+    let (session, _turn) = device_request(&current, Priority::Background)?;
+    let storage = block_on(
+        session
+            .device
+            .storage(current.storage_id.ok_or("Missing storage.")?),
+    )
+    .map_err(|e| guidance_for_error(&e))?;
+    let handle = current.object_handle.ok_or("Missing file.")?;
+    if current.capabilities.supports_partial_download {
+        let len = current.size.unwrap_or(limit as u64).min(limit as u64) as u32;
+        return block_on(storage.read_range(handle, 0, len)).map_err(|e| guidance_for_error(&e));
+    }
+    block_on(async {
+        let mut download = storage
+            .download_with_pacing(handle, ByteRange::Full, DownloadPacing::HeldOpen)
+            .await
+            .map_err(|e| guidance_for_error(&e))?;
+        let mut data = Vec::new();
+        while let Some(chunk) = download.next_chunk().await {
+            let chunk = chunk.map_err(|e| guidance_for_error(&e))?;
+            data.extend_from_slice(&chunk[..chunk.len().min(limit as usize - data.len())]);
+            if data.len() == limit as usize {
+                break;
+            }
+        }
+        Ok(data)
+    })
+}
+
 pub(super) fn rename(path: &Path, new_name: &str) -> Result<PathBuf, String> {
+    rename_inner(path, new_name, None)
+}
+
+pub(super) fn rename_checked(
+    path: &Path,
+    old_name: &str,
+    new_name: &str,
+) -> Result<PathBuf, String> {
+    rename_inner(path, new_name, Some(old_name))
+}
+
+fn rename_inner(path: &Path, new_name: &str, expected: Option<&str>) -> Result<PathBuf, String> {
     let current = node(path).ok_or_else(|| "Portable location not found.".to_owned())?;
     if !current.capabilities.can_rename {
         return Err("This device does not support renaming this item.".to_owned());
@@ -1021,9 +1125,70 @@ pub(super) fn rename(path: &Path, new_name: &str) -> Result<PathBuf, String> {
     let storage =
         block_on(session.device.storage(storage_id)).map_err(|error| guidance_for_error(&error))?;
     let parent = path.parent().ok_or("Missing portable parent.")?;
-    block_on(storage.rename(handle, new_name)).map_err(|error| guidance_for_error(&error))?;
+    if let Some(expected) = expected {
+        // Hold the queue turn through the check and the rename. MTP has no
+        // exclusive rename flag, and the cached paths are keyed by handle.
+        let parent_handle = node(parent)
+            .ok_or("Missing portable parent.")?
+            .object_handle;
+        let listing =
+            block_on(storage.collect_objects(parent_handle)).map_err(|e| guidance_for_error(&e))?;
+        if !listing.skipped.is_empty()
+            || !listing
+                .objects
+                .iter()
+                .any(|o| o.handle == handle && o.filename == expected)
+        {
+            return Err("Could not verify the portable folder contents.".into());
+        }
+        let key = new_name.to_lowercase();
+        if listing
+            .objects
+            .iter()
+            .any(|o| o.handle != handle && o.filename.to_lowercase() == key)
+        {
+            return Err("An item with this name already exists.".into());
+        }
+    }
+    let result = block_on(storage.rename(handle, new_name));
+    if let Some(expected) = expected {
+        // A device can apply the change but lose the reply. Reconcile it
+        // by the object handle before deciding what to record for undo.
+        match (block_on(storage.get_object_info(handle)), result) {
+            (Ok(info), _) if info.filename == new_name => {}
+            (Ok(info), Err(error)) if info.filename == expected => {
+                return Err(guidance_for_error(&error));
+            }
+            _ => {
+                return Err(format!(
+                    "Could not confirm the device rename. Check for both {expected} and {new_name}."
+                ));
+            }
+        }
+    } else {
+        result.map_err(|error| guidance_for_error(&error))?;
+    }
     let renamed = object_path(parent, handle, new_name);
     let mut state = current_state(current.device_location_id, &turn)?;
+    // Nested batches need the children's updated provider paths for undo,
+    // even if the renamed folder has not been opened again.
+    if current.is_directory && expected.is_some() {
+        let children: Vec<_> = state
+            .nodes
+            .keys()
+            .filter(|p| *p != path && p.starts_with(path))
+            .cloned()
+            .collect();
+        for old in children {
+            let mut child = state.nodes.remove(&old).unwrap();
+            if let Some(label) = child.labels.get_mut(current.labels.len() - 1) {
+                *label = new_name.into();
+            }
+            state
+                .nodes
+                .insert(renamed.join(old.strip_prefix(path).unwrap()), child);
+        }
+    }
     let mut updated = current;
     updated.labels.pop();
     updated.labels.push(new_name.to_owned());
@@ -2028,6 +2193,14 @@ pub(super) mod tests {
         );
         assert_eq!(breadcrumb_segments(&hello).expect("breadcrumbs").len(), 4);
 
+        let pictures = objects
+            .iter()
+            .find(|entry| entry.name == "Pictures")
+            .unwrap();
+        crate::explorer::power_rename::test_provider_rename(
+            &[hello.clone(), pictures.path.clone()],
+            ["hello.txt", "Pictures"],
+        );
         rename(&hello, "renamed.txt").expect("rename");
         assert!(first.path().join("renamed.txt").exists());
         let folder = create_folder(&internal, "Created").expect("create folder");

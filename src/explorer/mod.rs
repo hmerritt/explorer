@@ -41,6 +41,7 @@ mod navigation;
 mod open_with;
 mod pdf_hover_preview;
 mod portable_devices;
+mod power_rename;
 mod properties;
 mod recursive_search;
 mod remote_dialog;

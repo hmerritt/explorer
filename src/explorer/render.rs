@@ -80,16 +80,17 @@ use crate::explorer::{
         ARCHIVE_FILE_ICON, COPY_AS_PATH_ICON, COPY_ICON, CUT_ICON, DELETE_ICON, DETAILS_ICON,
         EJECT_ICON, EXTRACT_ICON, FAVORITE_PIN_REMOVE_ICON, FTP_CONNECT_ICON, GIT_BRANCH_ICON,
         GIT_ICON, HAMBURGER_ICON, LARGE_ICONS_ICON, MOUNT_DISC_ICON, NEW_ITEM_ICON, NEW_TAB_ICON,
-        NavIcon, OPEN_WITH_ICON, PASTE_ICON, PROPERTIES_ICON, RENAME_ICON, RUN_ELEVATED_ICON,
-        SETTINGS_ICON, SHORTCUT_ICON, SORT_CHEVRON_DOWN_ICON, SORT_CHEVRON_UP_ICON, SORT_ICON,
-        directory_kind_icon, directory_kind_icon_sized, directory_shortcut_icon,
-        directory_shortcut_icon_sized, drive_disc_icon_for_path, drive_disc_icon_sized_for_path,
-        drive_icon, drive_windows_icon, drive_wsl_icon_for_path, drive_wsl_icon_sized_for_path,
-        drives_group_icon, executable_icon_sized, file_icon, file_icon_for_path, file_icon_sized,
-        folder_icon, folder_icon_sized, google_drive_icon, google_drive_icon_sized, image_icon,
-        large_file_icon_for_path_sized, large_home_folder_icon, nav_icon_font, network_drive_icon,
-        network_drive_icon_sized, network_group_icon, onedrive_icon, onedrive_icon_sized,
-        pinned_group_icon, portable_device_icon, portable_device_icon_sized,
+        NavIcon, OPEN_WITH_ICON, PASTE_ICON, POWER_RENAME_ICON, PROPERTIES_ICON, RENAME_ICON,
+        RUN_ELEVATED_ICON, SETTINGS_ICON, SHORTCUT_ICON, SORT_CHEVRON_DOWN_ICON,
+        SORT_CHEVRON_UP_ICON, SORT_ICON, directory_kind_icon, directory_kind_icon_sized,
+        directory_shortcut_icon, directory_shortcut_icon_sized, drive_disc_icon_for_path,
+        drive_disc_icon_sized_for_path, drive_icon, drive_windows_icon, drive_wsl_icon_for_path,
+        drive_wsl_icon_sized_for_path, drives_group_icon, executable_icon_sized, file_icon,
+        file_icon_for_path, file_icon_sized, folder_icon, folder_icon_sized, google_drive_icon,
+        google_drive_icon_sized, image_icon, large_file_icon_for_path_sized,
+        large_home_folder_icon, nav_icon_font, network_drive_icon, network_drive_icon_sized,
+        network_group_icon, onedrive_icon, onedrive_icon_sized, pinned_group_icon,
+        portable_device_icon, portable_device_icon_sized,
     },
     image_preview::AnimatedImageSource,
     image_thumbnails::{CachedThumbnailImage, HoverImagePreviewLookup},
@@ -1165,6 +1166,19 @@ impl ExplorerView {
                 }),
             ))
             .children(locksmith)
+            .child(utility_icon_button(
+                "utility-power-rename",
+                POWER_RENAME_ICON.clone(),
+                "Power Rename",
+                self.can_power_rename(),
+                cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.close_context_menu();
+                    this.open_utility_menu = None;
+                    this.open_power_rename(window, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            ))
             .child(utility_icon_button(
                 "utility-delete",
                 DELETE_ICON.clone(),
@@ -7111,6 +7125,10 @@ fn context_menu_icon_element(
             .h(px(CONTEXT_MENU_ICON_SIZE))
             .into_any_element(),
         ContextMenuIcon::Delete => gpui::img(DELETE_ICON.clone())
+            .w(px(CONTEXT_MENU_ICON_SIZE))
+            .h(px(CONTEXT_MENU_ICON_SIZE))
+            .into_any_element(),
+        ContextMenuIcon::PowerRename => gpui::img(POWER_RENAME_ICON.clone())
             .w(px(CONTEXT_MENU_ICON_SIZE))
             .h(px(CONTEXT_MENU_ICON_SIZE))
             .into_any_element(),

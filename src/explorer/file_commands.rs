@@ -106,6 +106,7 @@ const FILE_OPERATION_UNDO_LIMIT: usize = 32;
 
 #[derive(Clone, Debug)]
 pub(super) enum FileOperationUndo {
+    Rename(Vec<super::power_rename::Change>),
     Copy { undo: FileOperationCopyUndo },
     Move { paths: Vec<FileOperationMove> },
     Trash(TrashUndo),
@@ -1591,6 +1592,7 @@ impl ExplorerView {
         let origin = self.path.clone();
         self.undo_pending = true;
         let paths = match &undo {
+            FileOperationUndo::Rename(changes) => changes.iter().map(|c| c.path.clone()).collect(),
             FileOperationUndo::Copy { undo } => undo
                 .created_files
                 .iter()
@@ -1671,6 +1673,9 @@ impl ExplorerView {
 
 fn execute_undo(undo: &FileOperationUndo, verify: bool) -> Result<UndoSelection, String> {
     match undo {
+        FileOperationUndo::Rename(changes) => {
+            super::power_rename::undo(changes).map(UndoSelection::Paths)
+        }
         FileOperationUndo::Copy { undo } => undo_copied_paths(undo).map(|_| UndoSelection::Clear),
         FileOperationUndo::Move { paths } => {
             undo_moved_paths(paths, verify).map(UndoSelection::Paths)

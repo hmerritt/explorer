@@ -357,6 +357,25 @@ pub(super) fn faults() -> Arc<Faults> {
 }
 
 #[test]
+fn power_rename_handles_encoded_sftp_names_conflicts_and_lost_replies() {
+    let root = tempfile::tempdir().unwrap();
+    let site = "sftp://power-rename-test/";
+    let f = faults();
+    let session = remote_fs::runtime().block_on(server(root.path(), f.clone()));
+    remote_fs::install_test_session(site, session);
+    let loc = RemoteLocation::parse(site).unwrap();
+    let paths = ["a 1.txt", "b %.txt"].map(|name| {
+        fs::write(root.path().join(name), name).unwrap();
+        loc.child(name).unwrap().provider_path()
+    });
+    f.lose_rename_reply.store(true, Ordering::Relaxed);
+    crate::explorer::power_rename::test_provider_rename(&paths, ["a 1.txt", "b %.txt"]);
+    remote_fs::runtime().block_on(remote_fs::disconnect(site, 0));
+    assert_eq!(fs::read(root.path().join("a 1.txt")).unwrap(), b"a 1.txt");
+    assert_eq!(f.written.load(Ordering::Relaxed), 0);
+}
+
+#[test]
 fn named_partials_resume_and_finalize_in_both_directions() {
     remote_fs::runtime().block_on(async {
         for upload in [false, true] {

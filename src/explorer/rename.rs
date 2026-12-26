@@ -374,6 +374,10 @@ impl ExplorerView {
             return;
         }
         self.cancel_pending_click_rename();
+        if self.selection.selected_indices.len() > 1 {
+            self.open_power_rename(window, cx);
+            return;
+        }
         self.start_rename_selected(window, cx);
         cx.notify();
     }
@@ -2046,7 +2050,10 @@ fn replace_rename_text(
     rename.replace_text_with_kind(range, new_text, kind);
 }
 
-fn hidden_rename_suffix(entry: &FileEntry, show_file_name_extensions: bool) -> Option<String> {
+pub(super) fn hidden_rename_suffix(
+    entry: &FileEntry,
+    show_file_name_extensions: bool,
+) -> Option<String> {
     if let Some(suffix_start) = entry.name.len().checked_sub(4)
         && let Some(suffix) = entry.name.get(suffix_start..)
         && (suffix.eq_ignore_ascii_case(".lnk")
