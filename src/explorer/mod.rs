@@ -141,6 +141,7 @@ pub(crate) use image_thumbnails::{
     initialize as initialize_image_thumbnail_cache, load_properties_thumbnail,
 };
 pub(crate) use properties::initialize_file_checksum_cache;
+pub(crate) use remote_transfer::edit::finish_on_quit as finish_remote_edits;
 pub(crate) use scrollbar::{
     HorizontalScrollbarDrag, HorizontalScrollbarMetrics, ScrollbarArrow, ScrollbarDrag,
     ScrollbarMetrics, horizontal_scrollbar_arrow_button, scrollbar_arrow_button, scrollbar_corner,

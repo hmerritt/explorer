@@ -7,14 +7,15 @@ use russh_sftp::protocol::{
 use std::collections::{HashMap, HashSet};
 
 #[derive(Default)]
-struct Faults {
+pub(super) struct Faults {
     fail_reads_after: AtomicU64,
     read: AtomicU64,
     fail_writes_after: AtomicU64,
-    written: AtomicU64,
-    fail_close: AtomicBool,
-    lose_rename_reply: AtomicBool,
-    atomic_rename: AtomicBool,
+    pub(super) written: AtomicU64,
+    pub(super) fail_close: AtomicBool,
+    pub(super) lose_rename_reply: AtomicBool,
+    pub(super) atomic_rename: AtomicBool,
+    pub(super) change_during_write: Mutex<Option<PathBuf>>,
 }
 struct Server {
     root: PathBuf,
@@ -160,6 +161,9 @@ impl russh_sftp::server::Handler for Server {
         if limit > 0 && self.faults.written.load(Ordering::Relaxed) >= limit {
             return Err(StatusCode::ConnectionLost);
         }
+        if let Some(path) = self.faults.change_during_write.lock().unwrap().take() {
+            fs::write(path, b"changed while uploading").map_err(code)?;
+        }
         let f = self.handles.get_mut(&handle).ok_or(StatusCode::Failure)?;
         f.seek(SeekFrom::Start(offset)).map_err(code)?;
         f.write_all(&data).map_err(code)?;
@@ -293,7 +297,7 @@ impl russh_sftp::server::Handler for Server {
         Ok(status(id))
     }
 }
-async fn server(root: &Path, faults: Arc<Faults>) -> Session {
+pub(super) async fn server(root: &Path, faults: Arc<Faults>) -> Session {
     let (client, stream) = tokio::io::duplex(128 * 1024);
     tokio::spawn(russh_sftp::server::run(
         stream,
@@ -346,7 +350,7 @@ pub(super) fn job(root: &Path, source: Location, destination: Location) -> Job {
 fn remote(path: &str) -> Location {
     Location::Remote(RemoteLocation::parse(&format!("sftp://fixture{path}")).unwrap())
 }
-fn faults() -> Arc<Faults> {
+pub(super) fn faults() -> Arc<Faults> {
     let f = Arc::new(Faults::default());
     f.atomic_rename.store(true, Ordering::Relaxed);
     f

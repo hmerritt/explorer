@@ -22,6 +22,8 @@ use std::{
 
 const RESUME_CHECKPOINT_INTERVAL: u64 = 8 * 1024 * 1024;
 
+pub(super) mod edit;
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(super) enum Location {
     Local(PathBuf),
@@ -356,6 +358,7 @@ pub(super) struct RevealTarget {
 
 #[derive(Clone, PartialEq)]
 pub(super) struct JobSnapshot {
+    pub edit: Option<edit::Status>,
     pub id: u64,
     pub state: State,
     pub message: String,
@@ -380,6 +383,7 @@ impl JobSnapshot {
     #[cfg(test)]
     pub(super) fn for_test(state: State) -> Self {
         Self {
+            edit: None,
             id: 123,
             state,
             message: "Transferring".into(),
@@ -425,7 +429,12 @@ impl JobSnapshot {
 pub(super) fn snapshots() -> Vec<JobSnapshot> {
     let jobs: Vec<_> = manager().jobs.lock().unwrap().values().cloned().collect();
     let now = std::time::Instant::now();
-    jobs.iter().filter_map(|job| job_snapshot(job, now)).collect()
+    let mut snapshots: Vec<_> = jobs
+        .iter()
+        .filter_map(|job| job_snapshot(job, now))
+        .collect();
+    edit::append_snapshots(&mut snapshots, now);
+    snapshots
 }
 fn job_snapshot(job: &Job, now: std::time::Instant) -> Option<JobSnapshot> {
     let m = job.data.lock().unwrap();
@@ -455,6 +464,7 @@ fn job_snapshot(job: &Job, now: std::time::Instant) -> Option<JobSnapshot> {
     let destination_reveal = destination_reveal_target(&m)?;
     let icon_entry = transfer_icon_entry(&m)?;
     Some(JobSnapshot {
+        edit: None,
         id: m.id,
         state: m.state,
         message: m.message.clone(),
@@ -696,24 +706,35 @@ fn valid_manifest(m: &Manifest) -> bool {
                     .is_none_or(|prefix| prefix <= i.metadata.size)
         })
 }
+fn next_id() -> u64 {
+    static IDS: AtomicU64 = AtomicU64::new(0);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_micros() as u64;
+    IDS.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |last| {
+        Some(last.max(now) + 1)
+    })
+    .unwrap()
+    .max(now)
+        + 1
+}
+
+fn endpoint(site: &str) -> io::Result<super::remote_download::RemoteEndpointKey> {
+    super::remote_download::endpoint_key(&super::clipboard::ClipboardDownload {
+        url: gpui::http_client::Url::parse(site).map_err(io::Error::other)?,
+        file_name: String::new(),
+    })
+    .ok_or_else(|| io::Error::other("Could not resolve the SSH site configuration"))
+}
+
 pub(super) fn enqueue(
     sources: Vec<PathBuf>,
     destination: PathBuf,
     move_sources: bool,
     pipeline: SftpSettings,
 ) -> Result<u64, String> {
-    static IDS: AtomicU64 = AtomicU64::new(0);
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_micros() as u64;
-    let id = IDS
-        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |last| {
-            Some(last.max(now) + 1)
-        })
-        .unwrap()
-        .max(now)
-        + 1;
+    let id = next_id();
     let sources = sources
         .iter()
         .map(|p| Location::from_path(p))
@@ -762,17 +783,38 @@ pub(super) fn enqueue(
     if sites.len() != 1 {
         return Err("Transfer files between one SFTP server and a local folder.".into());
     }
-    let endpoint = super::remote_download::endpoint_key(&super::clipboard::ClipboardDownload {
-        url: gpui::http_client::Url::parse(sites.iter().next().unwrap())
-            .map_err(|e| e.to_string())?,
-        file_name: String::new(),
-    })
-    .ok_or("Could not resolve the SSH site configuration")?;
-    let job = Arc::new(Job {
+    let endpoint = endpoint(sites.iter().next().unwrap()).map_err(|e| e.to_string())?;
+    let store = state_dir()
+        .map_err(|e| e.to_string())?
+        .join(format!("{id}.json"));
+    let job = Arc::new(new_job(
+        id,
+        store,
+        endpoint,
+        sources,
+        destination,
+        move_sources,
+        pipeline,
+    ));
+    let transfers = manager();
+    save(&job).map_err(|e| e.to_string())?;
+    transfers.jobs.lock().unwrap().insert(id, job.clone());
+    start(job);
+    Ok(id)
+}
+
+fn new_job(
+    id: u64,
+    store: PathBuf,
+    endpoint: super::remote_download::RemoteEndpointKey,
+    sources: Vec<Location>,
+    destination: Location,
+    move_sources: bool,
+    pipeline: SftpSettings,
+) -> Job {
+    Job {
         progress: Mutex::default(),
-        store: state_dir()
-            .map_err(|e| e.to_string())?
-            .join(format!("{id}.json")),
+        store,
         data: Mutex::new(Manifest {
             endpoint: Some(endpoint),
             version: 1,
@@ -793,15 +835,11 @@ pub(super) fn enqueue(
         control: AtomicU8::new(0),
         running: AtomicBool::new(false),
         pipeline: Mutex::new(pipeline),
-    });
-    let transfers = manager();
-    save(&job).map_err(|e| e.to_string())?;
-    transfers.jobs.lock().unwrap().insert(id, job.clone());
-    start(job);
-    Ok(id)
+    }
 }
 pub(super) fn control(id: u64, action: &str, pipeline: SftpSettings) {
     let Some(job) = manager().jobs.lock().unwrap().get(&id).cloned() else {
+        edit::control(id, action, pipeline);
         return;
     };
     match action {
@@ -992,6 +1030,10 @@ async fn reserve(job: &Job) -> Reservation {
         }
         (data.id, locations)
     };
+    reserve_locations(job, id, locations).await
+}
+
+async fn reserve_locations(job: &Job, id: u64, locations: Vec<Location>) -> Reservation {
     loop {
         {
             let mut active = reservations().lock().unwrap();
@@ -1026,12 +1068,23 @@ fn pool(site: &str) -> Arc<Pool> {
         })
         .clone()
 }
+fn retryable(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::TimedOut
+            | io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::ConnectionRefused
+    )
+}
 async fn run_with_retries(job: &Job, site: &str, lane: usize, discard: bool) -> io::Result<()> {
     let mut retries = 0;
     loop {
         set_state(job, State::Connecting, "Connecting");
         let result = async {
-            let resolved = super::remote_download::endpoint_key(&super::clipboard::ClipboardDownload { url: gpui::http_client::Url::parse(site).map_err(io::Error::other)?, file_name: String::new() });
+            let resolved = Some(endpoint(site)?);
             if job.data.lock().unwrap().endpoint != resolved {
                 return Err(io::Error::other("The SSH site configuration changed. Start a new transfer after reviewing the host, port, and account."));
             }
@@ -1042,17 +1095,7 @@ async fn run_with_retries(job: &Job, site: &str, lane: usize, discard: bool) -> 
             if discard { discard_partials(job, &session).await } else { run(job, &session).await }
         }.await;
         match result {
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::ConnectionReset
-                        | io::ErrorKind::ConnectionAborted
-                        | io::ErrorKind::TimedOut
-                        | io::ErrorKind::UnexpectedEof
-                        | io::ErrorKind::BrokenPipe
-                        | io::ErrorKind::ConnectionRefused
-                ) && retries < 5 =>
-            {
+            Err(e) if retryable(&e) && retries < 5 => {
                 checkpoint_current_progress(job)?;
                 remote_fs::disconnect(site, lane).await;
                 retries += 1;
@@ -1606,7 +1649,13 @@ enum Handle {
     Local(File),
     Remote(SftpHandle),
 }
-async fn open(session: &Session, loc: &Location, write: bool, create: bool) -> io::Result<Handle> {
+async fn open(
+    session: &Session,
+    loc: &Location,
+    write: bool,
+    create: bool,
+    mode: Option<u32>,
+) -> io::Result<Handle> {
     match loc {
         Location::Local(p) => Ok(Handle::Local(
             OpenOptions::new()
@@ -1624,10 +1673,12 @@ async fn open(session: &Session, loc: &Location, write: bool, create: bool) -> i
             if create {
                 flags |= OpenFlags::CREATE | OpenFlags::EXCLUDE;
             }
+            let mut attrs = FileAttributes::empty();
+            attrs.permissions = mode;
             Ok(Handle::Remote(
                 session
                     .raw
-                    .open(&l.path, flags, FileAttributes::empty())
+                    .open(&l.path, flags, attrs)
                     .await
                     .map_err(sftp_error)?
                     .handle,
@@ -1961,8 +2012,37 @@ async fn upload_pipeline(
 }
 
 async fn transfer_file(job: &Job, session: &Session, item: &mut Item) -> io::Result<()> {
+    copy_file_data(job, session, item, true).await?;
     let partial = item.partial.as_ref().unwrap().clone();
-    let meta = maybe_metadata(session, &partial).await?;
+    let existing = maybe_metadata(session, &item.destination).await?;
+    if let Err(error) = set_attributes(session, &partial, &item.metadata, existing.as_ref()).await {
+        if existing.is_some() {
+            return Err(io::Error::other(format!(
+                "Cannot preserve destination attributes; original retained: {error}"
+            )));
+        }
+        job.data.lock().unwrap().warnings.push(format!(
+            "{}: {error}",
+            item.destination.name().unwrap_or_default()
+        ));
+    }
+    Ok(())
+}
+
+// Edits always start with an exclusive new file. Only ordinary copy jobs
+// can resume an existing partial from their saved transfer manifest.
+async fn copy_file_data(
+    job: &Job,
+    session: &Session,
+    item: &mut Item,
+    resume: bool,
+) -> io::Result<()> {
+    let partial = item.partial.as_ref().unwrap().clone();
+    let meta = if resume {
+        maybe_metadata(session, &partial).await?
+    } else {
+        None
+    };
     if meta
         .as_ref()
         .is_some_and(|m| m.kind != Kind::File || m.size > item.metadata.size)
@@ -1972,8 +2052,15 @@ async fn transfer_file(job: &Job, session: &Session, item: &mut Item) -> io::Res
         ));
     }
     let mut offset = meta.as_ref().map_or(0, |m| m.size);
-    let mut source = open(session, &item.source, false, false).await?;
-    let output = open(session, &partial, true, meta.is_none()).await;
+    let mut source = open(session, &item.source, false, false, None).await?;
+    let output = open(
+        session,
+        &partial,
+        true,
+        meta.is_none(),
+        (!resume).then_some(0o600),
+    )
+    .await;
     let mut output = match output {
         Ok(h) => h,
         Err(e) => {
@@ -2050,18 +2137,6 @@ async fn transfer_file(job: &Job, session: &Session, item: &mut Item) -> io::Res
     if metadata(session, &partial).await?.size != item.metadata.size {
         return Err(io::Error::other("Transferred file size does not match"));
     }
-    let existing = maybe_metadata(session, &item.destination).await?;
-    if let Err(error) = set_attributes(session, &partial, &item.metadata, existing.as_ref()).await {
-        if existing.is_some() {
-            return Err(io::Error::other(format!(
-                "Cannot preserve destination attributes; original retained: {error}"
-            )));
-        }
-        job.data.lock().unwrap().warnings.push(format!(
-            "{}: {error}",
-            item.destination.name().unwrap_or_default()
-        ));
-    }
     Ok(())
 }
 async fn equal_content(
@@ -2073,25 +2148,25 @@ async fn equal_content(
     if metadata(session, right).await?.size != size {
         return Ok(false);
     }
-    let mut hashes = Vec::new();
-    for loc in [left, right] {
-        let mut handle = open(session, loc, false, false).await?;
-        let result = async {
-            let mut hash = Sha256::new();
-            let mut offset = 0;
-            while offset < size {
-                let length = (size - offset).min(session.chunk_size as u64) as usize;
-                hash.update(read(session, &mut handle, offset, length).await?);
-                offset += length as u64;
-            }
-            Ok::<_, io::Error>(hash.finalize())
+    Ok(content_hash(session, left, size).await? == content_hash(session, right, size).await?)
+}
+async fn content_hash(session: &Session, loc: &Location, size: u64) -> io::Result<[u8; 32]> {
+    let mut handle = open(session, loc, false, false, None).await?;
+    let result = async {
+        let mut hash = Sha256::new();
+        let mut offset = 0;
+        while offset < size {
+            let length = (size - offset).min(session.chunk_size as u64) as usize;
+            hash.update(read(session, &mut handle, offset, length).await?);
+            offset += length as u64;
         }
-        .await;
-        let closed = close(session, handle, false).await;
-        hashes.push(result?);
-        closed?;
+        Ok::<_, io::Error>(hash.finalize().into())
     }
-    Ok(hashes[0] == hashes[1])
+    .await;
+    let closed = close(session, handle, false).await;
+    let digest = result?;
+    closed?;
+    Ok(digest)
 }
 async fn mkdir(session: &Session, loc: &Location) -> io::Result<()> {
     match loc {

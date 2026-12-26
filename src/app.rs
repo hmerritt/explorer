@@ -894,6 +894,7 @@ fn prepare_application_quit(cx: &App) {
 }
 
 async fn finish_application_quit(cx: gpui::AsyncApp) {
+    crate::explorer::finish_remote_edits().await;
     if let Ok(Some(idle)) = cx.update(crate::explorer::wait_for_transfers_on_quit) {
         let _ = idle.await;
     }

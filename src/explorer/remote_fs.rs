@@ -291,6 +291,14 @@ pub(super) fn runtime() -> &'static tokio::runtime::Runtime {
     remote_download::remote_runtime()
 }
 
+#[cfg(test)]
+pub(super) fn install_test_session(site: &str, lane: usize, session: Arc<Session>) {
+    service().slots.lock().unwrap().insert(
+        (site.to_owned(), lane),
+        Arc::new(AsyncMutex::new(Some(session))),
+    );
+}
+
 pub(super) async fn session(site: &str, lane: usize) -> io::Result<Arc<Session>> {
     let slot = service()
         .slots

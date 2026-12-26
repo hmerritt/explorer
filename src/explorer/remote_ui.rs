@@ -6,7 +6,7 @@ use super::{
     remote_dialog::{open_remote_credentials_dialog, open_remote_host_key_dialog},
     remote_download::RemoteDownloadError,
     remote_fs,
-    remote_transfer::{self, JobSnapshot, RevealTarget, State},
+    remote_transfer::{self, JobSnapshot, RevealTarget, State, edit::Status as EditStatus},
     tooltip::explorer_tooltip,
     view::{ExplorerView, PendingTransferReveal, TransferRevealJob},
 };
@@ -28,7 +28,8 @@ const TRANSFER_PANEL_MAX_HEIGHT: f32 = 260.0;
 const TRANSFER_TOOLBAR_HEIGHT: f32 = 36.0;
 const TRANSFER_HEADER_HEIGHT: f32 = 28.0;
 const TRANSFER_ROW_HEIGHT: f32 = super::constants::ROW_HEIGHT;
-const TRANSFER_NAME_MIN_WIDTH: f32 = 220.0;
+// Keep all three edit actions visible beside the sidebar at the default width.
+const TRANSFER_NAME_MIN_WIDTH: f32 = 184.0;
 const TRANSFER_PROGRESS_WIDTH: f32 = 280.0;
 const TRANSFER_SPEED_WIDTH: f32 = 112.0;
 const TRANSFER_REMAINING_WIDTH: f32 = 104.0;
@@ -95,6 +96,7 @@ impl TransferJobId {
 #[derive(Clone)]
 pub(super) struct TransferPanelJob {
     pub(super) id: TransferJobId,
+    edit: Option<EditStatus>,
     state: State,
     message: String,
     bytes: u64,
@@ -118,6 +120,7 @@ impl TransferPanelJob {
         let files = job.files();
         Self {
             id: TransferJobId::Server(job.id),
+            edit: job.edit,
             state: job.state,
             message: job.message,
             bytes: job.bytes,
@@ -127,7 +130,8 @@ impl TransferPanelJob {
             files,
             retained_partials: job.retained_partials,
             percentage: job.percentage,
-            indeterminate: job.percentage.is_none(),
+            indeterminate: job.percentage.is_none()
+                && !(job.edit.is_some() && job.state == State::Attention),
             progress_status: "Preparing".to_owned(),
             speed: job.speed,
             remaining: job.remaining,
@@ -146,6 +150,7 @@ impl TransferPanelJob {
         let (speed, remaining) = row.transfer_metrics(now);
         Self {
             id: TransferJobId::Download { owner, id: row.id },
+            edit: None,
             state,
             message,
             bytes,
@@ -684,6 +689,7 @@ impl ExplorerView {
             cx,
         );
         if side == TransferRevealSide::Destination
+            && job.edit.is_none()
             && !matches!(job.state, State::Completed | State::Cancelled)
         {
             self.pending_transfer_reveal = Some(PendingTransferReveal {
@@ -799,6 +805,10 @@ impl ExplorerView {
         action: &'static str,
         cx: &mut Context<Self>,
     ) {
+        if action == "show_edit" {
+            self.reveal_remote_transfer(id, TransferRevealSide::Source, cx);
+            return;
+        }
         let sftp = cx
             .try_global::<SettingsState>()
             .map(|settings| settings.value.sftp)
@@ -1413,7 +1423,8 @@ fn render_transfer_detail_band(
 ) -> AnyElement {
     let id = job.id;
     let selector = id.selector();
-    let show_conflict_actions = job.state == State::Attention && job.is_server();
+    let show_conflict_actions =
+        job.state == State::Attention && job.is_server() && job.edit.is_none();
     div()
         .id(SharedString::from(format!("transfer-detail-{selector}")))
         .debug_selector(move || format!("transfer-detail-{selector}"))
@@ -1517,6 +1528,34 @@ struct TransferAction {
 }
 
 fn transfer_row_actions(job: &TransferPanelJob) -> Vec<TransferAction> {
+    if let Some(edit) = job.edit {
+        let mut actions = Vec::new();
+        if job.state == State::Attention {
+            actions.push(TransferAction {
+                key: "retry_edit",
+                label: "Retry upload",
+                glyph: TRANSFER_ACTION_RESUME,
+                destructive: false,
+            });
+        }
+        if edit != EditStatus::Opening {
+            actions.push(TransferAction {
+                key: "show_edit",
+                label: "Show local copy",
+                glyph: "\u{E838}",
+                destructive: false,
+            });
+        }
+        if matches!(edit, EditStatus::Watching | EditStatus::Uploading) {
+            actions.push(TransferAction {
+                key: "stop_edit",
+                label: "Stop watching",
+                glyph: TRANSFER_ACTION_DISMISS,
+                destructive: false,
+            });
+        }
+        return actions;
+    }
     if !job.is_server() {
         return job
             .download_active
@@ -1620,6 +1659,20 @@ struct TransferProgressLabels {
 }
 
 fn transfer_progress_labels(job: &TransferPanelJob) -> TransferProgressLabels {
+    if let Some(edit) = job.edit
+        && job.state != State::Transferring
+    {
+        return TransferProgressLabels {
+            primary: String::new(),
+            secondary: match (edit, job.state) {
+                (_, State::Attention) => "Upload pending",
+                (EditStatus::Watching, _) => "Watching for changes",
+                (EditStatus::Opening, _) => "Opening",
+                _ => "Saving changes",
+            }
+            .into(),
+        };
+    }
     match job.percentage {
         Some(percentage) => TransferProgressLabels {
             primary: format!("{percentage}%"),
@@ -1707,6 +1760,28 @@ mod tests {
         test_support::{TempDir, selected_names, test_view_entity_at_path, test_view_with_entries},
     };
     use std::{fs, path::PathBuf};
+
+    #[test]
+    fn edit_rows_only_offer_edit_actions() {
+        let mut snapshot = JobSnapshot::for_test(State::Completed);
+        snapshot.edit = Some(EditStatus::Watching);
+        let mut job = TransferPanelJob::from_server(snapshot);
+        let actions = |job: &TransferPanelJob| {
+            transfer_row_actions(job)
+                .into_iter()
+                .map(|a| a.key)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            transfer_progress_labels(&job).secondary,
+            "Watching for changes"
+        );
+        assert_eq!(actions(&job), ["show_edit", "stop_edit"]);
+        job.state = State::Attention;
+        assert_eq!(actions(&job), ["retry_edit", "show_edit", "stop_edit"]);
+        job.edit = Some(EditStatus::Stopped);
+        assert_eq!(actions(&job), ["retry_edit", "show_edit"]);
+    }
 
     #[test]
     fn transfer_ui_updates_are_limited_to_twice_per_second() {
@@ -2739,6 +2814,30 @@ mod tests {
             std::slice::from_ref(&attention)
         ));
         assert!(!transfer_panel_should_expand(&[active], &[]));
+    }
+
+    #[gpui::test]
+    fn recovered_edit_actions_fit_beside_the_sidebar(cx: &mut gpui::TestAppContext) {
+        let mut snapshot = JobSnapshot::for_test(State::Attention);
+        snapshot.edit = Some(EditStatus::Stopped);
+        snapshot.percentage = None;
+        let job = TransferPanelJob::from_server(snapshot);
+        assert!(!job.indeterminate);
+        let (_, cx) = cx.add_window_view(|_, _| Panel {
+            jobs: vec![job],
+            collapsed: false,
+        });
+        cx.simulate_resize(gpui::size(px(800.0), px(240.0)));
+        cx.run_until_parked();
+        let panel = cx.debug_bounds("transfers").unwrap();
+        for action in [
+            "transfer-retry_edit-server-123",
+            "transfer-show_edit-server-123",
+        ] {
+            let button = cx.debug_bounds(action).unwrap();
+            assert!(button.right() <= panel.right());
+        }
+        assert!(cx.debug_bounds("transfer-replace-server-123").is_none());
     }
 
     #[gpui::test]

@@ -61,6 +61,7 @@ scoop install hmerritt/explorer
 - Sidebar custom pins (drag-to-pin)
 - Key bindings for ~~everything~~ most things
 - HTTP, HTTPS, FTP, and SFTP file URLs can be downloaded directly when pasted
+- [Edit SFTP files](#editing-sftp-files) in a local app and upload changes on save
 - `yt-dlp` integration, supported URLs can be downloaded as videos when pasted
 - Native ZIP creation with Finder-style `Compress` naming and progress
 - A simple, functional, built-in image viewer (you can set `explorer` as the default image viewer)
@@ -92,6 +93,22 @@ scoop install hmerritt/explorer
     - Native mounted volumes, USB mass storage, and optical media
     - Android phones, cameras, and media players using MTP/PTP
     - In-app copy/move, rename, folder creation, delete, thumbnails, and file opening when supported by the device
+
+### Editing SFTP files
+
+Double-click a file in an SFTP folder, press Enter or choose **Open with**.
+Explorer opens a temporary copy and uploads changes to the original path.
+**Saving replaces other people's changes without prompting.** Use **Save As**
+with a different name to keep a separate local copy.
+
+Explorer watches the file until you choose **Stop watching** in Transfers
+or quit the app, including while Explorer runs in the tray. Close the document
+before ending monitoring, as Explorer removes temporary copies after a successful sync.
+
+If the server cannot safely swap in the completed upload, Explorer keeps your
+local changes. Use **Show local copy** or **Retry upload** in Transfers.
+Unsent edits appear there again on the next launch and wait for your review.
+Files you copy or download manually stay independent.
 
 ## 🔃 'Anti-Features' that will NOT be implemented
 

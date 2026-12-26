@@ -13,8 +13,6 @@ use crate::explorer::{
 
 mod sftp_mpv;
 
-const REMOTE_OPEN_NOTICE: &str = "Download the remote file to a local folder before opening it. Changes to that copy are not uploaded automatically.";
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum OpenFileIntent {
     Default,
@@ -421,12 +419,7 @@ impl ExplorerView {
             return;
         }
         if paths.iter().any(|path| super::remote_fs::is_remote(path)) {
-            if intent == OpenFileIntent::Default {
-                self.open_sftp_videos_in_mpv(paths, cx);
-            } else {
-                self.set_error_notice(REMOTE_OPEN_NOTICE);
-                cx.notify();
-            }
+            self.open_sftp_files(paths, intent, window, cx);
             return;
         }
 
@@ -496,7 +489,7 @@ impl ExplorerView {
                     let intent = intent.clone();
                     result = cx
                         .background_executor()
-                        .spawn(async move { linux_open_file(&path, &intent, None).await })
+                        .spawn(async move { linux_open_file(&path, &intent, false).await })
                         .await;
                     if !result.as_ref().is_ok_and(|outcome| outcome.is_opened()) {
                         break;
@@ -635,18 +628,75 @@ impl ExplorerView {
         }
     }
 
-    fn open_sftp_videos_in_mpv(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+    fn open_sftp_files(
+        &mut self,
+        paths: Vec<PathBuf>,
+        intent: OpenFileIntent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        #[cfg(target_os = "windows")]
+        let parent = super::windows_shell::parent_hwnd(window).map(|parent| parent.0 as usize);
+        #[cfg(not(target_os = "windows"))]
+        let _ = window;
+        let pipeline = cx
+            .try_global::<crate::settings::SettingsState>()
+            .map(|s| s.value.sftp)
+            .unwrap_or_default();
         self.open_with_task = Some(cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move { sftp_mpv::launch(&paths) })
-                .await;
+            let executor = cx.background_executor().clone();
+            let result = async {
+                if intent == OpenFileIntent::Default {
+                    let videos = paths.clone();
+                    if let Some(playback) = executor.spawn(async move { sftp_mpv::launch(&videos) }).await? {
+                        return Ok::<_, io::Error>(Some(playback));
+                    }
+                }
+                for path in paths {
+                    let prepared = executor.spawn(super::remote_transfer::edit::prepare(path, pipeline)).await?;
+                    let file = prepared.path.clone();
+                    let action = sftp_open_intent(&file, intent.clone())?;
+
+                    #[cfg(target_os = "windows")]
+                    let outcome = executor.spawn(async move {
+                        if action == OpenFileIntent::Default
+                            && let DefaultOpenStep::Opened(opened) = windows_open_default_file(&file)?
+                        {
+                            return Ok(opened);
+                        }
+                        windows_choose_application(&file, windows_parent_hwnd(parent))
+                    }).await?;
+                    #[cfg(target_os = "linux")]
+                    let outcome = executor.spawn(async move {
+                        linux_open_file(&file, &action, true).await
+                    }).await?;
+                    #[cfg(target_os = "macos")]
+                    let outcome = {
+                        let mut result = executor.spawn(async move {
+                            match action {
+                                OpenFileIntent::Default => mac_open_default_file(&file),
+                                OpenFileIntent::ChooseApplication => Ok(MacOpenAction::ChooseApplication),
+                                OpenFileIntent::SpecificApplication(app) => mac_open_with_application(&file, &app, false),
+                            }
+                        }).await?;
+                        if result == MacOpenAction::ChooseApplication {
+                            result = mac_choose_application_and_open(prepared.path.clone(), executor.clone()).await?;
+                        }
+                        cx.update(|cx| complete_mac_open_action(&prepared.path, result, cx)).map_err(io::Error::other)??
+                    };
+                    let OpenWithOutcome::Opened { default_app_may_have_changed } = outcome else { break };
+                    if default_app_may_have_changed {
+                        let _ = cx.update(|cx| refresh_file_type_icons_after_default_app_may_have_changed(&prepared.path, cx));
+                    }
+                    prepared.opened();
+                }
+                Ok(None)
+            }.await;
             let _ = this.update(cx, |explorer, cx| {
                 explorer.open_with_task = None;
                 match &result {
-                    Ok(Some(_)) => explorer.clear_operation_notice(),
-                    Ok(None) => explorer.set_error_notice(REMOTE_OPEN_NOTICE),
-                    Err(error) => explorer.set_error_notice(error.to_string()),
+                    Ok(_) => explorer.clear_operation_notice(),
+                    Err(error) => explorer.set_error_notice(format!("Could not open the SFTP file. {error}")),
                 }
                 cx.notify();
             });
@@ -686,6 +736,30 @@ impl ExplorerView {
                 false
             }
         }
+    }
+}
+
+// Opening a downloaded shortcut or program through the system shell can run
+// it immediately. Scripts must go through an explicit application choice.
+fn sftp_open_intent(path: &Path, intent: OpenFileIntent) -> io::Result<OpenFileIntent> {
+    let extension = path
+        .extension()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_ascii_lowercase();
+    match extension.as_str() {
+        "exe" | "com" | "msi" | "msp" | "scr" | "cpl" | "lnk" | "url" | "scf" | "app"
+        | "webloc" | "desktop" | "pif" | "appref-ms" | "application" | "pkg" | "appinstaller"
+        | "msix" | "hta" | "msc" | "reg" | "jar" => Err(io::Error::other(
+            "Download programs and shortcuts manually before opening them.",
+        )),
+        "cmd" | "bat" | "command" | "ps1" | "vbs" | "vbe" | "js" | "jse" | "wsf" | "wsh" | "sh"
+        | "bash" | "zsh" | "py" | "rb" | "pl" | "scpt" | "applescript"
+            if intent == OpenFileIntent::Default =>
+        {
+            Ok(OpenFileIntent::ChooseApplication)
+        }
+        _ => Ok(intent),
     }
 }
 
@@ -1015,17 +1089,17 @@ fn windows_executable_display_name(path: &Path) -> Option<String> {
 async fn linux_open_file(
     path: &Path,
     intent: &OpenFileIntent,
-    identifier: Option<ashpd::WindowIdentifier>,
+    writable: bool,
 ) -> io::Result<OpenWithOutcome> {
     match intent {
         OpenFileIntent::Default => match linux_default_open_policy_for_path(path) {
             LinuxDefaultOpenPolicy::SystemLauncher => linux_open_file_with_system_launcher(path),
             LinuxDefaultOpenPolicy::ChooseApplication => {
-                linux_choose_application_for_file(path, identifier).await
+                linux_choose_application_for_file(path, writable).await
             }
         },
         OpenFileIntent::ChooseApplication => {
-            linux_choose_application_for_file(path, identifier).await
+            linux_choose_application_for_file(path, writable).await
         }
     }
 }
@@ -1033,7 +1107,7 @@ async fn linux_open_file(
 #[cfg(target_os = "linux")]
 async fn linux_choose_application_for_file(
     path: &Path,
-    identifier: Option<ashpd::WindowIdentifier>,
+    writable: bool,
 ) -> io::Result<OpenWithOutcome> {
     use ashpd::{
         Error,
@@ -1041,9 +1115,9 @@ async fn linux_choose_application_for_file(
     };
     use std::fs::File;
 
-    let file = File::open(path)?;
+    let file = File::options().read(true).write(writable).open(path)?;
     let result = OpenFileRequest::default()
-        .identifier(identifier)
+        .writable(writable)
         .ask(true)
         .send_file(&file)
         .await
@@ -1938,41 +2012,24 @@ mod tests {
     use super::*;
     use gpui::AppContext;
 
-    #[gpui::test]
-    fn remote_opens_outside_the_mpv_exception_keep_the_download_notice(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        use crate::explorer::remote_fs::RemoteLocation;
-
-        let (view, cx) = cx.add_window_view(|_, cx| {
-            ExplorerView::new_with_focus_handle_for_test(PathBuf::from("."), cx.focus_handle())
-        });
-        let remote_path = |name: &str| {
-            RemoteLocation::parse(&format!("sftp://fixture/{name}"))
-                .unwrap()
-                .provider_path()
-        };
-        cx.update(|window, app| {
-            view.update(app, |view, cx| {
-                view.choose_application_for_file(remote_path("movie.mp4"), window, cx);
-                assert!(view.open_with_task.is_none());
+    #[test]
+    fn sftp_opens_keep_the_requested_app_and_do_not_run_downloads() {
+        use OpenFileIntent::*;
+        for intent in [Default, ChooseApplication] {
+            for name in ["readme.txt", "photo.png", "movie.mp4", ".env"] {
                 assert_eq!(
-                    view.operation_notice.as_ref().unwrap().text,
-                    REMOTE_OPEN_NOTICE,
+                    sftp_open_intent(Path::new(name), intent.clone()).unwrap(),
+                    intent
                 );
-                view.clear_operation_notice();
-                view.open_file_with_default_app(&remote_path("readme.txt"), window, cx);
-                assert!(view.open_with_task.is_some());
-            });
-        });
-        cx.run_until_parked();
-        cx.read_entity(&view, |view, _| {
-            assert!(view.open_with_task.is_none());
-            assert_eq!(
-                view.operation_notice.as_ref().unwrap().text,
-                REMOTE_OPEN_NOTICE,
-            );
-        });
+            }
+            for name in ["app.EXE", "link.desktop", "link.LNK", "page.url"] {
+                assert!(sftp_open_intent(Path::new(name), intent.clone()).is_err());
+            }
+        }
+        assert_eq!(
+            sftp_open_intent(Path::new("start.CMD"), Default).unwrap(),
+            ChooseApplication
+        );
     }
 
     fn write_test_image(path: &Path, format: image::ImageFormat) {
