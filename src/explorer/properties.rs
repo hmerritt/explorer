@@ -744,6 +744,15 @@ pub(super) struct PropertiesDialog {
 
 impl ExplorerView {
     pub(super) fn can_open_properties(&self) -> bool {
+        if self.is_media_view()
+            || (self.is_sidebar_group_view()
+                && self
+                    .selected_paths()
+                    .iter()
+                    .any(|p| super::media::is_media(p)))
+        {
+            return false;
+        }
         !self.selection.selected_indices.is_empty()
             || (!self.is_sidebar_group_view()
                 && !self.is_trash_view()
@@ -800,6 +809,9 @@ impl ExplorerView {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
+        if paths.iter().any(|p| super::media::is_media(p)) {
+            return;
+        }
         if paths.iter().any(|p| super::trash::is_item(p)) {
             self.open_bin_properties(&paths, cx);
             return;

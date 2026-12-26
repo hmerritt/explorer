@@ -208,7 +208,11 @@ pub(super) fn open_remote_host_key_dialog(
     Ok(handle.into())
 }
 
-fn remote_window_options(title: &'static str, initial_height: f32, cx: &App) -> WindowOptions {
+pub(super) fn remote_window_options(
+    title: &'static str,
+    initial_height: f32,
+    cx: &App,
+) -> WindowOptions {
     WindowOptions {
         window_bounds: Some(WindowBounds::centered(
             size(px(DIALOG_WIDTH), px(initial_height)),
@@ -652,7 +656,7 @@ impl Focusable for RemoteDownloadDialog {
     }
 }
 
-fn remote_button(id: &'static str, label: &'static str) -> gpui::Stateful<gpui::Div> {
+pub(super) fn remote_button(id: &'static str, label: &'static str) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
         .debug_selector(move || id.into())

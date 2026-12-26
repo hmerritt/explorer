@@ -103,7 +103,7 @@ const FILE_OPERATION_SPEED_STALL_TIMEOUT: Duration = Duration::from_secs(2);
 pub(super) enum ExplorerDialogKind {
     PermanentDelete(PendingPermanentDelete),
     Trash(PendingTrash),
-    FileConflict(FileConflictBatch),
+    FileConflict(FileConflictDialogText),
     FileOperation,
     RemoteDeleteOperation(RemoteDeleteProgress),
 }
@@ -200,7 +200,7 @@ enum FolderSizeState {
     Failed { path: PathBuf },
 }
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct FileConflictDialogText {
     pub(super) operation: &'static str,
     pub(super) item_count: String,
@@ -784,11 +784,9 @@ impl ExplorerDialog {
 
     fn render_file_conflict(
         &self,
-        conflicts: FileConflictBatch,
+        text: FileConflictDialogText,
         cx: &mut Context<Self>,
     ) -> (AnyElement, Option<AnyElement>) {
-        let text = file_conflict_dialog_text(&conflicts);
-
         let body = div()
             .id("file-conflict-dialog")
             .flex()
@@ -1242,9 +1240,17 @@ pub(super) fn ask_conflict(
     batch: FileConflictBatch,
     cx: &mut Context<ExplorerView>,
 ) -> Result<futures::channel::oneshot::Receiver<ConflictChoice>, String> {
+    ask_conflict_text(view, file_conflict_dialog_text(&batch), cx)
+}
+
+pub(super) fn ask_conflict_text(
+    view: &ExplorerView,
+    text: FileConflictDialogText,
+    cx: &mut Context<ExplorerView>,
+) -> Result<futures::channel::oneshot::Receiver<ConflictChoice>, String> {
     let (tx, rx) = futures::channel::oneshot::channel();
     let handle = open_dialog_window(
-        ExplorerDialogKind::FileConflict(batch),
+        ExplorerDialogKind::FileConflict(text),
         cx.entity(),
         view.date_format.clone(),
         view.dialog_placement,
@@ -1324,8 +1330,7 @@ fn dialog_window_size(
             delete_confirmation_size(&text, font, cx)
         }
         ExplorerDialogKind::FileConflict(conflicts) => {
-            let text = file_conflict_dialog_text(conflicts);
-            let height = file_conflict_dialog_height(&text.title, font, cx);
+            let height = file_conflict_dialog_height(&conflicts.title, font, cx);
             (CONFLICT_DIALOG_WIDTH, height)
         }
         ExplorerDialogKind::FileOperation => {
@@ -2289,7 +2294,9 @@ fn path_display_name(path: &Path) -> String {
     if let Some(item) = super::portable_devices::metadata(path) {
         return item.name;
     }
-    if let Some(name) = super::remote_fs::display_name(path) {
+    if let Some(name) =
+        super::media::display_name(path).or_else(|| super::remote_fs::display_name(path))
+    {
         return name;
     }
     path.file_name()
@@ -2299,12 +2306,25 @@ fn path_display_name(path: &Path) -> String {
 }
 
 pub(super) fn file_conflict_dialog_text(conflicts: &FileConflictBatch) -> FileConflictDialogText {
-    let count = conflicts.len();
+    conflict_text(
+        conflicts.len(),
+        conflicts.first_destination_name(),
+        conflicts.operation_label(),
+        conflicts.item_count_label(),
+        conflicts.source_location_name(),
+        conflicts.destination_location_name(),
+    )
+}
+pub(super) fn conflict_text(
+    count: usize,
+    first: String,
+    operation: &'static str,
+    item_count: String,
+    source_name: String,
+    destination_name: String,
+) -> FileConflictDialogText {
     let title = if count == 1 {
-        format!(
-            "The destination already has a file named \"{}\"",
-            conflicts.first_destination_name()
-        )
+        format!("The destination already has a file named \"{}\"", first)
     } else {
         "The destination already has files with the same names".to_owned()
     };
@@ -2320,10 +2340,10 @@ pub(super) fn file_conflict_dialog_text(conflicts: &FileConflictBatch) -> FileCo
     };
 
     FileConflictDialogText {
-        operation: conflicts.operation_label(),
-        item_count: conflicts.item_count_label(),
-        source_name: conflicts.source_location_name(),
-        destination_name: conflicts.destination_location_name(),
+        operation,
+        item_count,
+        source_name,
+        destination_name,
         title,
         replace_label,
         skip_label,
@@ -2624,7 +2644,8 @@ mod tests {
         let trash = ExplorerDialogKind::Trash(PendingTrash {
             paths: vec![PathBuf::from("a.txt")],
         });
-        let conflict = ExplorerDialogKind::FileConflict(single_conflict_batch());
+        let conflict =
+            ExplorerDialogKind::FileConflict(file_conflict_dialog_text(&single_conflict_batch()));
 
         assert_eq!(default_dialog_choice(&delete), Some(DialogChoice::Primary));
         assert_eq!(default_dialog_choice(&trash), Some(DialogChoice::Primary));
@@ -2667,7 +2688,8 @@ mod tests {
         let trash = ExplorerDialogKind::Trash(PendingTrash {
             paths: vec![PathBuf::from("a.txt")],
         });
-        let conflict = ExplorerDialogKind::FileConflict(single_conflict_batch());
+        let conflict =
+            ExplorerDialogKind::FileConflict(file_conflict_dialog_text(&single_conflict_batch()));
         let progress = ExplorerDialogKind::FileOperation;
 
         for kind in [&delete, &trash] {
@@ -2710,7 +2732,8 @@ mod tests {
         let trash = ExplorerDialogKind::Trash(PendingTrash {
             paths: vec![PathBuf::from("a.txt")],
         });
-        let conflict = ExplorerDialogKind::FileConflict(single_conflict_batch());
+        let conflict =
+            ExplorerDialogKind::FileConflict(file_conflict_dialog_text(&single_conflict_batch()));
 
         assert_eq!(
             dialog_activation(&delete, Some(DialogChoice::Primary)),
@@ -3438,14 +3461,14 @@ mod tests {
 
         let (_explorer, dialog, cx) = test_dialog_entity(
             cx,
-            ExplorerDialogKind::FileConflict(single_conflict_batch()),
+            ExplorerDialogKind::FileConflict(file_conflict_dialog_text(&single_conflict_batch())),
         );
         cx.simulate_resize(size(px(CONFLICT_DIALOG_WIDTH), px(300.0)));
         let compact = settle_dialog_height(cx);
         let filename = format!("{}report.txt", "long report name ".repeat(8));
         let conflicts = conflict_batch(&[&filename], move_paths_to_directory);
         dialog.update(cx, |dialog, cx| {
-            dialog.kind = ExplorerDialogKind::FileConflict(conflicts);
+            dialog.kind = ExplorerDialogKind::FileConflict(file_conflict_dialog_text(&conflicts));
             cx.notify();
         });
         let wrapped = settle_dialog_height(cx);
@@ -3477,7 +3500,9 @@ mod tests {
                 ExplorerDialogKind::Trash(PendingTrash {
                     paths: vec![PathBuf::from("missing.txt")],
                 }),
-                ExplorerDialogKind::FileConflict(single_conflict_batch()),
+                ExplorerDialogKind::FileConflict(file_conflict_dialog_text(
+                    &single_conflict_batch(),
+                )),
                 ExplorerDialogKind::FileOperation,
                 ExplorerDialogKind::RemoteDeleteOperation(RemoteDeleteProgress {
                     phase: RemoteDeletePhase::Preparing,

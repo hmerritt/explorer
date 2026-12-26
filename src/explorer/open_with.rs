@@ -418,6 +418,10 @@ impl ExplorerView {
         if paths.is_empty() || self.open_with_task.is_some() {
             return;
         }
+        if paths.iter().any(|p| super::media::is_media(p)) {
+            self.open_media_files(paths, window, cx);
+            return;
+        }
         if paths.iter().any(|path| super::remote_fs::is_remote(path)) {
             self.open_sftp_files(paths, intent, window, cx);
             return;
@@ -1293,7 +1297,7 @@ fn linux_file_mime_type(path: &Path) -> Option<String> {
 }
 
 #[cfg(target_os = "linux")]
-fn linux_default_desktop_id_for_mime(mime: &str) -> Option<String> {
+pub(super) fn linux_default_desktop_id_for_mime(mime: &str) -> Option<String> {
     linux_default_desktop_id_query_for_mime(mime).flatten()
 }
 

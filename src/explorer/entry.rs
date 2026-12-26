@@ -267,12 +267,14 @@ impl FileEntry {
             }
         }
 
-        let type_path =
-            if super::trash::is_item(&self.path) || super::remote_fs::is_remote(&self.path) {
-                Path::new(&self.name)
-            } else {
-                &self.path
-            };
+        let type_path = if super::trash::is_item(&self.path)
+            || super::media::is_media(&self.path)
+            || super::remote_fs::is_remote(&self.path)
+        {
+            Path::new(&self.name)
+        } else {
+            &self.path
+        };
         let Some(extension) = type_path.extension().and_then(OsStr::to_str) else {
             return "File".to_owned();
         };
@@ -334,7 +336,7 @@ fn display_size(kind: &EntryKind, link_metadata: &Metadata) -> Option<u64> {
 }
 
 #[cfg(not(target_os = "windows"))]
-fn is_filesystem_directory_link(link_metadata: &Metadata) -> bool {
+pub(super) fn is_filesystem_directory_link(link_metadata: &Metadata) -> bool {
     link_metadata.file_type().is_symlink()
 }
 

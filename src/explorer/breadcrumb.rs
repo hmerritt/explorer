@@ -37,7 +37,9 @@ pub(super) fn path_breadcrumb_segments(
             target: super::trash::root(),
         }];
     }
-    if let Some(segments) = super::remote_fs::breadcrumb_segments(path) {
+    if let Some(segments) =
+        super::media::breadcrumbs(path).or_else(|| super::remote_fs::breadcrumb_segments(path))
+    {
         return segments
             .into_iter()
             .map(|(label, target)| BreadcrumbSegment { label, target })

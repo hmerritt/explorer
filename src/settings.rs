@@ -78,6 +78,7 @@ pub enum SidebarGroupKind {
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum SidebarOrderItem {
+    Media(String),
     Path(PathBuf),
     Remote(String),
     GoogleDrive,
@@ -326,7 +327,7 @@ impl Serialize for SerializableSidebarSettings<'_> {
     where
         S: Serializer,
     {
-        let mut map = serializer.serialize_map(Some(7))?;
+        let mut map = serializer.serialize_map(Some(8))?;
         map.serialize_entry("expanded_groups", &self.settings.expanded_groups)?;
         map.serialize_entry("hide_groups", &self.settings.hide_groups)?;
         map.serialize_entry(
@@ -352,6 +353,7 @@ impl Serialize for SerializableSidebarSettings<'_> {
         )?;
         map.serialize_entry("width", &self.settings.width)?;
         map.serialize_entry("remote", &self.settings.remote)?;
+        map.serialize_entry("media", &self.settings.media)?;
         map.end()
     }
 }
@@ -882,6 +884,8 @@ fn deserialize_copy_verify<'de, D: Deserializer<'de>>(
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(default)]
 pub struct SidebarSettings {
+    #[serde(default, deserialize_with = "deserialize_media_items")]
+    pub media: Vec<crate::explorer::media::Bookmark>,
     #[serde(default, deserialize_with = "deserialize_remote_sidebar_items")]
     pub remote: Vec<RemoteSidebarItem>,
     #[serde(
@@ -993,6 +997,24 @@ impl RemoteSidebarItem {
             .unwrap_or_else(|| self.address.trim_end_matches('/').to_owned())
     }
 }
+fn deserialize_media_items<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<crate::explorer::media::Bookmark>, D::Error> {
+    let mut items = Vec::new();
+    let mut keys = std::collections::HashSet::new();
+    if let Value::Array(values) = Value::deserialize(deserializer)? {
+        for value in values {
+            if let Ok(item) = serde_json::from_value::<crate::explorer::media::Bookmark>(value)
+                && item.valid()
+                && keys.insert(item.key())
+            {
+                items.push(item);
+            }
+        }
+    }
+    Ok(items)
+}
+
 fn deserialize_remote_sidebar_items<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Vec<RemoteSidebarItem>, D::Error> {
@@ -1178,6 +1200,7 @@ impl Default for SidebarSettings {
     fn default() -> Self {
         Self {
             remote: Vec::new(),
+            media: Vec::new(),
             expanded_groups: default_sidebar_expanded_groups(),
             hide_groups: Vec::new(),
             hide_items: Vec::new(),
@@ -2154,6 +2177,69 @@ pub(crate) fn update_remote_sidebar_item(
     })
 }
 
+pub(crate) fn update_media_sidebar_item(
+    original: Option<&crate::explorer::media::Bookmark>,
+    replacement: Option<crate::explorer::media::Bookmark>,
+    cx: &mut App,
+) -> Result<gpui::Task<Result<(), String>>, String> {
+    if let Some(item) = &replacement {
+        if !item.valid() {
+            return Err("Invalid media server bookmark.".into());
+        }
+    }
+    cx.update_global::<SettingsState, _>(|state, cx| {
+        let previous = state.value.sidebar.media.clone();
+        let mut value = state.value.clone();
+        let index = original.or(replacement.as_ref()).and_then(|old| {
+            value
+                .sidebar
+                .media
+                .iter()
+                .position(|item| item.key() == old.key())
+        });
+        if let Some(item) = &replacement {
+            for existing in &mut value.sidebar.media {
+                existing.update_server(item);
+            }
+        }
+        match (index, replacement) {
+            (Some(index), Some(item)) => value.sidebar.media[index] = item,
+            (Some(index), None) => {
+                value.sidebar.media.remove(index);
+            }
+            (None, Some(item)) => value.sidebar.media.push(item),
+            (None, None) => return Err("This bookmark is no longer in sidebar.media.".into()),
+        }
+        state.value = value;
+        sync_settings_document(&mut state.document, &state.value);
+        let Some(saved) = queue_settings_save(state, "Could not save sidebar.media", cx) else {
+            return Ok(gpui::Task::ready(Ok(())));
+        };
+        let requested = state.value.sidebar.media.clone();
+        Ok(cx.spawn(async move |cx| {
+            let result = saved
+                .await
+                .unwrap_or_else(|_| Err("Could not save sidebar.media.".into()));
+            if result.is_err() {
+                let _ = cx.update(|cx| {
+                    cx.update_global::<SettingsState, _>(|state, cx| {
+                        if state.value.sidebar.media == requested {
+                            state.value.sidebar.media = previous;
+                            sync_settings_document(&mut state.document, &state.value);
+                            drop(queue_settings_save(
+                                state,
+                                "Could not restore sidebar.media",
+                                cx,
+                            ));
+                        }
+                    })
+                });
+            }
+            result
+        }))
+    })
+}
+
 fn migrate_settings_for_platform(settings: &mut ExplorerSettings, platform: ConfigPlatform) {
     if platform != ConfigPlatform::Linux {
         return;
@@ -3010,6 +3096,7 @@ fn sidebar_order_items_from_value(value: Option<&Value>) -> Vec<SidebarOrderItem
 
 fn sidebar_order_item_from_str(value: &str) -> Option<SidebarOrderItem> {
     match value {
+        key if key.starts_with("dlna:") => Some(SidebarOrderItem::Media(key.to_owned())),
         "google_drive" => Some(SidebarOrderItem::GoogleDrive),
         "onedrive" => Some(SidebarOrderItem::OneDrive),
         _ if value.starts_with("sftp://") => {
@@ -3037,6 +3124,7 @@ fn sidebar_order_item_to_string(item: &SidebarOrderItem, slash: AddressSlash) ->
     match item {
         SidebarOrderItem::Path(path) => format_configured_path(path, slash),
         SidebarOrderItem::Remote(remote) => remote.clone(),
+        SidebarOrderItem::Media(key) => key.clone(),
         SidebarOrderItem::GoogleDrive => "google_drive".to_owned(),
         SidebarOrderItem::OneDrive => "onedrive".to_owned(),
     }

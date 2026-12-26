@@ -310,7 +310,7 @@ impl ExplorerView {
     }
 
     pub(super) fn cut_selected_to_clipboard(&mut self, cx: &mut Context<Self>) {
-        if self.is_sidebar_group_view() {
+        if super::media::is_media(&self.path) || self.is_sidebar_group_view() {
             return;
         }
         if self
@@ -484,6 +484,12 @@ impl ExplorerView {
     }
 
     fn paste_file_clipboard(&mut self, clipboard: FileClipboard, cx: &mut Context<Self>) {
+        if clipboard.paths.iter().any(|p| super::media::is_media(p)) {
+            if clipboard.operation == FileClipboardOperation::Copy {
+                self.start_media_copy(clipboard.paths, self.path.clone(), cx);
+            }
+            return;
+        }
         if clipboard.paths.iter().any(|p| super::trash::is_item(p)) {
             if clipboard.operation == FileClipboardOperation::Cut
                 && clipboard.paths.iter().all(|p| super::trash::is_item(p))
@@ -933,7 +939,7 @@ impl ExplorerView {
         paths: Vec<PathBuf>,
         cx: &mut Context<Self>,
     ) {
-        if paths.is_empty() {
+        if paths.is_empty() || paths.iter().any(|p| super::media::is_media(p)) {
             return;
         }
 

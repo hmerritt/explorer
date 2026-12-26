@@ -38,6 +38,7 @@ pub(super) enum SidebarItemKind {
     DriveWindows,
     DriveNetwork(NetworkDriveState),
     Remote(NetworkDriveState),
+    Media,
     GoogleDrive,
     OneDrive,
     PortableDevice,
@@ -313,6 +314,9 @@ pub(super) fn sidebar_order_item(item: &SidebarItem) -> SidebarOrderItem {
     match item.kind {
         SidebarItemKind::GoogleDrive => SidebarOrderItem::GoogleDrive,
         SidebarItemKind::OneDrive => SidebarOrderItem::OneDrive,
+        SidebarItemKind::Media => super::media::key(&item.path)
+            .map(SidebarOrderItem::Media)
+            .unwrap_or_else(|| SidebarOrderItem::Path(item.path.clone())),
         SidebarItemKind::Remote(_) => super::remote_fs::RemoteLocation::from_provider(&item.path)
             .and_then(|location| {
                 let mut url = gpui::http_client::Url::parse(&location.site).ok()?;
@@ -348,6 +352,16 @@ fn append_remote_items(
         })
         .filter(|item| !sidebar_item_is_hidden(item, settings))
         .collect::<Vec<_>>();
+    let media = settings
+        .media
+        .iter()
+        .map(|b| SidebarItem {
+            label: b.name(),
+            path: b.path(),
+            kind: SidebarItemKind::Media,
+            configured_index: None,
+        })
+        .filter(|item| !sidebar_item_is_hidden(item, settings));
     let cloud_start = sections
         .network_drives
         .iter()
@@ -358,11 +372,10 @@ fn append_remote_items(
             )
         })
         .unwrap_or(sections.network_drives.len());
-    drop(
-        sections
-            .network_drives
-            .splice(cloud_start..cloud_start, remote_items),
-    );
+    drop(sections.network_drives.splice(
+        cloud_start..cloud_start,
+        remote_items.into_iter().chain(media),
+    ));
 }
 
 fn sidebar_sections_from_roots_internal(
@@ -566,6 +579,7 @@ fn sidebar_item_label_for_path(
             sidebar_drive_label(path, filesystem_name)
         }
         SidebarItemKind::DriveNetwork(_) => home_sidebar_label(path),
+        SidebarItemKind::Media => super::media::display_name(path).unwrap_or_default(),
         SidebarItemKind::Remote(_) => home_sidebar_label(path),
         SidebarItemKind::GoogleDrive => "Google Drive".to_owned(),
         SidebarItemKind::OneDrive => "OneDrive".to_owned(),

@@ -35,6 +35,7 @@ mod image_preview;
 mod image_resize;
 mod image_thumbnails;
 mod large_icons;
+pub(crate) mod media;
 mod mouse_selection;
 mod navigation;
 mod open_with;

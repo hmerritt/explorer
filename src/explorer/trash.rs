@@ -327,7 +327,7 @@ pub(super) fn local_destination(path: &Path) -> bool {
     }
     !is_root(path)
         && !is_item(path)
-        && !super::remote_fs::is_remote(path)
+        && !(super::media::is_media(path) || super::remote_fs::is_remote(path))
         && !super::portable_devices::is_portable_path(path)
         && !super::archive_fs::is_archive_path(path)
         && path.is_dir()
@@ -376,7 +376,7 @@ fn destination(item: &TrashEntry, request: &RecoveryRequest) -> Result<PathBuf, 
     let parent = original.ancestors().skip(1).find(|parent| parent.is_dir());
     if remote_destination(&original)
         || parent.is_some_and(|parent| !local_destination(parent))
-        || super::remote_fs::is_remote(&original)
+        || (super::media::is_media(&original) || super::remote_fs::is_remote(&original))
         || super::portable_devices::is_portable_path(&original)
     {
         return Err("Recovery to remote servers or portable devices is unavailable. Use Restore to… to choose a local folder.".into());

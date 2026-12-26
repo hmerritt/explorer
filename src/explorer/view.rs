@@ -500,7 +500,9 @@ async fn load_directory(
     previous: Option<(u64, Arc<Vec<FileEntry>>)>,
 ) -> DirectoryLoadResult {
     let remote = path_is_remote_drive(path);
-    let mut entries = if super::portable_devices::is_portable_path(path) {
+    let mut entries = if super::media::is_media(path) {
+        super::media::list_dir(path)
+    } else if super::portable_devices::is_portable_path(path) {
         super::portable_devices::list_for_view(path, automatic).await
     } else {
         request.load_for_classified_path(remote)
@@ -696,7 +698,8 @@ impl ExplorerView {
         focus_handle: Option<FocusHandle>,
         settings: &ExplorerSettings,
     ) -> Self {
-        let directory_is_remote = super::remote_fs::is_remote(&initial_path);
+        let directory_is_remote =
+            super::media::is_media(&initial_path) || super::remote_fs::is_remote(&initial_path);
         let thumbnail_source_policy = thumbnail_source_policy_for_remote(
             directory_is_remote,
             settings.view.remote_thumbnails,
@@ -2017,6 +2020,7 @@ impl ExplorerView {
     pub(super) fn schedule_git_entry_status(&mut self, cx: &mut Context<Self>) -> bool {
         let path = self.path.clone();
         if self.is_sidebar_group_view()
+            || super::media::is_media(&path)
             || super::remote_fs::is_remote(&path)
             || crate::explorer::portable_devices::is_portable_path(&path)
             || path_is_wsl_unc_root(&path)
@@ -2103,7 +2107,8 @@ impl ExplorerView {
 
     fn schedule_repository_metadata(&mut self, cx: &mut Context<Self>) -> bool {
         let path = self.path.clone();
-        if super::remote_fs::is_remote(&path)
+        if super::media::is_media(&path)
+            || super::remote_fs::is_remote(&path)
             || crate::explorer::portable_devices::is_portable_path(&path)
             || path_is_wsl_unc_root(&path)
         {
@@ -2212,7 +2217,8 @@ impl ExplorerView {
             self.shell_shortcut_resolution_generation.wrapping_add(1);
         let generation = self.shell_shortcut_resolution_generation;
         let path = self.path.clone();
-        if super::remote_fs::is_remote(&path)
+        if super::media::is_media(&path)
+            || super::remote_fs::is_remote(&path)
             || crate::explorer::portable_devices::is_portable_path(&path)
         {
             self.shell_shortcut_resolution_task = None;
@@ -2254,7 +2260,8 @@ impl ExplorerView {
         if !self.show_folder_size {
             return false;
         }
-        if super::remote_fs::is_remote(&self.path)
+        if super::media::is_media(&self.path)
+            || super::remote_fs::is_remote(&self.path)
             || crate::explorer::portable_devices::is_portable_path(&self.path)
             || path_is_filesystem_root(&self.path)
             || path_is_wsl_unc_root(&self.path)
@@ -2557,6 +2564,7 @@ impl ExplorerView {
         let started = Instant::now();
         let refresh_driver = ExplorerFs::new().refresh_driver(&self.path);
         self.directory_watcher = match refresh_driver {
+            ExplorerRefreshDriver::Manual => None,
             ExplorerRefreshDriver::Notify => {
                 DirectoryWatcher::start(self.path.clone(), generation, cx)
             }
@@ -3115,6 +3123,9 @@ pub(super) struct ReloadMode {
 pub(super) fn tab_label_for_path(path: &Path) -> String {
     if super::trash::is_root(path) {
         return super::trash::label().into();
+    }
+    if let Some(name) = super::media::display_name(path) {
+        return name;
     }
     if let Some(location) = super::remote_fs::RemoteLocation::from_provider(path) {
         return location.tab_label();

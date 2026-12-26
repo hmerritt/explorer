@@ -71,6 +71,9 @@ impl Volumes {
         // bind mounts of individual files, so inspect those paths directly.
         let mut seen = HashSet::new();
         for path in paths {
+            if super::media::is_media(&path) {
+                continue;
+            }
             #[cfg(not(windows))]
             let probe = &path;
             #[cfg(windows)]
@@ -98,14 +101,14 @@ impl Volumes {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct FileStamp {
+pub(super) struct FileStamp {
     kind: std::fs::FileType,
     length: u64,
     modified: Option<std::time::SystemTime>,
     #[cfg(unix)]
     inode: u64,
 }
-fn file_stamp(path: &std::path::Path) -> Result<FileStamp, std::io::ErrorKind> {
+pub(super) fn file_stamp(path: &std::path::Path) -> Result<FileStamp, std::io::ErrorKind> {
     let meta = std::fs::symlink_metadata(path).map_err(|e| e.kind())?;
     Ok(FileStamp {
         kind: meta.file_type(),
@@ -153,8 +156,13 @@ impl ExplorerView {
         }
         let name = sources
             .first()
-            .and_then(|p| p.file_name())
-            .map(|s| s.to_string_lossy().into_owned())
+            .and_then(|p| super::media::display_name(p))
+            .or_else(|| {
+                sources
+                    .first()
+                    .and_then(|p| p.file_name())
+                    .map(|s| s.to_string_lossy().into_owned())
+            })
             .unwrap_or_default();
         let label = if sources.len() > 1 {
             format!("{} items", sources.len())

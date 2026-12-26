@@ -175,6 +175,7 @@ pub(super) enum ContextMenuIcon {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum ContextMenuCommand {
+    MediaLocation(PathBuf),
     EditText {
         input: ActiveTextInput,
         command: TextEditCommand,
@@ -519,6 +520,16 @@ impl ExplorerView {
             self.context_menu = Some(ContextMenuState::new(origin, bin_context_menu_items(false)));
             return true;
         }
+        if self.is_media_view() {
+            self.context_menu = Some(ContextMenuState::new(
+                origin,
+                vec![media_location_item(
+                    &self.path,
+                    self.has_media_bookmark(&self.path),
+                )],
+            ));
+            return true;
+        }
         self.context_menu = Some(ContextMenuState::new(
             origin,
             folder_context_menu_items_with_custom_and_times(
@@ -856,6 +867,7 @@ impl ExplorerView {
             ContextMenuCommand::EjectMountedVolume { path } => {
                 self.eject_mounted_volume(path, cx);
             }
+            ContextMenuCommand::MediaLocation(path) => self.open_media_dialog(Some(path), cx),
             ContextMenuCommand::UnpinSidebar { configured_index } => {
                 crate::settings::unpin_sidebar_item(configured_index, cx);
             }
@@ -1158,6 +1170,10 @@ fn sidebar_group_entry_context_menu_items(
             command: ContextMenuCommand::CopySelected,
             enabled: true,
         });
+        if selected_paths.len() == 1 && super::media::is_media(&selected_paths[0]) {
+            items.push(media_location_item(&selected_paths[0], true));
+            return items;
+        }
         if selected_paths.len() == 1 {
             items.push(ContextMenuItem::Action {
                 id: "context-menu-entry-copy-path".to_owned(),
@@ -1310,6 +1326,21 @@ struct SelectedEntryContext {
     native_icon_entry: Option<FileEntry>,
 }
 
+fn media_location_item(path: &Path, saved: bool) -> ContextMenuItem {
+    ContextMenuItem::Action {
+        id: "media-location".into(),
+        icon: None,
+        label: if saved {
+            "Edit network location"
+        } else {
+            "Save to Network"
+        }
+        .into(),
+        command: ContextMenuCommand::MediaLocation(path.to_owned()),
+        enabled: true,
+    }
+}
+
 pub(super) fn sidebar_context_menu_items(
     path: PathBuf,
     configured_index: Option<usize>,
@@ -1336,6 +1367,10 @@ pub(super) fn sidebar_context_menu_items(
             enabled: true,
         },
     ];
+    if super::media::is_media(&path) {
+        items.push(media_location_item(&path, true));
+        return items;
+    }
     if can_eject {
         items.push(ContextMenuItem::Separator);
         items.push(ContextMenuItem::Action {
@@ -1877,7 +1912,10 @@ fn entry_context_menu_items_with_custom_in_directory(
 
         if let Some(entry) = selected_entries
             .first()
-            .filter(|entry| entry_is_open_with_context_menu_target(entry))
+            .filter(|entry| {
+                !super::media::is_media(&entry.path)
+                    && entry_is_open_with_context_menu_target(entry)
+            })
             .filter(|entry| {
                 let _ = entry;
                 true
@@ -1915,6 +1953,20 @@ fn entry_context_menu_items_with_custom_in_directory(
         });
     }
 
+    if targets.iter().any(|p| super::media::is_media(p)) {
+        if targets.len() == 1 && selected_directory_count == 1 {
+            items.push(media_location_item(&targets[0], false));
+        }
+        items.push(ContextMenuItem::Separator);
+        items.push(ContextMenuItem::Action {
+            id: "context-menu-entry-copy".into(),
+            icon: Some(ContextMenuIcon::Copy),
+            label: "Copy".into(),
+            command: ContextMenuCommand::CopySelected,
+            enabled: true,
+        });
+        return items;
+    }
     if selected_entries_are_supported_archives(selected_entries) {
         items.push(ContextMenuItem::Action {
             id: "context-menu-entry-extract".to_owned(),

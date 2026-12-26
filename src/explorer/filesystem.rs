@@ -477,7 +477,7 @@ pub(super) fn path_is_remote_drive(path: &Path) -> bool {
     if super::portable_devices::is_portable_path(path) {
         return false;
     }
-    if super::remote_fs::is_remote(path) {
+    if super::media::is_media(path) || super::remote_fs::is_remote(path) {
         return true;
     }
     #[cfg(test)]
@@ -1808,6 +1808,9 @@ pub(super) fn load_entries(
     }
     if super::remote_fs::is_remote(path) {
         return super::remote_fs::list_dir(path, visibility);
+    }
+    if super::media::is_media(path) {
+        return super::media::list_dir(path);
     }
     if crate::explorer::portable_devices::is_portable_path(path)
         || crate::explorer::archive_fs::is_archive_path(path)
@@ -7361,7 +7364,9 @@ fn format_path_error(operation: &str, path: &Path, error: std::io::Error) -> Str
 }
 
 fn path_display_name(path: &Path) -> String {
-    if let Some(name) = super::remote_fs::display_name(path) {
+    if let Some(name) =
+        super::media::display_name(path).or_else(|| super::remote_fs::display_name(path))
+    {
         return name;
     }
     path.file_name()

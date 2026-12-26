@@ -209,6 +209,7 @@ impl ExplorerView {
     pub(super) fn recursive_search_is_enabled(&self) -> bool {
         self.search.recursive_enabled
             && !self.is_trash_view()
+            && !super::media::is_media(&self.path)
             && !super::portable_devices::is_portable_path(&self.path)
     }
 
@@ -238,6 +239,9 @@ impl ExplorerView {
                 "Search {}",
                 crate::explorer::sidebar_group_view::sidebar_group_label(kind)
             );
+        }
+        if let Some(title) = super::media::display_name(&self.path) {
+            return format!("Search {title}");
         }
         let folder = self
             .path
@@ -347,7 +351,9 @@ impl ExplorerView {
     }
 
     pub(super) fn toggle_recursive_search(&mut self, cx: &mut Context<Self>) {
-        if self.is_sidebar_group_view() || crate::explorer::archive_fs::is_archive_path(&self.path)
+        if self.is_sidebar_group_view()
+            || super::media::is_media(&self.path)
+            || crate::explorer::archive_fs::is_archive_path(&self.path)
         {
             self.search.recursive_enabled = false;
             self.refresh_search_filter(cx);
@@ -360,7 +366,9 @@ impl ExplorerView {
     }
 
     fn set_recursive_search_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        if self.is_sidebar_group_view() || crate::explorer::archive_fs::is_archive_path(&self.path)
+        if self.is_sidebar_group_view()
+            || super::media::is_media(&self.path)
+            || crate::explorer::archive_fs::is_archive_path(&self.path)
         {
             self.search.recursive_enabled = false;
             self.refresh_search_filter(cx);

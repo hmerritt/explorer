@@ -110,7 +110,7 @@ pub(super) fn eligible(path: &Path) -> bool {
     path.is_absolute()
         && !super::archive_fs::is_archive_path(path)
         && !super::portable_devices::is_portable_path(path)
-        && !super::remote_fs::is_remote(path)
+        && !(super::media::is_media(path) || super::remote_fs::is_remote(path))
 }
 
 pub(crate) fn initialize(cx: &mut App, writable: bool) {

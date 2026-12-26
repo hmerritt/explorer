@@ -727,6 +727,7 @@ impl ExplorerView {
             )
             .when(
                 !self.is_sidebar_group_view()
+                    && !super::media::is_media(&self.path)
                     && !crate::explorer::archive_fs::is_archive_path(&self.path),
                 |this| {
                     this.child(search_bar_icon_button(
@@ -902,7 +903,9 @@ impl ExplorerView {
             None => {
                 !self.is_trash_view()
                     && self.sidebar_sections.network_drives.iter().any(|item| {
-                        if matches!(item.kind, SidebarItemKind::Remote(_)) {
+                        if matches!(item.kind, SidebarItemKind::Media) {
+                            false
+                        } else if matches!(item.kind, SidebarItemKind::Remote(_)) {
                             self.path.starts_with(&item.path)
                         } else {
                             path_is_same_or_descendant(&self.path, &item.path)
@@ -1062,6 +1065,41 @@ impl ExplorerView {
                     None,
                     cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.open_utility_connect_dialog(true, cx);
+                    }),
+                ))
+            })
+            .when(
+                matches!(
+                    self.active_sidebar_group(),
+                    Some(SidebarGroupKind::Network | SidebarGroupKind::Drives)
+                ) || self.is_media_view(),
+                |this| {
+                    this.child(utility_text_button(
+                        "utility-media-servers",
+                        None,
+                        "Media servers",
+                        false,
+                        true,
+                        None,
+                        cx.listener(|this, _: &ClickEvent, _, cx| this.open_media_dialog(None, cx)),
+                    ))
+                },
+            )
+            .when(self.is_media_view(), |this| {
+                let saved = self.has_media_bookmark(&self.path);
+                this.child(utility_text_button(
+                    "utility-media-save",
+                    None,
+                    if saved {
+                        "Edit location"
+                    } else {
+                        "Save to Network"
+                    },
+                    false,
+                    true,
+                    None,
+                    cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.open_media_dialog(Some(this.path.clone()), cx)
                     }),
                 ))
             })
@@ -2964,7 +3002,8 @@ impl ExplorerView {
         let is_dragging = drag_identity.as_ref().is_some_and(|identity| {
             sidebar_item_is_dragging(identity, self.dragging_sidebar_item.as_ref())
         });
-        let accepts_directory_drop = !super::trash::is_root(&path)
+        let accepts_directory_drop = !super::media::is_media(&path)
+            && !super::trash::is_root(&path)
             && matches!(
                 item.kind,
                 SidebarItemKind::Directory(_)
@@ -4885,7 +4924,21 @@ impl ExplorerView {
                                 .p_4()
                                 .text_size(px(14.0))
                                 .text_color(rgb(0x6f1d1d))
-                                .child(self.read_error.clone().unwrap_or_default()),
+                                .child(self.read_error.clone().unwrap_or_default())
+                                .when(self.is_media_view(), |this| {
+                                    use super::remote_dialog::remote_button;
+                                    this.child(div().mt_3().flex().gap_2().text_color(rgb(0x202020))
+                                        .child(remote_button("media-retry", "Retry")
+                                            .on_click(cx.listener(|view, _, _, cx| {
+                                                view.refresh_with_entry_metadata_resolution(cx);
+                                            })))
+                                        .when_some(super::media::server_root(&self.path), |row, root| {
+                                            row.child(remote_button("media-root", "Open server root").px_2()
+                                                .on_click(cx.listener(move |view, _, _, cx| {
+                                                    view.navigate_to_directory_with_watcher(root.clone(), HistoryMode::Record, cx);
+                                                })))
+                                        }))
+                                }),
                         ),
                         ExplorerContentBranch::Loading => {
                             div().child(self.render_empty_folder(FOLDER_LOADING_MESSAGE, cx))
@@ -5428,7 +5481,7 @@ fn sidebar_context_menu_target(
         SidebarItemKind::Drive => Some(DirectoryKind::Drive),
         SidebarItemKind::DriveWindows => Some(DirectoryKind::DriveWindows),
         SidebarItemKind::DriveNetwork(_) => Some(DirectoryKind::Drive),
-        SidebarItemKind::Remote(_) => None,
+        SidebarItemKind::Media | SidebarItemKind::Remote(_) => None,
         SidebarItemKind::GoogleDrive => None,
         SidebarItemKind::OneDrive => None,
         SidebarItemKind::PortableDevice => Some(DirectoryKind::Drive),
@@ -5534,6 +5587,7 @@ fn sidebar_group_item_icon_sized(item: &SidebarItem, size: f32) -> AnyElement {
             directory_kind_icon_sized(DirectoryKind::DriveWindows, size)
         }
         SidebarItemKind::DriveNetwork(state) => network_drive_icon_sized(state, size),
+        SidebarItemKind::Media => network_drive_icon_sized(NetworkDriveState::Connected, size),
         SidebarItemKind::Remote(state) => network_drive_icon_sized(state, size),
         SidebarItemKind::GoogleDrive => google_drive_icon_sized(size),
         SidebarItemKind::OneDrive => onedrive_icon_sized(size),
@@ -5550,6 +5604,9 @@ fn sidebar_item_kind_icon_for_path(kind: SidebarItemKind, path: &Path) -> AnyEle
         SidebarItemKind::Drive => drive_icon().into_any_element(),
         SidebarItemKind::DriveWindows => drive_windows_icon().into_any_element(),
         SidebarItemKind::DriveNetwork(state) => network_drive_icon(state).into_any_element(),
+        SidebarItemKind::Media => {
+            network_drive_icon(NetworkDriveState::Connected).into_any_element()
+        }
         SidebarItemKind::Remote(state) => network_drive_icon(state).into_any_element(),
         SidebarItemKind::GoogleDrive => google_drive_icon(),
         SidebarItemKind::OneDrive => onedrive_icon(),
@@ -8542,7 +8599,7 @@ pub(super) fn entry_icon(
     entry: &FileEntry,
     app_icon: Option<Arc<gpui::RenderImage>>,
 ) -> AnyElement {
-    if super::remote_fs::is_remote(&entry.path) {
+    if super::media::is_media(&entry.path) || super::remote_fs::is_remote(&entry.path) {
         if entry.uses_directory_shortcut_icon() {
             return directory_shortcut_icon().into_any_element();
         }
@@ -8600,7 +8657,7 @@ fn large_entry_icon(
             .into_any_element();
     }
 
-    if super::remote_fs::is_remote(&entry.path) {
+    if super::media::is_media(&entry.path) || super::remote_fs::is_remote(&entry.path) {
         if entry.uses_directory_shortcut_icon() {
             return directory_shortcut_icon_sized(LARGE_ICON_SIZE).into_any_element();
         }

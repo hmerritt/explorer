@@ -1131,7 +1131,9 @@ impl ExplorerView {
 }
 
 pub(super) fn format_address_path(path: &Path, slash: AddressSlash) -> String {
-    if let Some(address) = super::remote_fs::display_address(path) {
+    if let Some(address) =
+        super::media::address(path).or_else(|| super::remote_fs::display_address(path))
+    {
         return address;
     }
     if let Some(address) = crate::explorer::portable_devices::display_address(path) {
@@ -1189,6 +1191,9 @@ fn resolve_address_input_with_env(
         || cleaned.eq_ignore_ascii_case(super::trash::label())
     {
         return Ok(super::trash::root());
+    }
+    if cleaned.starts_with("dlna://") {
+        return super::media::resolve_address(&cleaned, current_path);
     }
     if cleaned.starts_with("sftp://") {
         return super::remote_fs::RemoteLocation::parse(&cleaned).map(|l| l.provider_path());
@@ -1359,7 +1364,9 @@ fn scan_address_suggestions(
         Err(_) => return AddressSuggestionResults::default(),
     };
     if home_path.is_none()
-        && (cleaned.starts_with("sftp://")
+        && (cleaned.starts_with("dlna://")
+            || super::media::is_media(current_path)
+            || cleaned.starts_with("sftp://")
             || super::remote_fs::is_remote(current_path)
             || crate::explorer::portable_devices::is_portable_path(current_path))
     {

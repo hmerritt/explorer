@@ -13,6 +13,7 @@ use crate::explorer::{
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum ExplorerLocation {
     Remote(super::remote_fs::RemoteLocation),
+    Media(PathBuf),
     Local(PathBuf),
     Portable(PathBuf),
     Archive(PathBuf),
@@ -21,6 +22,7 @@ pub(super) enum ExplorerLocation {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[allow(dead_code)]
 pub(super) enum ExplorerRefreshDriver {
+    Manual,
     Notify,
     Poll,
     Events,
@@ -35,6 +37,9 @@ impl ExplorerFs {
     }
 
     pub(super) fn classify(&self, path: &Path) -> ExplorerLocation {
+        if super::media::is_media(path) {
+            return ExplorerLocation::Media(path.to_owned());
+        }
         if let Some(location) = super::remote_fs::RemoteLocation::from_provider(path) {
             return ExplorerLocation::Remote(location);
         }
@@ -52,6 +57,7 @@ impl ExplorerFs {
             return false;
         }
         match self.classify(path) {
+            ExplorerLocation::Media(_) => false,
             ExplorerLocation::Remote(_) => true,
             ExplorerLocation::Local(_) => true,
             ExplorerLocation::Portable(_) => {
@@ -76,6 +82,7 @@ impl ExplorerFs {
             return Ok(super::trash::cached(path).is_some());
         }
         match self.classify(path) {
+            ExplorerLocation::Media(_) => Ok(super::media::Bookmark::from_path(path).is_some()),
             ExplorerLocation::Remote(_) => super::remote_fs::exists(path),
             ExplorerLocation::Local(_) => Ok(path.exists()),
             ExplorerLocation::Portable(_) => Ok(portable_devices::exists(path)),
@@ -93,6 +100,7 @@ impl ExplorerFs {
             return Ok(false);
         }
         match self.classify(path) {
+            ExplorerLocation::Media(_) => Ok(super::media::is_folder(path)),
             ExplorerLocation::Remote(_) => super::remote_fs::cached_is_dir(path),
             ExplorerLocation::Local(_) => Ok(path.is_dir()),
             ExplorerLocation::Portable(_) => Ok(portable_devices::is_dir(path)),
@@ -110,6 +118,7 @@ impl ExplorerFs {
             return super::trash::list_entries();
         }
         match self.classify(path) {
+            ExplorerLocation::Media(_) => super::media::list_dir(path),
             ExplorerLocation::Remote(_) => super::remote_fs::list_dir(path, visibility),
             ExplorerLocation::Local(_) => list_local_dir(path, visibility),
             ExplorerLocation::Portable(_) => portable_devices::list_dir(path),
@@ -138,7 +147,9 @@ impl ExplorerFs {
                     .ok_or_else(|| "Portable-device folder name is invalid.".to_owned())?;
                 portable_devices::create_folder(parent, name).map(|_| ())
             }
-            ExplorerLocation::Archive(_) => Err(self.read_only_error()),
+            ExplorerLocation::Media(_) | ExplorerLocation::Archive(_) => {
+                Err(self.read_only_error())
+            }
         }
     }
 
@@ -166,7 +177,9 @@ impl ExplorerFs {
                     .ok_or_else(|| "Portable-device file name is invalid.".to_owned())?;
                 portable_devices::write_file(parent, name, bytes).map(|_| ())
             }
-            ExplorerLocation::Archive(_) => Err(self.read_only_error()),
+            ExplorerLocation::Media(_) | ExplorerLocation::Archive(_) => {
+                Err(self.read_only_error())
+            }
         }
     }
 
@@ -175,6 +188,7 @@ impl ExplorerFs {
             return ExplorerRefreshDriver::Poll;
         }
         match self.classify(path) {
+            ExplorerLocation::Media(_) => ExplorerRefreshDriver::Manual,
             ExplorerLocation::Remote(_) => ExplorerRefreshDriver::Poll,
             ExplorerLocation::Local(_) => ExplorerRefreshDriver::Notify,
             ExplorerLocation::Portable(_) => {

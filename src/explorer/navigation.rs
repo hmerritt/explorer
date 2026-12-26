@@ -43,6 +43,9 @@ fn navigation_parent(path: &Path) -> Option<PathBuf> {
     if super::trash::is_root(path) {
         return None;
     }
+    if super::media::is_media(path) {
+        return super::media::parent(path);
+    }
     if super::remote_fs::is_remote(path) {
         return super::remote_fs::parent(path);
     }
@@ -473,7 +476,8 @@ impl ExplorerView {
         cx: &mut Context<Self>,
     ) -> bool {
         self.network_connect_task = None;
-        if super::remote_fs::is_remote(&path)
+        if super::media::is_media(&path)
+            || super::remote_fs::is_remote(&path)
             || !path.has_root()
             || super::trash::is_root(&path)
             || super::archive_fs::is_archive_path(&path)

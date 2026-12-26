@@ -2765,6 +2765,7 @@ dependencies = [
  "rayon",
  "rbook",
  "resvg 0.51.0",
+ "roxmltree 0.21.3",
  "rusqlite",
  "russh",
  "russh-sftp",

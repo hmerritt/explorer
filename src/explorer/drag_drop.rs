@@ -583,6 +583,7 @@ impl DraggedEntries {
         }
         if self.paths.iter().any(|path| {
             super::trash::is_item(path)
+                || super::media::is_media(path)
                 || super::remote_fs::is_remote(path)
                 || crate::explorer::portable_devices::is_portable_path(path)
         }) {
@@ -912,10 +913,11 @@ impl ExplorerView {
     pub(super) fn can_trash_drop_value(&self, dragged_value: &dyn Any) -> bool {
         if let Some(dragged) = dragged_value.downcast_ref::<DraggedEntries>() {
             return !dragged.paths.is_empty()
-                && dragged
-                    .paths
-                    .iter()
-                    .all(|p| !super::trash::is_item(p) && !super::trash::is_root(p));
+                && dragged.paths.iter().all(|p| {
+                    !super::media::is_media(p)
+                        && !super::trash::is_item(p)
+                        && !super::trash::is_root(p)
+                });
         }
 
         dragged_value
@@ -1250,6 +1252,15 @@ impl ExplorerView {
             return;
         }
         let resolved_destination = destination.resolve(&self.path);
+        if super::media::is_media(&resolved_destination) {
+            return;
+        }
+        if dragged.paths.iter().any(|p| super::media::is_media(p)) {
+            if !modifiers.alt && !modifiers.shift {
+                self.start_media_copy(dragged.paths.clone(), resolved_destination, cx);
+            }
+            return;
+        }
         if let ExplorerDragPayload::Bin(ids) = &dragged.payload {
             if !modifiers.control
                 && !modifiers.alt
@@ -1413,7 +1424,10 @@ impl ExplorerView {
         #[cfg_attr(not(target_os = "windows"), allow(unused_variables))] window: &Window,
         cx: &mut Context<Self>,
     ) {
-        if self.is_sidebar_group_view() || payload.paths().is_empty() {
+        if self.is_sidebar_group_view()
+            || super::media::is_media(&destination.resolve(&self.path))
+            || payload.paths().is_empty()
+        {
             return;
         }
         let directory = self.path.clone();
@@ -1541,7 +1555,7 @@ fn prepare_external_drop(
     let paths = normalize_external_drop_paths(&paths);
     let target = destination.resolve(&directory);
     let invalid = || "This drop target is no longer available or is not valid.".to_owned();
-    if paths.is_empty() {
+    if paths.is_empty() || super::media::is_media(&target) {
         return Err(invalid());
     }
     if super::remote_fs::is_remote(&target) {
