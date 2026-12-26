@@ -29,7 +29,7 @@ use crate::explorer::{
     formatting::{format_size, format_timestamp, format_transfer_rate, format_transfer_remaining},
     icons::{
         DELETE_FILE_DIALOG_ICON, DELETE_FOLDER_DIALOG_ICON, DELETE_MIXED_DIALOG_ICON,
-        LARGE_GENERIC_FILE_ICON, image_icon,
+        LARGE_GENERIC_FILE_ICON, image_icon, nav_icon_font,
     },
     tooltip::{explorer_tooltip, explorer_tooltip_element},
     view::{ExplorerView, PendingPermanentDelete, PendingTrash},
@@ -1468,6 +1468,30 @@ impl ExplorerDialogKind {
             ExplorerDialogKind::RemoteDeleteOperation(_) => "Deleting",
         }
     }
+}
+
+/// A mixed selection uses a dash in place of the checkmark.
+pub(super) fn check_box(value: Option<bool>) -> gpui::Div {
+    let filled = value != Some(false);
+    div()
+        .size(px(16.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(3.))
+        .border_1()
+        .border_color(rgb(if filled { 0x0078d4 } else { 0x707070 }))
+        .when(filled, |d| d.bg(rgb(0x0078d4)))
+        .when(value == Some(true), |d| {
+            d.text_color(rgb(0xffffff))
+                .font(nav_icon_font())
+                .text_size(px(12.))
+                .child("\u{E73E}")
+        })
+        .when(value.is_none(), |d| {
+            d.child(div().w(px(8.)).h(px(2.)).bg(rgb(0xffffff)).rounded_full())
+        })
 }
 
 pub(super) fn dialog_button(

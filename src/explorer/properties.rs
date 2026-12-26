@@ -58,6 +58,7 @@ use crate::explorer::{
         UTILITY_ICON_BUTTON_SIZE,
     },
     context_menu::clamped_context_menu_origin,
+    dialog::check_box,
     entry::{DirectoryLinkKind, EntryKind, FileEntry},
     formatting::{format_size, format_timestamp},
     git_status::{GitDivergence, GitRepositoryCodeInfo, scan_git_repository_code_info},
@@ -10921,24 +10922,6 @@ fn attribute_inline(
         .child(check_box(value))
         .child(div().ml(px(6.0)).child(label))
         .on_click(on_click)
-        .into_any_element()
-}
-
-pub(super) fn check_box(value: Option<bool>) -> AnyElement {
-    div()
-        .w(px(16.0))
-        .h(px(16.0))
-        .border_1()
-        .border_color(rgb(0x707070))
-        .flex()
-        .items_center()
-        .justify_center()
-        .text_size(px(11.0))
-        .child(match value {
-            Some(true) => "x",
-            Some(false) => "",
-            None => "-",
-        })
         .into_any_element()
 }
 

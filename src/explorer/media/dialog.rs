@@ -3,6 +3,7 @@ use crate::{
     dialog_height::DialogHeight,
     explorer::{
         RenameCancel, RenameCommit,
+        dialog::check_box,
         icons::nav_icon_font,
         navigation::HistoryMode,
         remote_dialog::{DialogTextInput, remote_button, remote_window_options},
@@ -13,8 +14,8 @@ use crate::{
 };
 use futures::{StreamExt, channel::mpsc};
 use gpui::{
-    App, Context, Entity, FocusHandle, Focusable, KeyDownEvent, Render, WeakEntity, Window, div,
-    prelude::*, px, rgb,
+    App, Context, Entity, FocusHandle, Focusable, KeyDownEvent, MouseButton, MouseDownEvent,
+    Render, WeakEntity, Window, div, prelude::*, px, rgb,
 };
 use std::path::{Path, PathBuf};
 
@@ -328,7 +329,7 @@ impl ConnectDialog {
                     return;
                 }
                 view.status = match view.results.len() {
-                    0 => "No servers found. Enter an address above.".into(),
+                    0 => "No servers found. Enter an address below.".into(),
                     1 => "1 server found".into(),
                     n => format!("{n} servers found"),
                 };
@@ -630,6 +631,19 @@ fn option_control(id: &'static str) -> gpui::Stateful<gpui::Div> {
 }
 
 impl ConnectDialog {
+    fn keep_input_focus(
+        &mut self,
+        _: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Keep typing in the active field, or return from a keyboard-focused control.
+        window.prevent_default();
+        if !self.name.read(cx).focus_handle(cx).is_focused(window) {
+            self.address.read(cx).focus_handle(cx).focus(window);
+        }
+    }
+
     fn protocol_choice(&self, cx: &Context<Self>) -> gpui::Div {
         div().flex().gap(px(14.)).children(
             [
@@ -674,25 +688,10 @@ impl Render for ConnectDialog {
             .when(editing, |body| {
                 body.child(div().text_size(px(16.)).child("Network location"))
             })
-            .child("Address")
-            .child(self.address.clone())
-            .when(!editing, |body| {
-                if self.kind == AddressKind::Ambiguous {
-                    body.child(self.protocol_choice(cx))
-                } else {
-                    body.child(div().text_color(rgb(0x555555)).child(match self.kind {
-                        AddressKind::Empty => "Enter a server address or an SSH config alias.",
-                        AddressKind::Sftp => "SFTP",
-                        AddressKind::Media => "Media server",
-                        _ => "Use sftp://, http:// or https://.",
-                    }))
-                }
-            })
-            .child("Name (optional)")
-            .child(self.name.clone())
             .when(!editing, |body| {
                 body.child(
                     option_control("media-search")
+                        .on_mouse_down(MouseButton::Left, cx.listener(Self::keep_input_focus))
                         .text_color(rgb(0x005da6))
                         .child(div().font(nav_icon_font()).text_size(px(10.)).child(
                             if self.expanded {
@@ -752,6 +751,26 @@ impl Render for ConnectDialog {
                         })),
                 )
             })
+            .child(
+                div()
+                    .debug_selector(|| "connect-address-label".into())
+                    .child("Address"),
+            )
+            .child(self.address.clone())
+            .when(!editing, |body| {
+                if self.kind == AddressKind::Ambiguous {
+                    body.child(self.protocol_choice(cx))
+                } else {
+                    body.child(div().text_color(rgb(0x555555)).child(match self.kind {
+                        AddressKind::Empty => "Enter a server address or an SSH config alias.",
+                        AddressKind::Sftp => "SFTP",
+                        AddressKind::Media => "Media server",
+                        _ => "Use sftp://, http:// or https://.",
+                    }))
+                }
+            })
+            .child("Name (optional)")
+            .child(self.name.clone())
             .when(self.busy, |d| d.child("Connecting…"))
             .when_some(self.error.clone(), |d, e| {
                 d.child(div().text_color(rgb(0x9b1c1c)).child(e))
@@ -797,26 +816,10 @@ impl Render for ConnectDialog {
             .justify_end()
             .mt(px(18.))
             .when(!editing, |d| {
-                let checked = self.save();
-                let checkbox = div()
-                    .size(px(16.))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(3.))
-                    .border_1()
-                    .border_color(rgb(if checked { 0x0078d4 } else { 0x707070 }))
-                    .when(checked, |d| {
-                        d.bg(rgb(0x0078d4))
-                            .text_color(rgb(0xffffff))
-                            .font(nav_icon_font())
-                            .text_size(px(12.))
-                            .child("\u{E73E}")
-                    });
                 d.justify_between().flex_wrap().gap(px(8.)).child(
                     option_control("save-to-network")
-                        .child(checkbox)
+                        .on_mouse_down(MouseButton::Left, cx.listener(Self::keep_input_focus))
+                        .child(check_box(Some(self.save())))
                         .child("Save to Network")
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.save_override = Some(!this.save());
@@ -1089,6 +1092,11 @@ mod tests {
             .unwrap();
         crate::dialog_height::settle_dialog_height(&mut cx);
         click(&mut cx, "save-to-network");
+        dialog
+            .update(&mut cx, |d, window, cx| {
+                assert!(d.address.read(cx).focus_handle(cx).is_focused(window));
+            })
+            .unwrap();
         click(&mut cx, "site-connect");
         cx.cx.update(|app| {
             assert_eq!(view.read(app).path, location.provider_path());
@@ -1152,6 +1160,8 @@ mod tests {
     fn discovery_suggests_names_and_collapses_without_losing_input(cx: &mut gpui::TestAppContext) {
         let (_view, dialog, mut cx) = new_dialog(cx);
         let height = crate::dialog_height::settle_dialog_height(&mut cx).height;
+        let search = cx.debug_bounds("media-search").unwrap();
+        assert!(search.bottom() < cx.debug_bounds("connect-address-label").unwrap().top());
         dialog
             .update(&mut cx, |d, _, cx| {
                 // Simulate discovery results without sending network traffic.
@@ -1167,6 +1177,9 @@ mod tests {
             })
             .unwrap();
         assert!(crate::dialog_height::settle_dialog_height(&mut cx).height > height);
+        let results = cx.debug_bounds("media-results").unwrap();
+        assert!(search.bottom() < results.top());
+        assert!(results.bottom() < cx.debug_bounds("connect-address-label").unwrap().top());
         click(&mut cx, "media-server-0");
         dialog
             .update(&mut cx, |d, _, cx| {
@@ -1181,9 +1194,21 @@ mod tests {
             })
             .unwrap();
         cx.simulate_keystrokes("down");
+        // Move back through Refresh to the search toggle, then collapse with the mouse.
+        cx.simulate_keystrokes("shift-tab shift-tab");
+        dialog
+            .update(&mut cx, |d, window, cx| {
+                assert!(!d.address.read(cx).focus_handle(cx).is_focused(window));
+            })
+            .unwrap();
         click(&mut cx, "media-search");
         crate::dialog_height::settle_dialog_height(&mut cx);
         assert!(cx.debug_bounds("media-results").is_none());
+        dialog
+            .update(&mut cx, |d, window, cx| {
+                assert!(d.address.read(cx).focus_handle(cx).is_focused(window));
+            })
+            .unwrap();
         cx.simulate_keystrokes("down");
         dialog
             .update(&mut cx, |d, _, cx| {
