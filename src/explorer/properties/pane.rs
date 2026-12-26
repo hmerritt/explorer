@@ -2,10 +2,11 @@
 //! standalone dialog. Only the outer column owns vertical scrolling.
 use super::*;
 use crate::explorer::{archive_fs, portable_devices, remote_fs, render, trash};
-use gpui::{CursorStyle, DispatchPhase, HitboxBehavior, MouseButton, PromptButton, PromptLevel};
+use gpui::{CursorStyle, DispatchPhase, HitboxBehavior, MouseButton};
 
 const MIN_WIDTH: f32 = 280.;
 const MIN_FILES_WIDTH: f32 = 160.;
+const LOADING_DELAY: Duration = Duration::from_millis(100);
 const SCAN_DELAY: Duration = Duration::from_millis(400);
 
 #[derive(Default)]
@@ -28,29 +29,41 @@ struct Resize {
     width: f32,
 }
 
-type Continuation = Box<dyn FnOnce(&mut Window, &mut App)>;
-
 pub(super) struct InlineProperties {
     pub(super) width: f32,
     pub(super) bounds: Bounds<Pixels>,
     pub(super) cached_size: Option<u64>,
     search_results: Option<usize>,
     pub(super) visible_sections: Vec<PropertyTab>,
-    confirming: bool,
-    pub(super) after_apply: Option<Continuation>,
+    pub(super) loading_delay: Option<Task<()>>,
+}
+
+impl InlineProperties {
+    fn new(width: f32, cx: &mut Context<PropertiesDialog>) -> Self {
+        // Each target owns its timer. A fast read or a new selection cancels it.
+        let delay = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(LOADING_DELAY).await;
+            let _ = this.update(cx, |dialog, cx| {
+                if let Some(inline) = &mut dialog.inline {
+                    inline.loading_delay = None;
+                    cx.notify();
+                }
+            });
+        });
+        Self {
+            width,
+            bounds: Bounds::default(),
+            cached_size: None,
+            search_results: None,
+            visible_sections: Vec::new(),
+            loading_delay: Some(delay),
+        }
+    }
 }
 
 impl DetailsPane {
-    pub(in crate::explorer) fn deactivate(&mut self, cx: &App) {
-        self.drag = None;
-        self.remote = None;
-        if !self
-            .editor
-            .as_ref()
-            .is_some_and(|editor| editor.read(cx).busy_or_dirty())
-        {
-            self.editor = None;
-        }
+    pub(in crate::explorer) fn deactivate(&mut self) {
+        *self = Self::default();
     }
 }
 
@@ -79,11 +92,7 @@ impl ExplorerView {
         {
             return;
         }
-        if self.details_pane_enabled(cx) {
-            request_hide(window, cx);
-        } else {
-            crate::settings::set_details_pane(true, cx);
-        }
+        crate::settings::set_details_pane(!self.details_pane_enabled(cx), cx);
         cx.stop_propagation();
         cx.notify();
     }
@@ -113,7 +122,7 @@ impl ExplorerView {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let Some(width) = self.details_width(window, cx) else {
-            self.details_pane.deactivate(cx);
+            self.details_pane.deactivate();
             return None;
         };
         let selected = &self.selection.selected_indices;
@@ -130,7 +139,7 @@ impl ExplorerView {
             .as_ref()
             .is_some_and(|entity| summary || entity.read(cx).target.paths[0] != path)
         {
-            self.details_pane.deactivate(cx);
+            self.details_pane.deactivate();
         }
         let revision_changed = self.details_pane.revision != self.directory_load_generation;
         if selected.len() <= 1 && remote_fs::is_remote(path) {
@@ -158,18 +167,9 @@ impl ExplorerView {
                     .detach();
                 let mut editor =
                     PropertiesDialog::new(target, explorer, date_format, cx.focus_handle(), cx);
-                editor.inline = Some(InlineProperties {
-                    width,
-                    bounds: Bounds::default(),
-                    cached_size: None,
-                    search_results: None,
-                    visible_sections: Vec::new(),
-                    confirming: false,
-                    after_apply: None,
-                });
+                editor.inline = Some(InlineProperties::new(width, cx));
                 editor
             });
-            register_editor(&editor, window, cx);
             self.details_pane.revision = self.directory_load_generation;
             self.details_pane.editor = Some(editor);
         }
@@ -181,10 +181,8 @@ impl ExplorerView {
             let search_results =
                 (selected.is_empty() && self.search_is_active()).then_some(self.entries.len());
             editor.update(cx, |editor, cx| {
-                if (self.details_pane.revision != self.directory_load_generation
-                    || editor.date_format != self.date_format)
-                    && !editor.busy_or_dirty()
-                    && editor.target.paths[0] == path
+                if self.details_pane.revision != self.directory_load_generation
+                    || editor.date_format != self.date_format
                 {
                     self.details_pane.revision = self.directory_load_generation;
                     editor.date_format.clone_from(&self.date_format);
@@ -499,12 +497,6 @@ pub(super) fn heading(label: &'static str) -> Div {
 }
 
 impl PropertiesDialog {
-    fn busy_or_dirty(&self) -> bool {
-        self.has_changes()
-            || self.apply_task.is_some()
-            || self.inline.as_ref().is_some_and(|p| p.confirming)
-    }
-
     pub(super) fn schedule_inline_tree_summary(&mut self, cx: &mut Context<Self>) {
         if !self
             .ready_snapshot()
@@ -715,7 +707,16 @@ impl PropertiesDialog {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let content = match self.snapshot_state.clone() {
-            PropertySnapshotState::Loading => centered_message("Loading properties…"),
+            PropertySnapshotState::Loading => {
+                if self.inline.as_ref().unwrap().loading_delay.is_some() {
+                    div().into_any_element()
+                } else {
+                    linear_indeterminate(
+                        "details-properties-loading",
+                        LinearProgressStyle::explorer_copy_green(),
+                    )
+                }
+            }
             PropertySnapshotState::Failed(message) => error_message(&message),
             PropertySnapshotState::Ready(snapshot)
                 if snapshot.item_kind == PropertyItemKind::Missing =>
@@ -726,9 +727,6 @@ impl PropertiesDialog {
                 .inline_sections(&snapshot, window, cx)
                 .into_any_element(),
         };
-        let can_edit = self.has_changes()
-            && self.apply_task.is_none()
-            && !self.inline.as_ref().unwrap().confirming;
         let entity = cx.weak_entity();
         let body = div()
             .id("inline-property-sections")
@@ -741,75 +739,33 @@ impl PropertiesDialog {
             .track_scroll(&self.details_scroll_handle)
             .on_scroll_wheel(cx.listener(|_, _: &ScrollWheelEvent, _, cx| cx.notify()))
             .child(content);
-        let actions =
-            div()
-                .flex()
-                .flex_shrink_0()
-                .justify_end()
-                .gap(px(8.))
-                .p(px(10.))
-                .border_t_1()
-                .border_color(rgb(PROPERTIES_BORDER))
-                .bg(rgb(0xf8f8f8))
-                .child(
-                    property_button("details-revert", "Revert", can_edit, window.scale_factor())
-                        .when(can_edit, |b| {
-                            b.on_click(cx.listener(|editor, _, _, cx| {
-                                editor.revert_inline(cx);
-                                cx.stop_propagation();
-                            }))
-                        }),
-                )
-                .child(
-                    property_button("details-apply", "Apply", can_edit, window.scale_factor())
-                        .when(can_edit, |b| {
-                            b.on_click(cx.listener(|editor, _, _, cx| {
-                                editor.apply_changes(false, None, cx);
-                                cx.stop_propagation();
-                            }))
-                        }),
-                );
         div()
             .id("inline-properties")
             .relative()
             .size_full()
             .flex()
-            .flex_col()
             .min_h(px(0.))
             .on_action(cx.listener(
                 |editor, _: &crate::explorer::ToggleDetailsPane, window, cx| {
-                    let explorer = editor.explorer.clone();
-                    window.defer(cx, move |window, cx| {
-                        let _ =
-                            explorer.update(cx, |view, cx| view.toggle_details_pane(window, cx));
-                    });
+                    let _ = editor
+                        .explorer
+                        .update(cx, |view, cx| view.toggle_details_pane(window, cx));
                 },
             ))
-            .on_action(cx.leaving_item(
+            .on_action(cx.listener(
                 |editor, _: &crate::image_viewer::ImageOpenNext, window, cx| {
                     editor.select_image(true, window, cx)
                 },
             ))
-            .on_action(cx.leaving_item(
+            .on_action(cx.listener(
                 |editor, _: &crate::image_viewer::ImageOpenPrevious, window, cx| {
                     editor.select_image(false, window, cx)
                 },
             ))
-            .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .w_full()
-                    .child(body)
-                    .when(self.details_scrollbar_metrics().is_some(), |row| {
-                        row.child(self.render_details_scrollbar(cx))
-                    }),
-            )
-            .when_some(self.apply_error.as_ref(), |pane, error| {
-                pane.child(error_message(error))
+            .child(body)
+            .when(self.details_scrollbar_metrics().is_some(), |row| {
+                row.child(self.render_details_scrollbar(cx))
             })
-            .child(actions)
             .child(
                 canvas(
                     move |bounds, _, cx| {
@@ -854,159 +810,6 @@ impl PropertiesDialog {
             }
         });
         cx.stop_propagation();
-    }
-
-    pub(super) fn revert_inline(&mut self, cx: &mut Context<Self>) {
-        if let Some(snapshot) = self.ready_snapshot() {
-            self.draft = EditablePropertyDraft::from_snapshot(snapshot);
-            self.apply_error = None;
-            cx.notify();
-        }
-    }
-}
-
-// A global hide affects every Explorer window. Keep weak references so the
-// registry never prolongs the lifetime of a tab or a background scan.
-#[derive(Default)]
-struct InlineEditors(Vec<(gpui::WindowId, WeakEntity<PropertiesDialog>)>);
-impl Global for InlineEditors {}
-
-fn register_editor(editor: &Entity<PropertiesDialog>, window: &Window, cx: &mut App) {
-    let id = window.window_handle().window_id();
-    let editors = &mut cx.default_global::<InlineEditors>().0;
-    editors.retain(|(_, e)| e.upgrade().is_some());
-    if !editors.iter().any(|(other, _)| *other == id) {
-        window.on_window_should_close(cx, may_close_window);
-    }
-    cx.global_mut::<InlineEditors>()
-        .0
-        .push((id, editor.downgrade()));
-}
-
-fn pending_editor(window: Option<&Window>, cx: &App) -> Option<Entity<PropertiesDialog>> {
-    let id = window.map(|w| w.window_handle().window_id());
-    cx.try_global::<InlineEditors>()?
-        .0
-        .iter()
-        .filter(|(owner, _)| id.is_none_or(|id| id == *owner))
-        .filter_map(|(_, weak)| weak.upgrade())
-        .find(|editor| editor.read(cx).busy_or_dirty())
-}
-
-pub(in crate::explorer) fn has_pending_edits(window: &Window, cx: &App) -> bool {
-    pending_editor(Some(window), cx).is_some()
-}
-
-fn request_hide(window: &mut Window, cx: &mut App) {
-    if let Some(editor) = pending_editor(None, cx) {
-        confirm(editor, window, cx, Box::new(request_hide));
-    } else {
-        crate::settings::set_details_pane(false, cx);
-    }
-}
-
-pub(crate) fn may_close_window(window: &mut Window, cx: &mut App) -> bool {
-    let Some(editor) = pending_editor(Some(window), cx) else {
-        return true;
-    };
-    confirm(
-        editor,
-        window,
-        cx,
-        Box::new(|window, _| window.remove_window()),
-    );
-    false
-}
-
-fn confirm(
-    editor: Entity<PropertiesDialog>,
-    window: &mut Window,
-    cx: &mut App,
-    next: Continuation,
-) {
-    cx.stop_propagation();
-    editor.update(cx, |dialog, cx| {
-        let inline = dialog.inline.as_mut().unwrap();
-        if inline.confirming || dialog.apply_task.is_some() {
-            return;
-        }
-        inline.confirming = true;
-        cx.notify();
-        let message = format!("Apply changes to “{}”?", dialog.target.paths[0].display());
-        let answer = window.prompt(
-            PromptLevel::Warning,
-            &message,
-            None,
-            &[
-                PromptButton::new("Apply"),
-                PromptButton::new("Discard"),
-                PromptButton::cancel("Cancel"),
-            ],
-            cx,
-        );
-        cx.spawn_in(window, async move |editor, cx| {
-            let response = answer.await;
-            let _ = editor.update_in(cx, |editor, window, cx| {
-                let inline = editor.inline.as_mut().unwrap();
-                inline.confirming = false;
-                match response {
-                    Ok(0) => {
-                        inline.after_apply = Some(next);
-                        editor.apply_changes(false, Some(window.window_handle()), cx);
-                    }
-                    Ok(1) => {
-                        editor.revert_inline(cx);
-                        window.defer(cx, next);
-                    }
-                    _ => {}
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    });
-}
-
-// Hold the requested command itself. Replaying pointer coordinates after an
-// asynchronous save could activate an entirely different file.
-pub(in crate::explorer) trait DetailsGuard<T: 'static> {
-    fn leaving_item<E: Clone + 'static>(
-        &self,
-        handler: impl Fn(&mut T, &E, &mut Window, &mut Context<T>) + 'static,
-    ) -> impl Fn(&E, &mut Window, &mut App) + 'static {
-        self.leaving_item_if(|_, _| true, handler)
-    }
-    fn leaving_item_if<E: Clone + 'static>(
-        &self,
-        changes_target: impl Fn(&T, &E) -> bool + 'static,
-        handler: impl Fn(&mut T, &E, &mut Window, &mut Context<T>) + 'static,
-    ) -> impl Fn(&E, &mut Window, &mut App) + 'static;
-}
-impl<T: 'static> DetailsGuard<T> for Context<'_, T> {
-    fn leaving_item_if<E: Clone + 'static>(
-        &self,
-        changes_target: impl Fn(&T, &E) -> bool + 'static,
-        handler: impl Fn(&mut T, &E, &mut Window, &mut Context<T>) + 'static,
-    ) -> impl Fn(&E, &mut Window, &mut App) + 'static {
-        let receiver = self.weak_entity();
-        let listener = std::rc::Rc::new(self.listener(handler));
-        move |event, window, cx| {
-            if let Some(editor) = pending_editor(Some(window), cx)
-                && let Some(receiver) = receiver.upgrade()
-                && changes_target(receiver.read(cx), event)
-            {
-                let event = event.clone();
-                let listener = listener.clone();
-                confirm(
-                    editor,
-                    window,
-                    cx,
-                    Box::new(move |window, cx| listener(&event, window, cx)),
-                );
-            } else {
-                listener(event, window, cx);
-            }
-        }
     }
 }
 
@@ -1117,38 +920,55 @@ mod tests {
     }
 
     #[gpui::test]
-    fn details_edits_cancel_discard_and_apply_before_changing_selection(cx: &mut TestAppContext) {
-        let (temp, view, cx) = open(cx);
+    fn details_uses_the_full_height_without_draft_controls(cx: &mut TestAppContext) {
+        let (_temp, view, cx) = open(cx);
         click(cx, "explorer-entry-name-hit-0");
-        let first = editor(&view, cx);
-        click(cx, "properties-attribute-readonly");
-        cx.read_entity(&first, |dialog, _| assert!(dialog.has_changes()));
-        click(cx, "explorer-entry-name-hit-1");
-        assert!(cx.has_pending_prompt());
-        cx.simulate_prompt_answer("Cancel");
-        cx.run_until_parked();
-        assert_eq!(first, editor(&view, cx));
-        cx.read_entity(&first, |dialog, _| assert!(dialog.has_changes()));
+        let pane = cx.debug_bounds("details-pane").unwrap();
+        let column = cx.debug_bounds("inline-property-sections").unwrap();
+        assert_eq!(column.bottom(), pane.bottom());
+        for selector in [
+            "properties-attribute-readonly",
+            "properties-attribute-hidden",
+            "details-apply",
+            "details-revert",
+        ] {
+            assert!(cx.debug_bounds(selector).is_none(), "{selector}");
+        }
+        assert!(cx.debug_bounds("properties-calculate-checksums").is_some());
         cx.simulate_keystrokes("alt-shift-p");
         cx.run_until_parked();
-        assert!(cx.has_pending_prompt());
-        cx.simulate_prompt_answer("Discard");
-        cx.run_until_parked();
+        assert!(!cx.has_pending_prompt());
         cx.read_entity(&view, |view, cx| assert!(!view.details_pane_enabled(cx)));
-        let path = temp.path().join("a.txt");
-        let permissions = fs::metadata(&path).unwrap().permissions();
-        assert!(!permissions.readonly());
-        click(cx, "utility-details-pane");
-        click(cx, "properties-attribute-readonly");
-        click(cx, "explorer-entry-name-hit-1");
-        cx.simulate_prompt_answer("Apply");
-        cx.run_until_parked();
-        let saved = fs::metadata(&path).unwrap().permissions().readonly();
-        fs::set_permissions(&path, permissions).unwrap();
-        assert!(saved);
-        cx.read_entity(&editor(&view, cx), |dialog, _| {
-            assert_eq!(dialog.target.paths[0], temp.path().join("b.txt"))
+    }
+
+    #[gpui::test]
+    fn details_loading_bar_only_appears_after_100_ms(cx: &mut TestAppContext) {
+        let (_temp, view, cx) = open(cx);
+        let folder = editor(&view, cx);
+        cx.read_entity(&folder, |dialog, _| {
+            assert!(dialog.ready_snapshot().is_some());
+            assert!(dialog.inline.as_ref().unwrap().loading_delay.is_none());
         });
+        assert!(cx.debug_bounds("details-properties-loading").is_none());
+
+        // Hold the snapshot pending without relying on filesystem timing.
+        cx.update(|_, app| {
+            folder.update(app, |dialog, cx| {
+                dialog.cancel_tree_summary_task();
+                dialog.snapshot_state = PropertySnapshotState::Loading;
+                dialog.inline = Some(InlineProperties::new(360., cx));
+                cx.notify();
+            })
+        });
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(99));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("details-properties-loading").is_none());
+        cx.executor().advance_clock(Duration::from_millis(1));
+        cx.run_until_parked();
+        let bar = cx.debug_bounds("details-properties-loading").unwrap();
+        assert!(bar.size.width > px(0.) && bar.size.height > px(0.));
+        assert_eq!(bar.top(), cx.debug_bounds("details-pane").unwrap().top());
     }
 
     #[gpui::test]
@@ -1209,7 +1029,6 @@ mod tests {
         });
         cx.run_until_parked();
         let first = editor(&view, cx);
-        let footer = cx.debug_bounds("details-apply").unwrap();
         let scroll = cx.read_entity(&first, |editor, _| editor.details_scroll_handle.clone());
         let column = cx.debug_bounds("inline-property-sections").unwrap();
         let wheel = |cx: &mut VisualTestContext, dy: f32| {
@@ -1228,7 +1047,6 @@ mod tests {
         assert!(bottom < px(0.));
         wheel(cx, 48.);
         assert!(scroll.offset().y > bottom);
-        assert_eq!(cx.debug_bounds("details-apply").unwrap(), footer);
         cx.simulate_click(
             point(column.center().x, column.bottom() - px(100.)),
             Modifiers::default(),
@@ -1242,10 +1060,9 @@ mod tests {
     }
 
     #[gpui::test]
-    fn delayed_folder_scan_preserves_edited_attributes(cx: &mut TestAppContext) {
+    fn folder_totals_load_after_the_scan_delay(cx: &mut TestAppContext) {
         let (_temp, view, cx) = open(cx);
         let folder = editor(&view, cx);
-        click(cx, "properties-attribute-readonly");
         cx.executor()
             .advance_clock(SCAN_DELAY - Duration::from_millis(1));
         cx.run_until_parked();
@@ -1255,19 +1072,11 @@ mod tests {
         cx.executor().advance_clock(Duration::from_millis(2));
         cx.run_until_parked();
         cx.read_entity(&folder, |editor, _| {
-            assert!(editor.has_changes());
             assert_eq!(
                 editor.ready_snapshot().unwrap().size,
                 PropertyValue::Ready(7)
             );
         });
-        let can_close = cx.update(|window, app| may_close_window(window, app));
-        assert!(!can_close);
-        cx.simulate_prompt_answer("Cancel");
-        cx.run_until_parked();
-        assert_eq!(folder, editor(&view, cx));
-        click(cx, "details-revert");
-        assert!(cx.update(|window, app| may_close_window(window, app)));
     }
 
     #[gpui::test]
@@ -1301,51 +1110,5 @@ mod tests {
             cx.debug_bounds("details-pane").unwrap().size.width,
             px(408.)
         );
-    }
-
-    #[gpui::test]
-    fn global_hide_checks_edits_in_another_window(cx: &mut TestAppContext) {
-        let (temp, view, cx) = open(cx);
-        click(cx, "properties-attribute-readonly");
-        let path = temp.path().to_owned();
-        let (_, other) = cx.add_window_view(move |window, cx| {
-            let focus = cx.focus_handle();
-            focus.focus(window);
-            ExplorerView::new_with_settings_for_test(
-                path,
-                Some(focus),
-                &cx.global::<SettingsState>().value,
-            )
-        });
-        other.run_until_parked();
-        click(other, "utility-details-pane");
-        assert!(other.has_pending_prompt());
-        other.simulate_prompt_answer("Cancel");
-        other.run_until_parked();
-        other.read_entity(&view, |view, cx| assert!(view.details_pane_enabled(cx)));
-        click(other, "utility-details-pane");
-        other.simulate_prompt_answer("Discard");
-        other.run_until_parked();
-        other.read_entity(&view, |view, cx| assert!(!view.details_pane_enabled(cx)));
-    }
-
-    #[gpui::test]
-    fn details_failed_apply_keeps_original_item_and_draft(cx: &mut TestAppContext) {
-        let (temp, view, cx) = open(cx);
-        click(cx, "explorer-entry-name-hit-0");
-        click(cx, "properties-attribute-readonly");
-        fs::remove_file(temp.path().join("a.txt")).unwrap();
-        click(cx, "utility-details-pane");
-        cx.simulate_prompt_answer("Apply");
-        cx.run_until_parked();
-        cx.read_entity(&editor(&view, cx), |dialog, _| {
-            assert!(dialog.has_changes());
-            assert!(dialog.apply_error.is_some());
-            assert!(dialog.inline.as_ref().unwrap().after_apply.is_none());
-        });
-        click(cx, "details-revert");
-        cx.read_entity(&editor(&view, cx), |dialog, _| {
-            assert!(!dialog.has_changes())
-        });
     }
 }

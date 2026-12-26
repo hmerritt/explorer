@@ -1,7 +1,5 @@
 mod pane;
-#[cfg(target_os = "linux")]
-pub(crate) use pane::may_close_window;
-pub(super) use pane::{DetailsGuard, DetailsPane, has_pending_edits};
+pub(super) use pane::DetailsPane;
 
 use super::size_scan::{
     self, Summary as PropertyTreeSummary, is_link as metadata_is_directory_link,
@@ -964,6 +962,9 @@ impl PropertiesDialog {
                 .await;
 
             let _ = this.update(cx, |dialog, cx| {
+                if let Some(inline) = &mut dialog.inline {
+                    inline.loading_delay = None;
+                }
                 match result {
                     Ok(snapshot) => {
                         dialog.set_ready_snapshot(snapshot, cx);
@@ -1063,16 +1064,7 @@ impl PropertiesDialog {
     fn set_ready_snapshot(&mut self, snapshot: PropertySnapshot, cx: &mut Context<Self>) {
         self.cancel_tree_summary_task();
         self.snapshot_generation = self.snapshot_generation.wrapping_add(1);
-        if self.inline.is_some()
-            && self.has_changes()
-            && snapshot.item_kind == PropertyItemKind::Missing
-        {
-            self.apply_error = Some("This item is no longer available.".into());
-            return;
-        }
-        if self.inline.is_none() || !self.has_changes() {
-            self.draft = EditablePropertyDraft::from_snapshot(&snapshot);
-        }
+        self.draft = EditablePropertyDraft::from_snapshot(&snapshot);
         if self.inline.is_some()
             && self.ready_snapshot().is_some_and(|current| {
                 current.item_kind == snapshot.item_kind
@@ -2279,19 +2271,6 @@ impl PropertiesDialog {
                 } else {
                     dialog.apply_error = Some(outcome.errors.join("\n"));
                 }
-                if let Some(inline) = &mut dialog.inline {
-                    let next = inline.after_apply.take();
-                    if !outcome.errors.is_empty() {
-                        cx.notify();
-                        return;
-                    }
-                    dialog.revert_inline(cx);
-                    if let (Some(next), Some(handle)) = (next, window_handle) {
-                        cx.defer(move |cx| {
-                            let _ = handle.update(cx, |_, window, cx| next(window, cx));
-                        });
-                    }
-                }
                 if let Some(snapshot) = snapshot {
                     dialog.set_ready_snapshot(snapshot, cx);
                 }
@@ -3301,17 +3280,18 @@ impl PropertiesDialog {
             }
         }
 
-        body = body.child(separator());
-        body = body.child(self.render_attributes_row(snapshot, cx));
-        if snapshot_has_run_as_admin_setting(snapshot) {
-            body = body.child(self.render_run_as_admin_row(snapshot, cx));
+        if self.inline.is_none() {
+            body = body
+                .child(separator())
+                .child(self.render_attributes_row(snapshot, cx));
+            if snapshot_has_run_as_admin_setting(snapshot) {
+                body = body.child(self.render_run_as_admin_row(snapshot, cx));
+            }
         }
         if let Some(error) = self.default_app_error.as_ref() {
             body = body.child(error_message(error));
         }
-        if self.inline.is_none()
-            && let Some(error) = self.apply_error.as_ref()
-        {
+        if let Some(error) = self.apply_error.as_ref() {
             body = body.child(error_message(error));
         }
 
@@ -3532,21 +3512,16 @@ impl PropertiesDialog {
                     cx.stop_propagation();
                 }),
             ))
-            .when(
-                self.inline.is_none() || cfg!(target_os = "windows"),
-                |row| {
-                    row.child(attribute_inline(
-                        "Hidden",
-                        self.draft
-                            .hidden
-                            .or(mixed_bool_value(&snapshot.attributes.hidden)),
-                        cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.toggle_hidden(cx);
-                            cx.stop_propagation();
-                        }),
-                    ))
-                },
-            )
+            .child(attribute_inline(
+                "Hidden",
+                self.draft
+                    .hidden
+                    .or(mixed_bool_value(&snapshot.attributes.hidden)),
+                cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.toggle_hidden(cx);
+                    cx.stop_propagation();
+                }),
+            ))
             .into_any_element()
     }
 

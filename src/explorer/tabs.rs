@@ -1,4 +1,3 @@
-use super::properties::DetailsGuard;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
@@ -1978,24 +1977,18 @@ impl ExplorerTabs {
             .when(!is_active, |this| {
                 this.hover(|style| style.bg(rgb(TAB_HOVER_BG)))
             })
-            .on_click(cx.leaving_item_if(
-                move |tabs, _| tabs.active_tab != tab_id,
-                move |this, _: &ClickEvent, window, cx| {
-                    this.activate_tab(tab_id, window, cx);
-                    cx.stop_propagation();
-                    cx.notify();
-                },
-            ))
+            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                this.activate_tab(tab_id, window, cx);
+                cx.stop_propagation();
+                cx.notify();
+            }))
             .on_mouse_down(
                 MouseButton::Middle,
-                cx.leaving_item_if(
-                    move |tabs, _| tabs.active_tab == tab_id,
-                    move |this, _: &MouseDownEvent, window, cx| {
-                        this.close_tab(tab_id, window, cx);
-                        cx.stop_propagation();
-                        cx.notify();
-                    },
-                ),
+                cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                    this.close_tab(tab_id, window, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
             )
             .on_mouse_down(
                 MouseButton::Right,
@@ -2473,16 +2466,13 @@ impl ExplorerTabs {
                     .overflow_hidden()
                     .bg(rgb(0xffffff))
                     .capture_any_mouse_down({
-                        let activate =
-                            cx.leaving_item(move |this, _: &MouseDownEvent, window, cx| {
-                                this.activate_pane(workspace_tab, pane_id, window, cx);
-                                cx.notify();
-                            });
+                        let entity = entity.clone();
                         move |event, window, cx| {
-                            if pane_id != active_pane
-                                && matches!(event.button, MouseButton::Left | MouseButton::Right)
-                            {
-                                activate(event, window, cx);
+                            if matches!(event.button, MouseButton::Left | MouseButton::Right) {
+                                let _ = entity.update(cx, |this, cx| {
+                                    this.activate_pane(workspace_tab, pane_id, window, cx);
+                                    cx.notify();
+                                });
                             }
                         }
                     })
@@ -2730,7 +2720,7 @@ impl ExplorerTabs {
                                 "tab-context-unsplit",
                                 "Unsplit",
                                 true,
-                                cx.leaving_item(move |this, _: &ClickEvent, window, cx| {
+                                cx.listener(move |this, _: &ClickEvent, window, cx| {
                                     this.unsplit_tab(menu.tab, window, cx);
                                     cx.stop_propagation();
                                     cx.notify();
@@ -2741,7 +2731,7 @@ impl ExplorerTabs {
                             "tab-context-close",
                             "Close",
                             close_enabled,
-                            cx.leaving_item(move |this, _: &ClickEvent, window, cx| {
+                            cx.listener(move |this, _: &ClickEvent, window, cx| {
                                 if close_enabled {
                                     this.close_tab(menu.tab, window, cx);
                                 }
@@ -2877,7 +2867,7 @@ impl Render for ExplorerTabs {
                     }
                     let active = view.pane_visible && pane.id == tab.active_pane;
                     if !active && view.pane_active {
-                        view.details_pane.deactivate(cx);
+                        view.details_pane.deactivate();
                     }
                     view.pane_input_blocked =
                         self.tab_context_menu.is_some() || self.split_resize_drag.is_some();
@@ -2947,25 +2937,25 @@ impl Render for ExplorerTabs {
                     }
                 }
             }))
-            .on_action(cx.leaving_item(Self::handle_new_tab))
+            .on_action(cx.listener(Self::handle_new_tab))
             .on_action(cx.listener(Self::handle_new_window))
-            .on_action(cx.leaving_item(Self::handle_close_tab))
-            .on_action(cx.leaving_item(Self::handle_restore_closed_tab))
-            .on_action(cx.leaving_item(Self::handle_select_next_tab))
-            .on_action(cx.leaving_item(Self::handle_select_previous_tab))
-            .on_action(cx.leaving_item(Self::handle_select_tab_by_index))
-            .on_action(cx.leaving_item(Self::handle_split_pane_left))
-            .on_action(cx.leaving_item(Self::handle_split_pane_right))
-            .on_action(cx.leaving_item(Self::handle_split_pane_up))
-            .on_action(cx.leaving_item(Self::handle_split_pane_down))
-            .on_action(cx.leaving_item(Self::handle_focus_pane_left))
-            .on_action(cx.leaving_item(Self::handle_focus_pane_right))
-            .on_action(cx.leaving_item(Self::handle_focus_pane_up))
-            .on_action(cx.leaving_item(Self::handle_focus_pane_down))
-            .on_action(cx.leaving_item(Self::handle_move_pane_left))
-            .on_action(cx.leaving_item(Self::handle_move_pane_right))
-            .on_action(cx.leaving_item(Self::handle_move_pane_up))
-            .on_action(cx.leaving_item(Self::handle_move_pane_down))
+            .on_action(cx.listener(Self::handle_close_tab))
+            .on_action(cx.listener(Self::handle_restore_closed_tab))
+            .on_action(cx.listener(Self::handle_select_next_tab))
+            .on_action(cx.listener(Self::handle_select_previous_tab))
+            .on_action(cx.listener(Self::handle_select_tab_by_index))
+            .on_action(cx.listener(Self::handle_split_pane_left))
+            .on_action(cx.listener(Self::handle_split_pane_right))
+            .on_action(cx.listener(Self::handle_split_pane_up))
+            .on_action(cx.listener(Self::handle_split_pane_down))
+            .on_action(cx.listener(Self::handle_focus_pane_left))
+            .on_action(cx.listener(Self::handle_focus_pane_right))
+            .on_action(cx.listener(Self::handle_focus_pane_up))
+            .on_action(cx.listener(Self::handle_focus_pane_down))
+            .on_action(cx.listener(Self::handle_move_pane_left))
+            .on_action(cx.listener(Self::handle_move_pane_right))
+            .on_action(cx.listener(Self::handle_move_pane_up))
+            .on_action(cx.listener(Self::handle_move_pane_down))
             .capture_any_mouse_down(move |event, window, cx| {
                 if event.button == MouseButton::Left
                     && input_mouse_down_view
@@ -3328,14 +3318,11 @@ fn close_tab_button(tab_id: TabId, cx: &mut Context<ExplorerTabs>) -> AnyElement
         .hover(|style| style.bg(rgb(NAV_BUTTON_HOVER_BG)))
         .active(|style| style.opacity(NAV_BUTTON_ACTIVE_OPACITY))
         .child(CLOSE_GLYPH)
-        .on_click(cx.leaving_item_if(
-            move |tabs, _| tabs.active_tab == tab_id,
-            move |this, _: &ClickEvent, window, cx| {
-                this.close_tab(tab_id, window, cx);
-                cx.stop_propagation();
-                cx.notify();
-            },
-        ))
+        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+            this.close_tab(tab_id, window, cx);
+            cx.stop_propagation();
+            cx.notify();
+        }))
         .into_any_element()
 }
 
@@ -3360,7 +3347,7 @@ fn new_tab_button(cx: &mut Context<ExplorerTabs>) -> AnyElement {
         .hover(|style| style.bg(rgb(NAV_BUTTON_HOVER_BG)))
         .active(|style| style.opacity(NAV_BUTTON_ACTIVE_OPACITY))
         .child(NEW_TAB_GLYPH)
-        .on_click(cx.leaving_item(|this, _: &ClickEvent, window, cx| {
+        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
             this.add_new_tab(window, cx);
             cx.stop_propagation();
             cx.notify();
@@ -9140,7 +9127,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn details_pane_follows_focused_split_and_guards_switches(cx: &mut TestAppContext) {
+    fn details_pane_follows_focused_split(cx: &mut TestAppContext) {
         let mut settings = ExplorerSettings::default();
         settings.view.details_pane = true;
         cx.set_global(SettingsState::for_test(settings));
@@ -9156,20 +9143,10 @@ mod tests {
         cx.run_until_parked();
         click_second_entry(cx);
         cx.run_until_parked();
-        click_selector(cx, "properties-attribute-readonly");
-        cx.run_until_parked();
-        cx.dispatch_action(SelectNextTab);
-        cx.run_until_parked();
-        assert!(cx.has_pending_prompt());
-        cx.simulate_prompt_answer("Cancel");
-        cx.run_until_parked();
-        assert_eq!(view, active_test_view(&tabs, cx));
         cx.update(|_, cx| {
             cx.global_mut::<SettingsState>().value.app.start = temp.path().to_path_buf()
         });
         cx.dispatch_action(SplitPaneRight);
-        cx.run_until_parked();
-        cx.simulate_prompt_answer("Discard");
         cx.run_until_parked();
         let details = cx.debug_bounds("details-pane").unwrap();
         let right = cx.debug_bounds("explorer-pane-3").unwrap();
