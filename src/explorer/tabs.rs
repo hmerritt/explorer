@@ -8165,14 +8165,6 @@ mod tests {
                             cx.notify();
                         });
                     }
-                    right_view.update(cx, |view, cx| {
-                        view.git_status = Some(GitRepositoryStatus {
-                            repo_root: temp.path().to_path_buf(),
-                            branch: "focused".to_owned(),
-                            divergence: None,
-                        });
-                        cx.notify();
-                    });
                     left_view.update(cx, |view, cx| {
                         view.codebase_summary = Some(CodebaseSummary {
                             repo_root: temp.path().to_path_buf(),
@@ -8198,6 +8190,20 @@ mod tests {
                     )
                 })
             });
+        cx.run_until_parked();
+
+        // Let the new pane finish repository discovery before supplying its test status.
+        cx.update(|_, app| {
+            right_view.update(app, |view, cx| {
+                view.git_status = Some(GitRepositoryStatus {
+                    repo_root: temp.path().to_path_buf(),
+                    branch: "focused".to_owned(),
+                    divergence: None,
+                });
+                cx.notify();
+            });
+            tabs.update(app, |_, cx| cx.notify());
+        });
         cx.run_until_parked();
 
         let parts = cx.update(|_, app| tabs.update(app, |tabs, cx| tabs.transfer_panel_parts(cx)));
@@ -8260,6 +8266,7 @@ mod tests {
             );
         });
         assert!(cx.debug_bounds("codebase-lines-of-code").is_some());
+        assert!(cx.debug_bounds("git-branch-status").is_none());
         assert!(cx.debug_bounds("explorer-status-bar").is_some());
 
         let cancel = cx

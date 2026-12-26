@@ -4394,7 +4394,7 @@ impl ExplorerView {
         let clipboard_summary = (!self.is_sidebar_group_view())
             .then(|| clipboard_summary(cx).cloned())
             .flatten();
-        let has_other_right_status = codebase_summary.is_some() || git_status.is_some();
+        let has_clipboard = clipboard_summary.is_some();
 
         div()
             .id("explorer-status-bar")
@@ -4412,6 +4412,7 @@ impl ExplorerView {
             .text_color(rgb(STATUS_BAR_TEXT_COLOR))
             .child(
                 div()
+                    .debug_selector(|| "status-item-count".to_owned())
                     .flex_shrink_0()
                     .child(SharedString::from(summary.total_items)),
             )
@@ -4427,21 +4428,14 @@ impl ExplorerView {
                         .child(SharedString::from(selection_info)),
                 )
             })
-            .child(div().flex_1().min_w(px(12.0)))
-            .when_some(codebase_summary, |this, codebase_summary| {
-                this.child(render_codebase_makeup_status(codebase_summary))
-            })
-            .when_some(git_status, |this, git_status| {
-                this.when(codebase_summary.is_some(), |this| {
-                    this.child(status_bar_separator())
-                })
-                .child(render_git_repository_status(git_status))
-            })
+            .child(div().w(px(12.0)).flex_shrink_0())
+            .child(render_repository_status(
+                codebase_summary,
+                git_status,
+                has_clipboard,
+            ))
             .when_some(clipboard_summary, |this, clipboard_summary| {
-                this.when(has_other_right_status, |this| {
-                    this.child(clipboard_status_bar_separator())
-                })
-                .child(render_clipboard_status(clipboard_summary, cx))
+                this.child(render_clipboard_status(clipboard_summary, cx))
             })
             .into_any_element()
     }
@@ -8906,41 +8900,139 @@ fn text_cell(text: String, width: f32, right: bool, font: &gpui::Font, window: &
     }
 }
 
-fn render_codebase_makeup_status(summary: &CodebaseSummary) -> AnyElement {
-    let Some(leading_language) = summary.leading_language_label() else {
-        return div().into_any_element();
-    };
-    let total_code = summary.total_label();
+// Display order is left to right. Measure the most important items first.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum RepositoryItem {
+    Makeup,
+    Lines,
+    Language,
+    Commits,
+    Branch,
+}
 
-    div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .h_full()
-        .min_w(px(0.0))
-        .flex_shrink()
-        .overflow_hidden()
-        .child(render_codebase_makeup_bar(summary))
-        .child(status_bar_separator())
-        .child(
+fn render_repository_status(
+    codebase: Option<&CodebaseSummary>,
+    git: Option<&GitRepositoryStatus>,
+    has_clipboard: bool,
+) -> AnyElement {
+    let mut items = Vec::new();
+    if let Some(git) = git {
+        items.push((
+            RepositoryItem::Branch,
+            status_bar_icon_label(
+                GIT_BRANCH_ICON.clone(),
+                git.branch.clone(),
+                "git-branch-status",
+                git_branch_tooltip(&git.branch),
+            ),
+        ));
+        if let Some(divergence) = git.divergence {
+            items.push((
+                RepositoryItem::Commits,
+                status_bar_icon_label(
+                    GIT_ICON.clone(),
+                    git_divergence_label(divergence),
+                    "git-divergence-status",
+                    git_divergence_tooltip(divergence),
+                ),
+            ));
+        }
+    }
+    if let Some(summary) = codebase {
+        let total_code = summary.total_label();
+        items.push((
+            RepositoryItem::Lines,
             div()
                 .id("codebase-lines-of-code")
                 .debug_selector(|| "codebase-lines-of-code".to_owned())
-                .flex_shrink_0()
                 .cursor_default()
                 .tooltip(explorer_tooltip(lines_of_code_tooltip(&total_code)))
-                .child(SharedString::from(total_code)),
-        )
-        .child(status_bar_separator())
-        .child(
-            div()
-                .id("codebase-leading-language")
-                .min_w(px(0.0))
-                .truncate()
-                .tooltip(explorer_tooltip(leading_language.clone()))
-                .child(SharedString::from(leading_language)),
-        )
-        .into_any_element()
+                .child(SharedString::from(total_code))
+                .into_any_element(),
+        ));
+        if let Some(leading_language) = summary.leading_language_label() {
+            items.push((
+                RepositoryItem::Language,
+                div()
+                    .id("codebase-leading-language")
+                    .debug_selector(|| "codebase-leading-language".to_owned())
+                    .tooltip(explorer_tooltip(leading_language.clone()))
+                    .child(SharedString::from(leading_language))
+                    .into_any_element(),
+            ));
+        }
+        items.push((
+            RepositoryItem::Makeup,
+            render_codebase_makeup_bar(summary).into_any_element(),
+        ));
+    }
+
+    if items.is_empty() {
+        return div().flex_1().into_any_element();
+    }
+
+    // The flex slot gets exactly what remains after the left labels and clipboard.
+    // Measure before placing anything so resizing never uses the previous frame's width.
+    canvas(
+        move |bounds, window, cx| {
+            let space = gpui::size(
+                gpui::AvailableSpace::MaxContent,
+                gpui::AvailableSpace::MaxContent,
+            );
+            let mut remaining = bounds.size.width;
+            let mut visible = Vec::new();
+            for (kind, mut item) in items {
+                let size = item.layout_as_root(space, window, cx);
+                if !visible.is_empty() || has_clipboard {
+                    remaining -= px(STATUS_BAR_DIVIDER_WIDTH);
+                }
+                if size.width > remaining {
+                    break;
+                }
+                remaining -= size.width;
+                visible.push((kind, item, size));
+            }
+
+            visible.sort_unstable_by_key(|(kind, _, _)| *kind);
+            let mut right = bounds.right();
+            let mut elements = Vec::with_capacity(visible.len() * 2);
+            for (_, mut item, size) in visible.into_iter().rev() {
+                if !elements.is_empty() || has_clipboard {
+                    let divider = if elements.is_empty() {
+                        clipboard_status_bar_separator()
+                    } else {
+                        status_bar_separator().into_any_element()
+                    };
+                    let mut divider = div().flex().child(divider).into_any_element();
+                    let divider_size = divider.layout_as_root(space, window, cx);
+                    right -= divider_size.width;
+                    divider.prepaint_at(
+                        gpui::point(right, bounds.center().y - divider_size.height / 2.0),
+                        window,
+                        cx,
+                    );
+                    elements.push(divider);
+                }
+                right -= size.width;
+                item.prepaint_at(
+                    gpui::point(right, bounds.center().y - size.height / 2.0),
+                    window,
+                    cx,
+                );
+                elements.push(item);
+            }
+            elements
+        },
+        |_, elements, window, cx| {
+            for mut element in elements {
+                element.paint(window, cx);
+            }
+        },
+    )
+    .flex_1()
+    .min_w(px(0.0))
+    .h_full()
+    .into_any_element()
 }
 
 fn render_codebase_makeup_bar(summary: &CodebaseSummary) -> Div {
@@ -8956,11 +9048,11 @@ fn render_codebase_makeup_bar(summary: &CodebaseSummary) -> Div {
     let segments = codebase_makeup_segments(&widths, &colors);
 
     div()
+        .debug_selector(|| "codebase-makeup-bar".to_owned())
         .relative()
         .h(px(CODEBASE_MAKEUP_BAR_HEIGHT))
         .w(px(CODEBASE_MAKEUP_BAR_WIDTH))
-        .min_w(px(0.0))
-        .flex_shrink()
+        .flex_shrink_0()
         .overflow_hidden()
         .rounded(px(CODEBASE_MAKEUP_BAR_RADIUS))
         .bg(rgb(CODEBASE_MAKEUP_SEPARATOR_COLOR))
@@ -8971,12 +9063,7 @@ fn render_codebase_makeup_bar(summary: &CodebaseSummary) -> Div {
                     move |_, _, _| segments
                 },
                 |bounds, segments, window, _| {
-                    // Keep the LoC label readable when the status bar runs short of space.
-                    let scale = f32::from(bounds.size.width) / CODEBASE_MAKEUP_BAR_WIDTH;
-                    for mut segment in segments {
-                        let right = ((segment.left + segment.width) * scale).round();
-                        segment.left = (segment.left * scale).round();
-                        segment.width = right - segment.left;
+                    for segment in segments {
                         if segment.width <= 0.0 {
                             continue;
                         }
@@ -9010,10 +9097,10 @@ fn render_codebase_makeup_bar(summary: &CodebaseSummary) -> Div {
                             .id(("codebase-makeup-segment", ix))
                             .debug_selector(move || format!("codebase-makeup-segment-{ix}"))
                             .absolute()
-                            .left(gpui::relative(segment.left / CODEBASE_MAKEUP_BAR_WIDTH))
+                            .left(px(segment.left))
                             .top(px(0.0))
                             .h_full()
-                            .w(gpui::relative(segment.width / CODEBASE_MAKEUP_BAR_WIDTH))
+                            .w(px(segment.width))
                             .cursor_default()
                             .tooltip(explorer_tooltip(summary.language_tooltip(language)))
                             .into_any_element()
@@ -9082,35 +9169,6 @@ fn git_entry_marker_strip(marker: GitEntryMarker) -> Div {
         .bottom(px(-1.0))
         .w(px(4.0))
         .bg(rgb(color))
-}
-
-fn render_git_repository_status(status: &GitRepositoryStatus) -> AnyElement {
-    div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .h_full()
-        .min_w(px(0.0))
-        .flex_shrink()
-        .overflow_hidden()
-        .when_some(status.divergence, |this, divergence| {
-            this.child(status_bar_icon_label(
-                GIT_ICON.clone(),
-                git_divergence_label(divergence),
-                false,
-                "git-divergence-status",
-                Some(git_divergence_tooltip(divergence)),
-            ))
-            .child(status_bar_separator())
-        })
-        .child(status_bar_icon_label(
-            GIT_BRANCH_ICON.clone(),
-            status.branch.clone(),
-            true,
-            "git-branch-status",
-            Some(git_branch_tooltip(&status.branch)),
-        ))
-        .into_any_element()
 }
 
 fn render_clipboard_status(
@@ -9185,9 +9243,8 @@ fn clipboard_status_popup_layout(
 fn status_bar_icon_label(
     icon: Arc<Image>,
     label: String,
-    flexible: bool,
     debug_selector: &'static str,
-    tooltip: Option<SharedString>,
+    tooltip: SharedString,
 ) -> AnyElement {
     div()
         .id(debug_selector)
@@ -9196,24 +9253,14 @@ fn status_bar_icon_label(
         .flex_row()
         .items_center()
         .gap(px(STATUS_BAR_GIT_ITEM_GAP))
-        .min_w(px(0.0))
-        .when(!flexible, |this| this.flex_shrink_0())
-        .when(flexible, |this| this.flex_shrink().overflow_hidden())
         .cursor_default()
         .child(image_icon(
             icon,
             STATUS_BAR_GIT_ICON_SIZE,
             STATUS_BAR_GIT_ICON_SIZE,
         ))
-        .child(
-            div()
-                .min_w(px(0.0))
-                .truncate()
-                .child(SharedString::from(label)),
-        )
-        .when_some(tooltip, |this, tooltip| {
-            this.tooltip(explorer_tooltip(tooltip))
-        })
+        .child(SharedString::from(label))
+        .tooltip(explorer_tooltip(tooltip))
         .into_any_element()
 }
 
@@ -9241,11 +9288,14 @@ fn lines_of_code_tooltip(total_code: &str) -> SharedString {
     SharedString::from(format!("{total_code} Lines of Code"))
 }
 
+const STATUS_BAR_DIVIDER_MARGIN: f32 = 12.0;
+const STATUS_BAR_DIVIDER_WIDTH: f32 = STATUS_BAR_DIVIDER_MARGIN * 2.0 + 1.0;
+
 fn status_bar_separator() -> Div {
     div()
         .h(px(14.0))
         .w(px(1.0))
-        .mx(px(12.0))
+        .mx(px(STATUS_BAR_DIVIDER_MARGIN))
         .flex_shrink_0()
         .bg(rgb(STATUS_BAR_SEPARATOR_COLOR))
 }
@@ -15258,6 +15308,143 @@ mod tests {
     }
 
     #[gpui::test]
+    fn repository_status_fits_exactly_and_restores_each_whole_item(cx: &mut gpui::TestAppContext) {
+        let (_temp, view, cx) = repository_status_view(cx);
+        // Keep the sidebar collapsed across this entire resize sweep.
+        cx.update(|_, app| {
+            view.update(app, |view, cx| {
+                view.sidebar_width = 480.0;
+                cx.notify();
+            })
+        });
+        cx.simulate_resize(gpui::size(gpui::px(1000.), gpui::px(600.)));
+        cx.run_until_parked();
+
+        let priority = [
+            "git-branch-status",
+            "git-divergence-status",
+            "codebase-lines-of-code",
+            "codebase-leading-language",
+            "codebase-makeup-bar",
+        ];
+        let full = priority.map(|id| cx.debug_bounds(id).expect(id));
+        assert_eq!(full[4].size.width, gpui::px(CODEBASE_MAKEUP_BAR_WIDTH));
+        for [left, right] in [[4, 2], [2, 3], [3, 1], [1, 0]] {
+            assert_eq!(full[right].left() - full[left].right(), gpui::px(25.));
+        }
+
+        let mut width = cx.debug_bounds("status-item-count").unwrap().right()
+            + gpui::px(12. + super::STATUS_BAR_HORIZONTAL_PADDING);
+        let thresholds = std::array::from_fn::<_, 5, _>(|i| {
+            if i > 0 {
+                width += gpui::px(25.);
+            }
+            width += full[i].size.width;
+            width
+        });
+        let mut check = |width, count| {
+            cx.simulate_resize(gpui::size(width, gpui::px(600.)));
+            cx.run_until_parked();
+            for (i, id) in priority.iter().enumerate() {
+                assert_eq!(
+                    cx.debug_bounds(id).map(|bounds| bounds.size.width),
+                    (i < count).then_some(full[i].size.width),
+                    "{id} at {width:?}",
+                );
+            }
+            assert_eq!(
+                cx.debug_bounds("codebase-makeup-segment-0").is_some(),
+                count == 5
+            );
+        };
+        for (i, width) in thresholds.iter().copied().enumerate().rev() {
+            check(width, i + 1);
+            check(width - gpui::px(1.), i);
+        }
+        for (i, width) in thresholds.into_iter().enumerate() {
+            check(width, i + 1);
+        }
+    }
+
+    #[gpui::test]
+    fn repository_status_uses_the_space_left_by_sidebar_selection_and_clipboard(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (_temp, view, cx) = repository_status_view(cx);
+        cx.update(|_, app| {
+            initialize_clipboard_summary(app);
+            view.update(app, |view, cx| {
+                view.entries = status_entries(1, 0);
+                view.sidebar_width = 320.0;
+                cx.notify();
+            });
+        });
+        cx.simulate_resize(gpui::size(gpui::px(629.), gpui::px(600.)));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("explorer-sidebar").is_none());
+        assert!(cx.debug_bounds("codebase-makeup-bar").is_some());
+
+        cx.update(|_, app| {
+            view.update(app, |view, cx| {
+                view.sidebar_width = 225.0;
+                cx.notify();
+            })
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("explorer-sidebar").is_some());
+        assert!(cx.debug_bounds("codebase-makeup-bar").is_none());
+        assert!(cx.debug_bounds("codebase-lines-of-code").is_some());
+
+        cx.update(|_, app| {
+            view.update(app, |view, cx| {
+                view.select_single_index(0);
+                cx.notify();
+            })
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("codebase-leading-language").is_none());
+        assert!(cx.debug_bounds("git-branch-status").is_some());
+
+        cx.update(|_, app| {
+            write_to_clipboard_and_refresh(ClipboardItem::new_string("paste me".to_owned()), app);
+            view.update(app, |_, cx| cx.notify());
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("clipboard-status").is_some());
+        assert!(cx.debug_bounds("git-divergence-status").is_none());
+        assert!(cx.debug_bounds("codebase-lines-of-code").is_none());
+    }
+
+    #[gpui::test]
+    fn repository_status_hides_a_long_branch_and_its_clipboard_divider(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|app| {
+            initialize_clipboard_summary(app);
+            write_to_clipboard_and_refresh(ClipboardItem::new_string("paste me".to_owned()), app);
+        });
+        let (_temp, view, cx) = repository_status_view(cx);
+        cx.update(|_, app| {
+            view.update(app, |view, cx| {
+                view.git_status.as_mut().unwrap().branch = "feature/".repeat(80);
+                cx.notify();
+            })
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("clipboard-status").is_some());
+        for id in [
+            "git-branch-status",
+            "git-divergence-status",
+            "codebase-lines-of-code",
+            "codebase-leading-language",
+            "codebase-makeup-bar",
+            "clipboard-status-divider",
+        ] {
+            assert!(cx.debug_bounds(id).is_none(), "{id}");
+        }
+    }
+
+    #[gpui::test]
     fn git_branch_status_shows_tooltip(cx: &mut gpui::TestAppContext) {
         assert_status_bar_tooltip(cx, "git-branch-status");
     }
@@ -16475,13 +16662,19 @@ mod tests {
         );
     }
 
-    fn assert_status_bar_tooltip(cx: &mut gpui::TestAppContext, selector: &'static str) {
+    fn repository_status_view(
+        cx: &mut gpui::TestAppContext,
+    ) -> (
+        TempDir,
+        gpui::Entity<ExplorerView>,
+        &mut gpui::VisualTestContext,
+    ) {
         cx.set_global(crate::settings::SettingsState::for_test(
             crate::settings::ExplorerSettings::default(),
         ));
         let temp = TempDir::new();
         let path = temp.path().to_path_buf();
-        let (_, cx) = cx.add_window_view(move |window, cx| {
+        let (view, cx) = cx.add_window_view(move |window, cx| {
             let focus_handle = cx.focus_handle();
             focus_handle.focus(window);
             let mut view = ExplorerView::new_with_focus_handle_for_test(path.clone(), focus_handle);
@@ -16515,6 +16708,11 @@ mod tests {
             view
         });
 
+        (temp, view, cx)
+    }
+
+    fn assert_status_bar_tooltip(cx: &mut gpui::TestAppContext, selector: &'static str) {
+        let (_temp, _, cx) = repository_status_view(cx);
         cx.run_until_parked();
         hover_selector_until_tooltip(cx, selector);
     }
