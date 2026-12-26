@@ -79,7 +79,7 @@ impl ExplorerView {
             let address = cx.new(|cx| {
                 DialogTextInput::new(
                     initial,
-                    "Device description URL, hostname or IP",
+                    "Hostname, IP, host:port or device description URL",
                     false,
                     cx.focus_handle(),
                 )
@@ -201,10 +201,11 @@ impl MediaDialog {
         let location = self.location.clone();
         let original = self.original.clone();
         let open = location.is_none();
+        let parsed = protocol::Address::parse(&input);
         let matches: Vec<_> = self
             .results
             .iter()
-            .filter(|s| protocol::http_url(&s.address).is_ok_and(|u| u.host_str() == Some(&input)))
+            .filter(|s| parsed.as_ref().is_ok_and(|a| a.matches(&s.address)))
             .collect();
         let address = if matches.len() == 1 {
             matches[0].address.clone()

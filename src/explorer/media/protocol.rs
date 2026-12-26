@@ -13,6 +13,8 @@ use tokio::{
 };
 
 const SSDP: &str = "239.255.255.250:1900";
+const DMS_PORT: u16 = 1338;
+const ROOT_DESCRIPTION: &str = "/rootDesc.xml";
 const SEARCH: &str = "urn:schemas-upnp-org:device:MediaServer:1";
 const DIRECTORY: &str = "urn:schemas-upnp-org:service:ContentDirectory:";
 const PAGE_SIZE: usize = 128;
@@ -152,10 +154,7 @@ pub(super) fn location(packet: &[u8], sender: IpAddr) -> Option<Url> {
     (host == sender).then_some(url)
 }
 
-pub(super) async fn discover(
-    host: Option<&str>,
-    mut found: impl FnMut(Device),
-) -> Result<(), String> {
+pub(super) async fn discover(host: Option<&str>, found: impl FnMut(Device)) -> Result<(), String> {
     let target: SocketAddr = if let Some(host) = host {
         let host = host.trim_matches(['[', ']']);
         let resolved = tokio::time::timeout(
@@ -171,13 +170,10 @@ pub(super) async fn discover(
     } else {
         SSDP.parse().unwrap()
     };
-    discover_at(target, &mut found).await
+    discover_at(target, host.is_none().then_some(DMS_PORT), found).await
 }
 
-pub(super) async fn discover_at(
-    target: SocketAddr,
-    mut found: impl FnMut(Device),
-) -> Result<(), String> {
+async fn search_socket(target: SocketAddr) -> Result<UdpSocket, String> {
     let socket = UdpSocket::bind(if target.is_ipv4() {
         "0.0.0.0:0"
     } else {
@@ -192,13 +188,40 @@ pub(super) async fn discover_at(
         .send_to(query.as_bytes(), target)
         .await
         .map_err(|e| format!("Cannot search the network. {e}"))?;
+    Ok(socket)
+}
+
+pub(super) async fn discover_at(
+    target: SocketAddr,
+    local_port: Option<u16>,
+    mut found: impl FnMut(Device),
+) -> Result<(), String> {
     let client = client()?;
     let mut seen = HashSet::new();
     let mut ids = HashSet::new();
     let mut pending = tokio::task::JoinSet::<Result<Device, String>>::new();
+    // A local dms instance may not receive multicast sent by its own host.
+    // Check its loopback endpoints alongside SSDP, even when UDP is unavailable.
+    if let Some(port) = local_port {
+        for host in ["127.0.0.1", "[::1]"] {
+            let url = http_url(&format!("http://{host}:{port}{ROOT_DESCRIPTION}"))?;
+            seen.insert(url.clone());
+            let client = client.clone();
+            pending.spawn(async move {
+                tokio::time::timeout(Duration::from_secs(2), describe(&client, url))
+                    .await
+                    .map_err(|_| "Local media server timed out.")?
+            });
+        }
+    }
+    let socket = search_socket(target).await;
     let until = Instant::now() + Duration::from_millis(2600);
     let mut packet = [0; 8192];
-    loop {
+    let search = loop {
+        let socket = match &socket {
+            Ok(socket) => socket,
+            Err(error) => break Err(error.clone()),
+        };
         while let Some(result) = pending.try_join_next() {
             if let Ok(Ok(device)) = result {
                 if ids.insert(device.server.id.clone()) {
@@ -207,7 +230,7 @@ pub(super) async fn discover_at(
             }
         }
         if Instant::now() >= until {
-            break;
+            break Ok(());
         }
         let result = timeout_at(
             until.min(Instant::now() + Duration::from_millis(100)),
@@ -217,7 +240,7 @@ pub(super) async fn discover_at(
         let (len, sender) = match result {
             Ok(Ok(v)) => v,
             Err(_) => continue,
-            Ok(Err(e)) => return Err(e.to_string()),
+            Ok(Err(e)) => break Err(e.to_string()),
         };
         if !target.ip().is_multicast() && sender.ip() != target.ip() {
             continue;
@@ -229,7 +252,7 @@ pub(super) async fn discover_at(
             let client = client.clone();
             pending.spawn(async move { describe(&client, url).await });
         }
-    }
+    };
     let finish = Instant::now() + Duration::from_secs(3);
     while let Ok(Some(result)) = timeout_at(finish, pending.join_next()).await {
         if let Ok(Ok(device)) = result
@@ -238,21 +261,101 @@ pub(super) async fn discover_at(
             found(device)
         }
     }
-    Ok(())
+    if ids.is_empty() { search } else { Ok(()) }
+}
+
+#[derive(Debug, PartialEq)]
+pub(super) enum Address {
+    Host(String),
+    Endpoint(Url),
+    Description(Url),
+}
+
+impl Address {
+    pub(super) fn parse(input: &str) -> Result<Self, String> {
+        let input = input.trim();
+        let invalid = "Enter a hostname, IP address, host:port or device description URL.";
+        if input.is_empty() || input.contains('\\') || input.chars().any(char::is_control) {
+            return Err(invalid.into());
+        }
+        let has_scheme = input.contains("://");
+        let raw = if let Ok(ip) = input.parse::<std::net::Ipv6Addr>() {
+            format!("http://[{ip}]")
+        } else if has_scheme {
+            input.to_owned()
+        } else {
+            format!("http://{input}")
+        };
+        let mut url = http_url(&raw).map_err(|_| invalid)?;
+        let authority = raw
+            .split_once("://")
+            .ok_or(invalid)?
+            .1
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or_default();
+        if authority.is_empty()
+            || authority.contains('@')
+            || authority.ends_with(':')
+            || url.port() == Some(0)
+        {
+            return Err(invalid.into());
+        }
+        // Listener addresses printed by local servers refer to all interfaces.
+        match url.host_str() {
+            Some("[::]") => url.set_host(Some("[::1]")).map_err(|_| invalid)?,
+            Some("0.0.0.0") => url.set_host(Some("127.0.0.1")).map_err(|_| invalid)?,
+            _ => {}
+        }
+        if url.path() != "/" || url.query().is_some() {
+            return Ok(Self::Description(url));
+        }
+        // URL parsing normalizes away an explicit default port such as :80.
+        if has_scheme || url.port().is_some() || authority.ends_with(":80") {
+            Ok(Self::Endpoint(url))
+        } else {
+            Ok(Self::Host(url.host_str().ok_or(invalid)?.to_owned()))
+        }
+    }
+
+    pub(super) fn matches(&self, advertised: &str) -> bool {
+        http_url(advertised).is_ok_and(|url| match self {
+            Self::Host(host) => url.host_str() == Some(host),
+            Self::Endpoint(base) => url.origin() == base.origin(),
+            Self::Description(_) => false,
+        })
+    }
 }
 
 pub(super) async fn resolve(input: &str) -> Result<Device, String> {
-    if input.contains("://") {
-        return describe(&client()?, http_url(input)?).await;
-    }
-    if input.is_empty() || input.contains(['/', '@', '?', '#']) {
-        return Err("Select a server or enter its address.".into());
-    }
+    let host = match Address::parse(input)? {
+        Address::Description(url) => return describe(&client()?, url).await,
+        Address::Endpoint(base) => {
+            let client = client()?;
+            let mut url = base.clone();
+            url.set_path(ROOT_DESCRIPTION);
+            if let Ok(device) = describe(&client, url).await {
+                return Ok(device);
+            }
+            return describe(&client, base).await;
+        }
+        Address::Host(host) => host,
+    };
     let mut options = Vec::new();
-    discover(Some(input), |d| options.push(d)).await?;
+    let search = discover(Some(&host), |d| options.push(d)).await;
     match options.len() {
         1 => Ok(options.remove(0)),
-        0 => Err("No reply from this host. Enter the full device description URL.".into()),
+        0 => {
+            let url = http_url(&format!("http://{host}:{DMS_PORT}{ROOT_DESCRIPTION}"))?;
+            if let Ok(device) = describe(&client()?, url).await {
+                return Ok(device);
+            }
+            search?;
+            Err(
+                "No reply from this host. Enter host:port or the full device description URL."
+                    .into(),
+            )
+        }
         _ => Err(
             "Several servers use this host. Select one or enter its full device description URL."
                 .into(),

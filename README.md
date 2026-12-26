@@ -62,6 +62,7 @@ scoop install hmerritt/explorer
 - Key bindings for ~~everything~~ most things
 - HTTP, HTTPS, FTP, and SFTP file URLs can be downloaded directly when pasted
 - [Edit SFTP files](#editing-sftp-files) in a local app and upload changes on save
+- [Browse DLNA and UPnP media servers](#media-servers) and save shortcuts under Network
 - `yt-dlp` integration, supported URLs can be downloaded as videos when pasted
 - Native ZIP creation with Finder-style `Compress` naming and progress
 - A simple, functional, built-in image viewer (you can set `explorer` as the default image viewer)
@@ -93,6 +94,16 @@ scoop install hmerritt/explorer
     - Native mounted volumes, USB mass storage, and optical media
     - Android phones, cameras, and media players using MTP/PTP
     - In-app copy/move, rename, folder creation, delete, thumbnails, and file opening when supported by the device
+
+### Media servers
+
+Choose **Media servers** in **Drives** or **Network**. Explorer searches the
+network and checks for a local dms server on port 1338. Select a result or
+enter a hostname, IP address, or address with a port such as `192.0.2.15:1338`.
+If the server uses a custom description path, enter its full URL.
+
+Choose **Open** to browse once or **Save & open** to keep a Network shortcut.
+Inside a library, **Save to Network** saves the current folder.
 
 ### Editing SFTP files
 

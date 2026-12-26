@@ -13211,8 +13211,10 @@ mod tests {
         let (_temp, view, cx) = test_view_entity(cx, &["a.txt", "b.txt"]);
         let lock = run_until_debug_bounds(cx, "utility-file-locksmith");
         let rename = cx.debug_bounds("utility-rename").unwrap();
+        let power_rename = cx.debug_bounds("utility-power-rename").unwrap();
         let delete = cx.debug_bounds("utility-delete").unwrap();
-        assert!(rename.right() < lock.left() && lock.right() < delete.left());
+        assert!(rename.right() < lock.left() && lock.right() < power_rename.left());
+        assert!(power_rename.right() < delete.left());
         cx.update(|_, app| {
             app.global_mut::<SettingsState>().value.view.file_locksmith = false;
             view.update(app, |view, cx| {
@@ -13226,7 +13228,7 @@ mod tests {
         });
         cx.run_until_parked();
         assert_eq!(
-            cx.debug_bounds("utility-delete").unwrap().left(),
+            cx.debug_bounds("utility-power-rename").unwrap().left(),
             lock.left()
         );
     }

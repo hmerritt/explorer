@@ -362,7 +362,7 @@ fn power_rename_handles_encoded_sftp_names_conflicts_and_lost_replies() {
     let site = "sftp://power-rename-test/";
     let f = faults();
     let session = remote_fs::runtime().block_on(server(root.path(), f.clone()));
-    remote_fs::install_test_session(site, session);
+    remote_fs::install_test_session(site, 0, Arc::new(session));
     let loc = RemoteLocation::parse(site).unwrap();
     let paths = ["a 1.txt", "b %.txt"].map(|name| {
         fs::write(root.path().join(name), name).unwrap();

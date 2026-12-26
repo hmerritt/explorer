@@ -238,12 +238,17 @@ fn serve(mut stream: TcpStream) {
     let mut body = vec![0; size];
     reader.read_exact(&mut body).unwrap();
     let body = String::from_utf8(body).unwrap();
-    let output = if request.starts_with("GET /device/root.xml ") {
+    let output = if request.starts_with("GET / ") {
+        "<html>Server dashboard</html>".into()
+    } else if request.starts_with("GET /device/root.xml ")
+        || request.starts_with("GET /rootDesc.xml ")
+    {
         description(&format!(
             "uuid:fixture-{}",
             stream.local_addr().unwrap().port()
         ))
-    } else if request.starts_with("POST /device/control ") {
+    } else if request.starts_with("POST /device/control ") || request.starts_with("POST /control ")
+    {
         assert!(body.contains("ContentDirectory:2"));
         browse(&body)
     } else if request.starts_with("GET /track ") {
@@ -329,6 +334,109 @@ fn connect(fixture: &Fixture) -> PathBuf {
 }
 
 #[test]
+fn addresses_keep_the_http_port_separate_from_discovery() {
+    use protocol::Address;
+    for (input, expected) in [
+        (" 192.0.2.10:1338 ", "http://192.0.2.10:1338/"),
+        ("media.local:80", "http://media.local/"),
+        ("[::1]:1338", "http://[::1]:1338/"),
+        ("[::]:1338", "http://[::1]:1338/"),
+        ("0.0.0.0:1338", "http://127.0.0.1:1338/"),
+        ("https://media.local:8443/", "https://media.local:8443/"),
+    ] {
+        let endpoint = Address::parse(input).unwrap();
+        assert_eq!(endpoint, Address::Endpoint(Url::parse(expected).unwrap()));
+        assert!(endpoint.matches(&format!("{expected}another/device.xml")));
+    }
+    assert!(
+        !Address::parse("media.local:1338")
+            .unwrap()
+            .matches("http://media.local:9000/device.xml")
+    );
+    for host in ["192.0.2.10", "media.local", "::1", "[::1]"] {
+        assert!(matches!(Address::parse(host), Ok(Address::Host(_))));
+    }
+    for bad in [
+        "",
+        "media.local:",
+        "media.local:0",
+        "media.local:65536",
+        "media.local:bad",
+        "user@media.local:1338",
+        "file:///device.xml",
+    ] {
+        assert!(Address::parse(bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn host_port_opens_and_saves_the_description_instead_of_the_dashboard() {
+    let fixture = Fixture::new();
+    let url = Url::parse(&fixture.address).unwrap();
+    let host = format!("127.0.0.1:{}", url.port().unwrap());
+    let expected = format!("http://{host}/rootDesc.xml");
+    runtime().block_on(async {
+        for input in [
+            host.clone(),
+            format!("http://{host}/"),
+            format!("{host}/rootDesc.xml"),
+        ] {
+            let device = protocol::resolve(&input).await.unwrap();
+            assert_eq!(device.server.address, expected);
+            assert_eq!(
+                device
+                    .children(&protocol::client().unwrap(), "0")
+                    .await
+                    .unwrap()
+                    .len(),
+                2
+            );
+        }
+    });
+}
+
+#[test]
+fn local_server_appears_even_when_ssdp_does_not_reply() {
+    let fixture = Fixture::new();
+    let port = Url::parse(&fixture.address).unwrap().port().unwrap();
+    let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let mut results = Vec::new();
+    runtime()
+        .block_on(protocol::discover_at(
+            silent.local_addr().unwrap(),
+            Some(port),
+            |d| results.push(d.server.address),
+        ))
+        .unwrap();
+    assert_eq!(results, [format!("http://127.0.0.1:{port}/rootDesc.xml")]);
+}
+
+#[test]
+#[ignore = "requires a running local dms and EXPLORER_TEST_DMS_HOST"]
+fn live_local_dms() {
+    let host = std::env::var("EXPLORER_TEST_DMS_HOST").unwrap();
+    runtime().block_on(async {
+        let manual = protocol::resolve(&format!("{host}:1338")).await.unwrap();
+        let client = protocol::client().unwrap();
+        let items = manual.children(&client, "0").await.unwrap();
+        let mut found = Vec::new();
+        protocol::discover(None, |d| {
+            if d.server.id == manual.server.id {
+                found.push(d);
+            }
+        }).await.unwrap();
+        assert_eq!(found.len(), 1);
+        let local = found.pop().unwrap();
+        assert_eq!(local.children(&client, "0").await.unwrap().len(), items.len());
+        eprintln!("Explorer found one matching device. Manual and automatic connections each returned {} items.", items.len());
+        for input in [host.clone(), format!("http://{host}:1338/"), "[::]:1338".to_owned()] {
+            let device = protocol::resolve(&input).await.unwrap();
+            assert_eq!(device.server.id, manual.server.id);
+        }
+    });
+}
+
+#[test]
 fn targeted_search_merges_duplicate_replies_and_validates_the_description() {
     let fixture = Fixture::new();
     let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -350,7 +458,9 @@ fn targeted_search_merges_duplicate_replies_and_validates_the_description() {
     });
     let mut results = Vec::new();
     runtime()
-        .block_on(protocol::discover_at(target, |d| results.push(d.server)))
+        .block_on(protocol::discover_at(target, None, |d| {
+            results.push(d.server)
+        }))
         .unwrap();
     responder.join().unwrap();
     assert_eq!(results.len(), 1);

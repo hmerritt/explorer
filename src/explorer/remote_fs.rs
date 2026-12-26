@@ -399,15 +399,6 @@ pub(super) async fn session(site: &str, lane: usize) -> io::Result<Arc<Session>>
         return Ok(connected);
     }
 }
-#[cfg(test)]
-pub(super) fn install_test_session(site: &str, session: Session) {
-    let slot = Arc::new(AsyncMutex::new(Some(Arc::new(session))));
-    service()
-        .slots
-        .lock()
-        .unwrap()
-        .insert((site.to_owned(), 0), slot);
-}
 
 pub(super) async fn disconnect(site: &str, lane: usize) {
     let slot = service()
