@@ -23,7 +23,7 @@ use std::{
     time::Duration,
 };
 
-pub(super) fn eligible(path: &Path) -> bool {
+fn eligible(path: &Path) -> bool {
     if portable_devices::is_portable_path(path) {
         return portable_devices::can_rename_object(path);
     }

@@ -146,7 +146,6 @@ pub(super) enum ContextMenuIcon {
     Paste,
     Delete,
     Rename,
-    PowerRename,
     New,
     Properties,
     RunElevated,
@@ -218,7 +217,6 @@ pub(super) enum ContextMenuCommand {
     MountSelectedImage,
     DeleteSelected,
     RenameSelected,
-    PowerRename,
     PropertiesSelected,
     PropertiesForPath {
         path: PathBuf,
@@ -836,7 +834,6 @@ impl ExplorerView {
             ContextMenuCommand::RenameSelected => {
                 self.start_rename_selected(window, cx);
             }
-            ContextMenuCommand::PowerRename => self.open_power_rename(window, cx),
             ContextMenuCommand::PropertiesSelected => {
                 self.open_selected_properties(window, cx);
             }
@@ -2047,16 +2044,6 @@ fn entry_context_menu_items_with_custom_in_directory(
             label: "Rename".to_owned(),
             command: ContextMenuCommand::RenameSelected,
             enabled: can_rename,
-        });
-    }
-    if selected_count > 0 {
-        items.push(ContextMenuItem::Action {
-            id: "context-menu-power-rename".to_owned(),
-            icon: Some(ContextMenuIcon::PowerRename),
-            label: "Power Rename…".to_owned(),
-            command: ContextMenuCommand::PowerRename,
-            enabled: (selected_count > 1 || can_rename)
-                && targets.iter().all(|p| super::power_rename::eligible(p)),
         });
     }
     items.extend([
@@ -3760,13 +3747,6 @@ mod tests {
                     command: ContextMenuCommand::RenameSelected,
                     enabled: false,
                 },
-                ContextMenuItem::Action {
-                    id: "context-menu-power-rename".to_owned(),
-                    icon: Some(ContextMenuIcon::PowerRename),
-                    label: "Power Rename…".to_owned(),
-                    command: ContextMenuCommand::PowerRename,
-                    enabled: false,
-                },
                 ContextMenuItem::Separator,
                 ContextMenuItem::Action {
                     id: "context-menu-entry-properties".to_owned(),
@@ -4493,7 +4473,7 @@ mod tests {
     }
 
     #[test]
-    fn entry_menu_for_files_only_multi_selection_opens_files_and_offers_power_rename() {
+    fn entry_menu_for_files_only_multi_selection_opens_files() {
         let items = entry_context_menu_items(None, 2, 2, 0, false, false);
 
         assert_eq!(
@@ -4529,13 +4509,6 @@ mod tests {
                     command: ContextMenuCommand::DeleteSelected,
                     enabled: true,
                 },
-                ContextMenuItem::Action {
-                    id: "context-menu-power-rename".to_owned(),
-                    icon: Some(ContextMenuIcon::PowerRename),
-                    label: "Power Rename…".to_owned(),
-                    command: ContextMenuCommand::PowerRename,
-                    enabled: true,
-                },
                 ContextMenuItem::Separator,
                 ContextMenuItem::Action {
                     id: "context-menu-entry-properties".to_owned(),
@@ -4549,7 +4522,7 @@ mod tests {
     }
 
     #[test]
-    fn entry_menu_for_folders_only_multi_selection_opens_new_tabs_and_offers_power_rename() {
+    fn entry_menu_for_folders_only_multi_selection_opens_new_tabs() {
         let items = entry_context_menu_items(None, 2, 0, 2, false, false);
 
         assert_eq!(
@@ -4583,13 +4556,6 @@ mod tests {
                     icon: Some(ContextMenuIcon::Delete),
                     label: "Delete".to_owned(),
                     command: ContextMenuCommand::DeleteSelected,
-                    enabled: true,
-                },
-                ContextMenuItem::Action {
-                    id: "context-menu-power-rename".to_owned(),
-                    icon: Some(ContextMenuIcon::PowerRename),
-                    label: "Power Rename…".to_owned(),
-                    command: ContextMenuCommand::PowerRename,
                     enabled: true,
                 },
                 ContextMenuItem::Separator,

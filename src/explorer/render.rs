@@ -7239,10 +7239,6 @@ fn context_menu_icon_element(
             .w(px(CONTEXT_MENU_ICON_SIZE))
             .h(px(CONTEXT_MENU_ICON_SIZE))
             .into_any_element(),
-        ContextMenuIcon::PowerRename => gpui::img(POWER_RENAME_ICON.clone())
-            .w(px(CONTEXT_MENU_ICON_SIZE))
-            .h(px(CONTEXT_MENU_ICON_SIZE))
-            .into_any_element(),
         ContextMenuIcon::Rename => gpui::img(RENAME_ICON.clone())
             .w(px(CONTEXT_MENU_ICON_SIZE))
             .h(px(CONTEXT_MENU_ICON_SIZE))
@@ -7442,7 +7438,7 @@ fn utility_menu_row(
     label: &'static str,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
-    utility_menu_row_base(id, icon, label, true, on_click)
+    utility_menu_row_base(id, icon, label, true, on_click).into_any_element()
 }
 
 fn utility_menu_row_base(
@@ -7451,7 +7447,7 @@ fn utility_menu_row_base(
     label: &'static str,
     enabled: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> AnyElement {
+) -> gpui::Stateful<Div> {
     div()
         .id(id)
         .debug_selector(move || id.to_owned())
@@ -7463,6 +7459,8 @@ fn utility_menu_row_base(
         .px(px(8.0))
         .gap(px(8.0))
         .rounded(px(4.0))
+        // GPUI includes both edges, so the lower row owns the shared pixel.
+        .occlude()
         .cursor_default()
         .when(enabled, |row| {
             row.hover(|style| style.bg(rgb(0xe5f3ff)))
@@ -7479,7 +7477,6 @@ fn utility_menu_row_base(
                 .text_color(rgb(0x1f1f1f))
                 .child(label),
         )
-        .into_any_element()
 }
 
 fn utility_menu_image_icon(icon: Arc<Image>) -> AnyElement {
@@ -13313,6 +13310,43 @@ mod tests {
                 ),
             );
             assert_eq!(view.show_toolbar_connect(), visible, "{group:?}");
+        }
+    }
+
+    #[gpui::test]
+    fn utility_menu_shared_edge_hovers_only_one_row(cx: &mut gpui::TestAppContext) {
+        use gpui::prelude::*;
+        use std::{cell::Cell, rc::Rc};
+
+        #[derive(Default)]
+        struct Menu([Rc<Cell<bool>>; 2]);
+
+        impl Render for Menu {
+            fn render(&mut self, _: &mut gpui::Window, _: &mut Context<Self>) -> impl IntoElement {
+                super::utility_dropdown().children(["first", "second"].into_iter().enumerate().map(
+                    |(index, id)| {
+                        let hovered = self.0[index].clone();
+                        super::utility_menu_row_base(id, None, id, true, |_, _, _| {})
+                            .on_hover(move |over, _, _| hovered.set(*over))
+                    },
+                ))
+            }
+        }
+
+        let (menu, cx) = cx.add_window_view(|_, _| Menu::default());
+        let first = run_until_debug_bounds(cx, "first");
+        let second = cx.debug_bounds("second").unwrap();
+        assert_eq!(first.bottom(), second.top());
+        for (y, expected) in [
+            (first.bottom() - gpui::px(1.), [true, false]),
+            (second.top(), [false, true]),
+            (second.top() + gpui::px(1.), [false, true]),
+        ] {
+            cx.simulate_mouse_move(gpui::point(first.center().x, y), None, Modifiers::default());
+            cx.run_until_parked();
+            cx.read_entity(&menu, |menu, _| {
+                assert_eq!([menu.0[0].get(), menu.0[1].get()], expected);
+            });
         }
     }
 
