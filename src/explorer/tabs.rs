@@ -9227,6 +9227,7 @@ mod tests {
             ("utility-new", UtilityMenu::New),
             ("utility-sort", UtilityMenu::Sort),
             ("utility-view", UtilityMenu::View),
+            ("utility-more", UtilityMenu::More),
         ] {
             let button = cx.debug_bounds(selector).expect("toolbar button bounds");
             cx.simulate_click(button.center(), Modifiers::default());
@@ -9270,6 +9271,9 @@ mod tests {
             ("utility-sort", Some(UtilityMenu::Sort)),
             ("utility-view", Some(UtilityMenu::View)),
             ("utility-view", None),
+            ("utility-more", Some(UtilityMenu::More)),
+            ("utility-more", None),
+            ("utility-more", Some(UtilityMenu::More)),
             ("utility-new", Some(UtilityMenu::New)),
         ] {
             click_selector(cx, button);

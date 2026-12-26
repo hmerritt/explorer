@@ -11173,6 +11173,8 @@ mod tests {
                 })
             });
             cx.run_until_parked();
+            click_visual_selector(cx, "utility-more");
+            cx.run_until_parked();
             click_visual_selector(cx, "utility-properties");
             cx.run_until_parked();
             let dialogs: Vec<_> = cx
@@ -11193,6 +11195,7 @@ mod tests {
                 .unwrap();
             cx.run_until_parked();
             cx.read_entity(&view, |view, _| {
+                assert!(view.open_utility_menu.is_none());
                 assert_eq!(view.selected_paths(), selection)
             });
         }

@@ -79,9 +79,9 @@ use crate::explorer::{
     icons::{
         ARCHIVE_FILE_ICON, COPY_AS_PATH_ICON, COPY_ICON, CUT_ICON, DELETE_ICON, DETAILS_ICON,
         EJECT_ICON, EXTRACT_ICON, FAVORITE_PIN_REMOVE_ICON, FTP_CONNECT_ICON, GIT_BRANCH_ICON,
-        GIT_ICON, HAMBURGER_ICON, LARGE_ICONS_ICON, MOUNT_DISC_ICON, NEW_ITEM_ICON, NEW_TAB_ICON,
-        NavIcon, OPEN_WITH_ICON, PASTE_ICON, POWER_RENAME_ICON, PROPERTIES_ICON, RENAME_ICON,
-        RUN_ELEVATED_ICON, SETTINGS_ICON, SHORTCUT_ICON, SORT_CHEVRON_DOWN_ICON,
+        GIT_ICON, HAMBURGER_ICON, LARGE_ICONS_ICON, MORE_ICON, MOUNT_DISC_ICON, NEW_ITEM_ICON,
+        NEW_TAB_ICON, NavIcon, OPEN_WITH_ICON, PASTE_ICON, POWER_RENAME_ICON, PROPERTIES_ICON,
+        RENAME_ICON, RUN_ELEVATED_ICON, SETTINGS_ICON, SHORTCUT_ICON, SORT_CHEVRON_DOWN_ICON,
         SORT_CHEVRON_UP_ICON, SORT_ICON, directory_kind_icon, directory_kind_icon_sized,
         directory_shortcut_icon, directory_shortcut_icon_sized, drive_disc_icon_for_path,
         drive_disc_icon_sized_for_path, drive_icon, drive_windows_icon, drive_wsl_icon_for_path,
@@ -873,16 +873,17 @@ impl ExplorerView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let (id, icon, label) = match menu {
-            UtilityMenu::New => ("utility-new", NEW_ITEM_ICON.clone(), "New"),
-            UtilityMenu::Sort => ("utility-sort", SORT_ICON.clone(), "Sort"),
-            UtilityMenu::View => ("utility-view", DETAILS_ICON.clone(), "View"),
+            UtilityMenu::New => ("utility-new", NEW_ITEM_ICON.clone(), Some("New")),
+            UtilityMenu::Sort => ("utility-sort", SORT_ICON.clone(), Some("Sort")),
+            UtilityMenu::View => ("utility-view", DETAILS_ICON.clone(), Some("View")),
+            UtilityMenu::More => ("utility-more", MORE_ICON.clone(), None),
         };
-        utility_text_button(
+        utility_dropdown_button(
             id,
             Some(utility_menu_image_icon(icon)),
             label,
             self.open_utility_menu == Some(menu),
-            menu == UtilityMenu::New || !self.is_sidebar_group_view(),
+            matches!(menu, UtilityMenu::New | UtilityMenu::More) || !self.is_sidebar_group_view(),
             menu_bounds,
             cx.listener(move |this, _: &ClickEvent, _, cx| {
                 this.close_context_menu();
@@ -1014,7 +1015,7 @@ impl ExplorerView {
                     .child(utility_text_button_base(
                         "utility-details-pane",
                         Some(icon.into_any_element()),
-                        "Details",
+                        Some("Details"),
                         self.details_pane_enabled(cx),
                         false,
                         true,
@@ -1045,32 +1046,6 @@ impl ExplorerView {
         let can_mount = self.selected_mountable_image_path().is_some();
         let can_mutate_location = self.can_mutate_current_location();
         let can_paste = can_mutate_location && super::clipboard::clipboard_can_paste(cx);
-
-        #[cfg(target_os = "windows")]
-        let locksmith = cx
-            .try_global::<SettingsState>()
-            .is_none_or(|settings| settings.value.view.file_locksmith)
-            .then(|| {
-                utility_icon_button(
-                    "utility-file-locksmith",
-                    super::icons::FILE_LOCKSMITH_ICON.clone(),
-                    "File Locksmith",
-                    self.can_open_file_locksmith(),
-                    cx.listener(|this, _: &ClickEvent, window, cx| {
-                        this.close_context_menu();
-                        this.open_utility_menu = None;
-                        if this.commit_active_rename_before_interaction(window, cx)
-                            && this.can_open_file_locksmith()
-                        {
-                            super::file_locksmith::open(this.selected_paths(), window, cx);
-                        }
-                        cx.stop_propagation();
-                        cx.notify();
-                    }),
-                )
-            });
-        #[cfg(not(target_os = "windows"))]
-        let locksmith: Option<AnyElement> = None;
 
         div()
             .id("utility-bar-actions")
@@ -1114,7 +1089,7 @@ impl ExplorerView {
                 this.child(
                     utility_separator().debug_selector(|| "utility-new-connect-separator".into()),
                 )
-                .child(utility_text_button(
+                .child(utility_dropdown_button(
                     "utility-connect-sftp",
                     Some(
                         gpui::img(FTP_CONNECT_ICON.clone())
@@ -1122,7 +1097,7 @@ impl ExplorerView {
                             .h(px(UTILITY_TEXT_BUTTON_ICON_SIZE))
                             .into_any_element(),
                     ),
-                    "Connect",
+                    Some("Connect"),
                     false,
                     true,
                     None,
@@ -1137,10 +1112,10 @@ impl ExplorerView {
                     Some(SidebarGroupKind::Network | SidebarGroupKind::Drives)
                 ) || self.is_media_view(),
                 |this| {
-                    this.child(utility_text_button(
+                    this.child(utility_dropdown_button(
                         "utility-media-servers",
                         None,
-                        "Media servers",
+                        Some("Media servers"),
                         false,
                         true,
                         None,
@@ -1150,14 +1125,14 @@ impl ExplorerView {
             )
             .when(self.is_media_view(), |this| {
                 let saved = self.has_media_bookmark(&self.path);
-                this.child(utility_text_button(
+                this.child(utility_dropdown_button(
                     "utility-media-save",
                     None,
-                    if saved {
+                    Some(if saved {
                         "Edit location"
                     } else {
                         "Save to Network"
-                    },
+                    }),
                     false,
                     true,
                     None,
@@ -1227,20 +1202,6 @@ impl ExplorerView {
                     cx.notify();
                 }),
             ))
-            .children(locksmith)
-            .child(utility_icon_button(
-                "utility-power-rename",
-                POWER_RENAME_ICON.clone(),
-                "Power Rename",
-                self.can_power_rename(),
-                cx.listener(|this, _: &ClickEvent, window, cx| {
-                    this.close_context_menu();
-                    this.open_utility_menu = None;
-                    this.open_power_rename(window, cx);
-                    cx.stop_propagation();
-                    cx.notify();
-                }),
-            ))
             .child(utility_icon_button(
                 "utility-delete",
                 DELETE_ICON.clone(),
@@ -1260,7 +1221,7 @@ impl ExplorerView {
             .child(self.render_utility_menu_button(UtilityMenu::Sort, menu_bounds, cx))
             .child(self.render_utility_menu_button(UtilityMenu::View, menu_bounds, cx))
             .child(utility_separator())
-            .child(self.render_properties_utility_button(cx))
+            .child(self.render_utility_menu_button(UtilityMenu::More, menu_bounds, cx))
             .when(can_extract, |this| {
                 this.child(utility_separator()).child(utility_action_button(
                     "utility-extract",
@@ -1397,6 +1358,64 @@ impl ExplorerView {
         .into_any_element()
     }
 
+    fn render_more_menu(&self, cx: &mut Context<Self>) -> Div {
+        #[cfg(target_os = "windows")]
+        let locksmith = cx
+            .try_global::<SettingsState>()
+            .is_none_or(|settings| settings.value.view.file_locksmith)
+            .then(|| {
+                utility_menu_row_base(
+                    "utility-file-locksmith",
+                    Some(utility_menu_image_icon(
+                        super::icons::FILE_LOCKSMITH_ICON.clone(),
+                    )),
+                    "File Locksmith",
+                    self.can_open_file_locksmith(),
+                    cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.close_context_menu();
+                        this.open_utility_menu = None;
+                        if this.commit_active_rename_before_interaction(window, cx)
+                            && this.can_open_file_locksmith()
+                        {
+                            super::file_locksmith::open(this.selected_paths(), window, cx);
+                        }
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                )
+            });
+        #[cfg(not(target_os = "windows"))]
+        let locksmith: Option<AnyElement> = None;
+
+        utility_dropdown()
+            .child(utility_menu_row_base(
+                "utility-power-rename",
+                Some(utility_menu_image_icon(POWER_RENAME_ICON.clone())),
+                "Power Rename",
+                self.can_power_rename(),
+                cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.close_context_menu();
+                    this.open_utility_menu = None;
+                    this.open_power_rename(window, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            ))
+            .children(locksmith)
+            .child(utility_menu_row_base(
+                "utility-properties",
+                Some(utility_menu_image_icon(PROPERTIES_ICON.clone())),
+                "Properties",
+                self.can_open_properties(),
+                cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.open_utility_menu = None;
+                    this.handle_open_properties(&super::OpenProperties, window, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            ))
+    }
+
     fn render_sort_menu(&self, cx: &mut Context<Self>) -> Div {
         let active_column = self.header_file_sort().map(|sort| sort.column);
         let active_direction = self.active_sort_direction();
@@ -1522,6 +1541,7 @@ impl ExplorerView {
                     }),
                 )),
             UtilityMenu::Sort => self.render_sort_menu(cx),
+            UtilityMenu::More => self.render_more_menu(cx),
             UtilityMenu::View => utility_dropdown()
                 .child(utility_menu_row(
                     "utility-large-icons",
@@ -6579,21 +6599,30 @@ fn bin_action_button(
     div()
         .flex_shrink_0()
         .child(utility_text_button_base(
-            id, None, label, false, false, enabled, on_click,
+            id,
+            None,
+            Some(label),
+            false,
+            false,
+            enabled,
+            on_click,
         ))
         .into_any_element()
 }
 
-fn utility_text_button(
+fn utility_dropdown_button(
     id: &'static str,
     left_icon: Option<AnyElement>,
-    label: &'static str,
+    label: Option<&'static str>,
     is_open: bool,
     enabled: bool,
     menu_bounds: Option<&Rc<UtilityMenuBounds>>,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     utility_text_button_base(id, left_icon, label, is_open, true, enabled, on_click)
+        .when(label.is_none(), |button| {
+            button.tooltip(explorer_tooltip("See more"))
+        })
         .when_some(
             menu_bounds.filter(|_| is_open && enabled),
             |button, bounds| {
@@ -6622,13 +6651,14 @@ fn utility_action_button(
     label: &'static str,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
-    utility_text_button_base(id, left_icon, label, false, false, true, on_click).into_any_element()
+    utility_text_button_base(id, left_icon, Some(label), false, false, true, on_click)
+        .into_any_element()
 }
 
 fn utility_text_button_base(
     id: &'static str,
     left_icon: Option<AnyElement>,
-    label: &'static str,
+    label: Option<&'static str>,
     is_open: bool,
     show_chevron: bool,
     enabled: bool,
@@ -6659,13 +6689,15 @@ fn utility_text_button_base(
         })
         .when(!enabled, |this| this.opacity(0.4))
         .when_some(left_icon, |this, icon| this.child(icon))
-        .child(
-            div()
-                .text_size(px(12.0))
-                .text_color(rgb(0x1f1f1f))
-                .child(label),
-        )
-        .when(show_chevron, |this| {
+        .when_some(label, |this, label| {
+            this.child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(rgb(0x1f1f1f))
+                    .child(label),
+            )
+        })
+        .when(show_chevron && label.is_some(), |this| {
             this.child(
                 div()
                     .font(nav_icon_font())
@@ -13284,16 +13316,65 @@ mod tests {
         }
     }
 
+    #[gpui::test]
+    fn more_menu_replaces_toolbar_buttons_and_preserves_command_order(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (_temp, view, cx) = test_view_entity(cx, &["a.txt"]);
+        run_until_debug_bounds(cx, "utility-more");
+        for id in [
+            "utility-power-rename",
+            "utility-file-locksmith",
+            "utility-properties",
+        ] {
+            assert!(cx.debug_bounds(id).is_none(), "{id}");
+        }
+        click_toolbar_item(cx, "utility-more");
+        let rename = cx.debug_bounds("utility-power-rename").unwrap();
+        let properties = cx.debug_bounds("utility-properties").unwrap();
+        let lock = cx.debug_bounds("utility-file-locksmith");
+        assert_eq!(lock.is_some(), cfg!(target_os = "windows"));
+        if let Some(lock) = lock {
+            assert_eq!(rename.bottom(), lock.top());
+            assert_eq!(lock.bottom(), properties.top());
+            click_toolbar_item(cx, "utility-file-locksmith");
+        } else {
+            assert_eq!(rename.bottom(), properties.top());
+        }
+        click_toolbar_item(cx, "utility-power-rename");
+        cx.read_entity(&view, |view, _| {
+            assert_eq!(view.open_utility_menu, Some(super::UtilityMenu::More));
+            assert!(view.can_open_properties());
+        });
+    }
+
+    #[gpui::test]
+    fn more_menu_keeps_properties_available_for_pinned_folders(cx: &mut gpui::TestAppContext) {
+        let (temp, view, cx) = test_view_entity(cx, &[]);
+        cx.update_entity(&view, |view, cx| {
+            view.sidebar_sections.user_directories = vec![SidebarItem {
+                label: "Pinned folder".into(),
+                path: temp.path().to_owned(),
+                kind: SidebarItemKind::CustomDirectory,
+                configured_index: None,
+            }];
+            view.navigate_to_sidebar_group(SidebarGroupKind::Pinned, cx);
+            view.select_all_entries();
+            cx.notify();
+        });
+        click_toolbar_item(cx, "utility-more");
+        click_toolbar_item(cx, "utility-properties");
+        cx.read_entity(&view, |view, _| {
+            assert!(view.open_utility_menu.is_none());
+            assert_eq!(view.selected_paths(), [temp.path().to_owned()]);
+        });
+        assert_eq!(cx.windows().len(), 2);
+    }
+
     #[cfg(target_os = "windows")]
     #[gpui::test]
     fn file_locksmith_follows_settings_and_local_selection(cx: &mut gpui::TestAppContext) {
         let (_temp, view, cx) = test_view_entity(cx, &["a.txt", "b.txt"]);
-        let lock = run_until_debug_bounds(cx, "utility-file-locksmith");
-        let rename = cx.debug_bounds("utility-rename").unwrap();
-        let power_rename = cx.debug_bounds("utility-power-rename").unwrap();
-        let delete = cx.debug_bounds("utility-delete").unwrap();
-        assert!(rename.right() < lock.left() && lock.right() < power_rename.left());
-        assert!(power_rename.right() < delete.left());
         cx.update(|_, app| {
             app.global_mut::<SettingsState>().value.view.file_locksmith = false;
             view.update(app, |view, cx| {
@@ -13305,10 +13386,11 @@ mod tests {
                 cx.notify();
             });
         });
-        cx.run_until_parked();
+        click_toolbar_item(cx, "utility-more");
+        assert!(cx.debug_bounds("utility-file-locksmith").is_none());
         assert_eq!(
-            cx.debug_bounds("utility-power-rename").unwrap().left(),
-            lock.left()
+            cx.debug_bounds("utility-power-rename").unwrap().bottom(),
+            cx.debug_bounds("utility-properties").unwrap().top()
         );
     }
 
@@ -13324,16 +13406,18 @@ mod tests {
     }
 
     #[gpui::test]
-    fn narrow_toolbar_scrolls_to_properties_and_keeps_sort_aligned(cx: &mut gpui::TestAppContext) {
+    fn narrow_toolbar_scrolls_to_more_and_keeps_menus_aligned(cx: &mut gpui::TestAppContext) {
         let (_temp, _, cx) = test_view_entity(cx, &[]);
         let width = gpui::px(400.0);
         cx.simulate_resize(gpui::size(width, gpui::px(600.0)));
         scroll_toolbar_right(cx, width);
-        assert!(cx.debug_bounds("utility-properties").unwrap().right() <= width);
-        click_toolbar_item(cx, "utility-sort");
-        let sort = cx.debug_bounds("utility-sort").unwrap();
-        let popup = cx.debug_bounds("utility-menu").unwrap();
-        assert_eq!(popup.left(), sort.left().min(width - popup.size.width));
+        for id in ["utility-sort", "utility-more"] {
+            let button = cx.debug_bounds(id).unwrap();
+            assert!(button.right() <= width);
+            click_toolbar_item(cx, id);
+            let popup = cx.debug_bounds("utility-menu").unwrap();
+            assert_eq!(popup.left(), button.left().min(width - popup.size.width));
+        }
     }
 
     #[gpui::test]
@@ -13387,20 +13471,16 @@ mod tests {
 
                 let sort = cx.debug_bounds("utility-sort").expect("Sort bounds");
                 let view_button = cx.debug_bounds("utility-view").expect("View bounds");
-                let properties = cx
-                    .debug_bounds("utility-properties")
-                    .expect("Properties bounds");
+                let more = cx.debug_bounds("utility-more").expect("More bounds");
                 let gap = gpui::px(super::UTILITY_BAR_ITEM_GAP);
                 assert_eq!(view_button.left() - sort.right(), gap);
-                assert_eq!(
-                    properties.left() - view_button.right(),
-                    gap * 2.0 + gpui::px(1.0)
-                );
+                assert_eq!(more.left() - view_button.right(), gap * 2.0 + gpui::px(1.0));
                 let details = cx.debug_bounds("utility-details-pane").unwrap();
                 for (selector, menu_row) in [
                     ("utility-new", "utility-new-connect"),
                     ("utility-sort", "utility-sort-name"),
                     ("utility-view", "utility-large-icons"),
+                    ("utility-more", "utility-power-rename"),
                 ] {
                     // The pinned Details button reduces the space for scrolling commands.
                     let mut button = cx.debug_bounds(selector).unwrap();

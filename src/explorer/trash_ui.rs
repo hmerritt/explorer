@@ -1319,6 +1319,7 @@ mod tests {
                 assert!(pair[0].right() < pair[1].left());
             }
             for removed in [
+                "utility-more",
                 "utility-connect-sftp",
                 "utility-bin-restore-all",
                 "utility-bin-properties",

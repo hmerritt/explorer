@@ -513,7 +513,9 @@ mod tests {
             cx.notify();
         });
         host.run_until_parked();
+        click(host, "utility-more");
         click(host, "utility-power-rename");
+        host.read_entity(&owner, |view, _| assert!(view.open_utility_menu.is_none()));
         let dialog = host
             .windows()
             .into_iter()

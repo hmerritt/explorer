@@ -187,6 +187,7 @@ svg_icon!(
 );
 svg_icon!(FTP_CONNECT_ICON, "utility", "ftp_connect.svg");
 svg_icon!(HAMBURGER_ICON, "utility", "hamburger.svg");
+svg_icon!(MORE_ICON, "utility", "more.svg");
 svg_icon!(GIT_BRANCH_ICON, "git", "git_branch.svg");
 svg_icon!(GIT_ICON, "git", "git.svg");
 svg_icon!(LARGE_ICONS_ICON, "utility", "large_icons.svg");

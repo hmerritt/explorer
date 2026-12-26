@@ -553,6 +553,7 @@ pub(super) enum UtilityMenu {
     New,
     Sort,
     View,
+    More,
 }
 
 impl ExplorerView {
