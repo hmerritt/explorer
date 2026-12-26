@@ -273,6 +273,7 @@ pub(crate) struct ImageViewer {
     vertical_scrollbar_drag: Option<ScrollbarDrag>,
     horizontal_scrollbar_hovered: bool,
     horizontal_scrollbar_drag: Option<HorizontalScrollbarDrag>,
+    pub(crate) in_details_pane: bool,
     wheel_zoom_delta: f32,
     last_surface_size: Option<gpui::Size<Pixels>>,
     animated_gif_asset_evictions: BTreeSet<String>,
@@ -525,6 +526,7 @@ impl ImageViewer {
             vertical_scrollbar_drag: None,
             horizontal_scrollbar_hovered: false,
             horizontal_scrollbar_drag: None,
+            in_details_pane: false,
             wheel_zoom_delta: 0.0,
             last_surface_size: None,
             animated_gif_asset_evictions: BTreeSet::new(),
@@ -1958,6 +1960,14 @@ impl ImageViewer {
     ) -> AnyElement {
         let labels = image_status_labels(&self.state, self.file_size_bytes, target);
         let buttons_enabled = matches!(self.state, ImageViewerState::Ready(_));
+        let (zoom_width, fit_width) = if self.in_details_pane {
+            (36., 60.)
+        } else {
+            (
+                IMAGE_STATUS_ZOOM_BUTTON_WIDTH,
+                IMAGE_STATUS_FIT_BUTTON_WIDTH,
+            )
+        };
 
         div()
             .id("image-viewer-status-bar")
@@ -1973,47 +1983,51 @@ impl ImageViewer {
             .px(px(STATUS_BAR_HORIZONTAL_PADDING))
             .text_size(px(STATUS_BAR_TEXT_SIZE))
             .text_color(rgb(STATUS_BAR_TEXT_COLOR))
-            .child(
-                div()
-                    .id("image-viewer-status-metadata")
-                    .debug_selector(|| "image-viewer-status-metadata".to_owned())
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .min_w(px(0.0))
-                    .flex_shrink()
-                    .overflow_hidden()
-                    .child(image_status_item(
-                        "image-viewer-status-resolution",
-                        labels.resolution,
-                        STATUS_TOOLTIP_RESOLUTION,
-                    ))
-                    .child(image_status_separator())
-                    .child(image_status_item(
-                        "image-viewer-status-rendered-resolution",
-                        labels.rendered_resolution,
-                        STATUS_TOOLTIP_RENDERED_RESOLUTION,
-                    ))
-                    .child(image_status_separator())
-                    .child(image_status_item(
-                        "image-viewer-status-scaling",
-                        labels.scaling,
-                        STATUS_TOOLTIP_SCALING,
-                    ))
-                    .child(image_status_separator())
-                    .child(image_status_item(
-                        "image-viewer-status-size",
-                        labels.file_size,
-                        STATUS_TOOLTIP_SIZE,
-                    ))
-                    .child(image_status_slash())
-                    .child(image_status_item(
-                        "image-viewer-status-decompressed-size",
-                        labels.decompressed_size,
-                        STATUS_TOOLTIP_DECOMPRESSED_SIZE,
-                    )),
-            )
-            .child(div().min_w(px(8.0)).flex_1())
+            .when(self.in_details_pane, |bar| bar.px(px(0.)).justify_center()
+                .tooltip(explorer_tooltip(format!("{STATUS_TOOLTIP_RENDERED_RESOLUTION} {} ({})\n{STATUS_TOOLTIP_DECOMPRESSED_SIZE} {}",labels.rendered_resolution,labels.scaling,labels.decompressed_size))))
+            .when(!self.in_details_pane, |bar| {
+                bar.child(
+                    div()
+                        .id("image-viewer-status-metadata")
+                        .debug_selector(|| "image-viewer-status-metadata".to_owned())
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .min_w(px(0.0))
+                        .flex_shrink()
+                        .overflow_hidden()
+                        .child(image_status_item(
+                            "image-viewer-status-resolution",
+                            labels.resolution,
+                            STATUS_TOOLTIP_RESOLUTION,
+                        ))
+                        .child(image_status_separator())
+                        .child(image_status_item(
+                            "image-viewer-status-rendered-resolution",
+                            labels.rendered_resolution,
+                            STATUS_TOOLTIP_RENDERED_RESOLUTION,
+                        ))
+                        .child(image_status_separator())
+                        .child(image_status_item(
+                            "image-viewer-status-scaling",
+                            labels.scaling,
+                            STATUS_TOOLTIP_SCALING,
+                        ))
+                        .child(image_status_separator())
+                        .child(image_status_item(
+                            "image-viewer-status-size",
+                            labels.file_size,
+                            STATUS_TOOLTIP_SIZE,
+                        ))
+                        .child(image_status_slash())
+                        .child(image_status_item(
+                            "image-viewer-status-decompressed-size",
+                            labels.decompressed_size,
+                            STATUS_TOOLTIP_DECOMPRESSED_SIZE,
+                        )),
+                )
+                .child(div().min_w(px(8.0)).flex_1())
+            })
             .child(
                 div()
                     .id("image-viewer-status-zoom-buttons")
@@ -2026,7 +2040,7 @@ impl ImageViewer {
                     .child(image_status_button(
                         "image-viewer-status-zoom-100",
                         "100%",
-                        IMAGE_STATUS_ZOOM_BUTTON_WIDTH,
+                        zoom_width,
                         STATUS_TOOLTIP_ZOOM_100,
                         buttons_enabled,
                         cx.listener(Self::handle_zoom_100_click),
@@ -2034,7 +2048,7 @@ impl ImageViewer {
                     .child(image_status_button(
                         "image-viewer-status-fit",
                         "Fit",
-                        IMAGE_STATUS_ZOOM_BUTTON_WIDTH,
+                        zoom_width,
                         STATUS_TOOLTIP_FIT,
                         buttons_enabled,
                         cx.listener(Self::handle_fit_click),
@@ -2042,7 +2056,7 @@ impl ImageViewer {
                     .child(image_status_button(
                         "image-viewer-status-fit-width",
                         "Fit Width",
-                        IMAGE_STATUS_FIT_BUTTON_WIDTH,
+                        fit_width,
                         STATUS_TOOLTIP_FIT_WIDTH,
                         buttons_enabled,
                         cx.listener(Self::handle_fit_width_click),
@@ -2050,7 +2064,7 @@ impl ImageViewer {
                     .child(image_status_button(
                         "image-viewer-status-fit-height",
                         "Fit Height",
-                        IMAGE_STATUS_FIT_BUTTON_WIDTH,
+                        fit_width,
                         STATUS_TOOLTIP_FIT_HEIGHT,
                         buttons_enabled,
                         cx.listener(Self::handle_fit_height_click),
@@ -2061,6 +2075,7 @@ impl ImageViewer {
 
     fn render_body_hit_layer(&self, can_pan: bool, cx: &mut Context<Self>) -> AnyElement {
         let entity = cx.entity();
+        let inline = self.in_details_pane;
         let cursor = if self.pan_drag.is_some() {
             CursorStyle::ClosedHand
         } else if can_pan {
@@ -2072,10 +2087,11 @@ impl ImageViewer {
         canvas(
             |_, _, _| (),
             move |bounds, _, window, _| {
+                let visible = bounds.intersect(&window.content_mask().bounds);
                 window.on_mouse_event({
                     let entity = entity.clone();
                     move |event: &MouseDownEvent, _, window, cx| {
-                        if !bounds.contains(&event.position) {
+                        if !visible.contains(&event.position) {
                             return;
                         }
 
@@ -2135,6 +2151,9 @@ impl ImageViewer {
                     }
                 });
 
+                if inline {
+                    return;
+                }
                 window.on_mouse_event(move |event: &ScrollWheelEvent, _, window, cx| {
                     if !bounds.contains(&event.position) {
                         return;
@@ -2745,8 +2764,10 @@ impl Render for ImageViewer {
         div()
             .key_context("ImageViewer")
             .track_focus(&self.focus_handle)
-            .on_action(cx.listener(Self::handle_open_previous))
-            .on_action(cx.listener(Self::handle_open_next))
+            .when(!self.in_details_pane, |view| {
+                view.on_action(cx.listener(Self::handle_open_previous))
+                    .on_action(cx.listener(Self::handle_open_next))
+            })
             .on_action(cx.listener(Self::handle_zoom_in))
             .on_action(cx.listener(Self::handle_zoom_out))
             .on_action(cx.listener(Self::handle_toggle_actual_size))
@@ -3579,6 +3600,7 @@ mod tests {
             vertical_scrollbar_drag: None,
             horizontal_scrollbar_hovered: true,
             horizontal_scrollbar_drag: None,
+            in_details_pane: false,
             wheel_zoom_delta: 60.0,
             last_surface_size: None,
             animated_gif_asset_evictions: BTreeSet::new(),
@@ -3622,6 +3644,7 @@ mod tests {
             vertical_scrollbar_drag: None,
             horizontal_scrollbar_hovered: false,
             horizontal_scrollbar_drag: None,
+            in_details_pane: false,
             wheel_zoom_delta: 0.0,
             last_surface_size: None,
             animated_gif_asset_evictions: BTreeSet::new(),
@@ -3935,6 +3958,7 @@ mod tests {
                 vertical_scrollbar_drag: None,
                 horizontal_scrollbar_hovered: false,
                 horizontal_scrollbar_drag: None,
+                in_details_pane: false,
                 wheel_zoom_delta: 0.0,
                 last_surface_size: None,
                 animated_gif_asset_evictions: BTreeSet::new(),
@@ -4288,6 +4312,7 @@ mod tests {
             vertical_scrollbar_drag: None,
             horizontal_scrollbar_hovered: false,
             horizontal_scrollbar_drag: None,
+            in_details_pane: false,
             wheel_zoom_delta: 0.0,
             last_surface_size: None,
             animated_gif_asset_evictions: BTreeSet::new(),

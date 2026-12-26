@@ -1205,6 +1205,11 @@ fn key_bindings_for_profile(profile: KeyBindingProfile) -> Vec<KeyBinding> {
         KeyBinding::new("right", OpenSelected, None),
         KeyBinding::new("enter", EnterSelected, None),
         KeyBinding::new("f5", Refresh, None),
+        KeyBinding::new(
+            "alt-shift-p",
+            crate::explorer::ToggleDetailsPane,
+            Some("Explorer || ExplorerTabs"),
+        ),
         KeyBinding::new("escape", CancelDrag, None),
         KeyBinding::new("escape", DialogCancel, Some("ExplorerDialog")),
         KeyBinding::new("enter", DialogConfirm, Some("ExplorerDialog")),

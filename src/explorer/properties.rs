@@ -1,3 +1,8 @@
+mod pane;
+#[cfg(target_os = "linux")]
+pub(crate) use pane::may_close_window;
+pub(super) use pane::{DetailsGuard, DetailsPane, has_pending_edits};
+
 use super::size_scan::{
     self, Summary as PropertyTreeSummary, is_link as metadata_is_directory_link,
 };
@@ -681,6 +686,7 @@ fn property_image_preview_copy_payload(preview: &PropertyImagePreview) -> Proper
 }
 
 pub(super) struct PropertiesDialog {
+    inline: Option<pane::InlineProperties>,
     native_icon_leases: RefCell<HashMap<gpui::ImageId, Arc<RenderImage>>>,
     target: PropertyTarget,
     explorer: WeakEntity<ExplorerView>,
@@ -841,6 +847,7 @@ impl PropertiesDialog {
     ) -> Self {
         let font = crate::settings::current_app_font(cx);
         let mut dialog = Self {
+            inline: None,
             target,
             explorer,
             date_format,
@@ -912,14 +919,18 @@ impl PropertiesDialog {
 
     fn start_snapshot_task(&mut self, cx: &mut Context<Self>) {
         self.cancel_tree_summary_task();
-        self.snapshot_state = PropertySnapshotState::Loading;
-        self.reset_details_state();
-        self.reset_checksum_state();
-        self.reset_code_state();
-        self.reset_image_state();
-        self.reset_cover_state();
-        self.reset_spectrum_state();
-        self.reset_frames_state();
+        // Keep the inline column mounted while the same item refreshes.
+        // Retargeting a pane always creates a fresh editor.
+        if self.inline.is_none() {
+            self.snapshot_state = PropertySnapshotState::Loading;
+            self.reset_details_state();
+            self.reset_checksum_state();
+            self.reset_code_state();
+            self.reset_image_state();
+            self.reset_cover_state();
+            self.reset_spectrum_state();
+            self.reset_frames_state();
+        }
         let target = self.target.clone();
         let date_format = self.date_format.clone();
         let task = cx.spawn(async move |this, cx| {
@@ -971,7 +982,9 @@ impl PropertiesDialog {
         self.clear_details_render_cache();
         self.details_task = None;
         self.details_scrollbar_drag = None;
-        self.set_details_scroll_top(0.0);
+        if self.inline.is_none() {
+            self.set_details_scroll_top(0.0);
+        }
     }
 
     fn reset_checksum_state(&mut self) {
@@ -1050,7 +1063,32 @@ impl PropertiesDialog {
     fn set_ready_snapshot(&mut self, snapshot: PropertySnapshot, cx: &mut Context<Self>) {
         self.cancel_tree_summary_task();
         self.snapshot_generation = self.snapshot_generation.wrapping_add(1);
-        self.draft = EditablePropertyDraft::from_snapshot(&snapshot);
+        if self.inline.is_some()
+            && self.has_changes()
+            && snapshot.item_kind == PropertyItemKind::Missing
+        {
+            self.apply_error = Some("This item is no longer available.".into());
+            return;
+        }
+        if self.inline.is_none() || !self.has_changes() {
+            self.draft = EditablePropertyDraft::from_snapshot(&snapshot);
+        }
+        if self.inline.is_some()
+            && self.ready_snapshot().is_some_and(|current| {
+                current.item_kind == snapshot.item_kind
+                    && current.modified == snapshot.modified
+                    && current.size == snapshot.size
+                    && current.repo_root == snapshot.repo_root
+            })
+        {
+            self.snapshot_state = PropertySnapshotState::Ready(snapshot);
+            self.clear_details_render_cache();
+            self.schedule_inline_tree_summary(cx);
+            return;
+        }
+        if let Some(inline) = &mut self.inline {
+            inline.visible_sections.clear();
+        }
         self.snapshot_state = PropertySnapshotState::Ready(snapshot);
         self.reset_details_state();
         self.reset_checksum_state();
@@ -1072,7 +1110,11 @@ impl PropertiesDialog {
             PropertyTab::Frames => self.start_frames_task(cx),
             PropertyTab::General | PropertyTab::Image => {}
         }
-        self.start_tree_summary_task(cx);
+        if self.inline.is_some() {
+            self.schedule_inline_tree_summary(cx);
+        } else {
+            self.start_tree_summary_task(cx);
+        }
     }
 
     fn start_tree_summary_task(&mut self, cx: &mut Context<Self>) {
@@ -1423,16 +1465,20 @@ impl PropertiesDialog {
             let path = path.to_path_buf();
             let viewer =
                 new_embedded_image_viewer(path.clone(), self.focus_handle.clone(), true, cx);
-            cx.subscribe_in(
-                &viewer,
-                window,
-                |dialog, _, event, window, cx| match event {
-                    ImageViewerEvent::OpenPath(path) => {
-                        dialog.retarget_to_image_path(path.clone(), window, cx);
-                    }
-                },
-            )
-            .detach();
+            if self.inline.is_some() {
+                viewer.update(cx, |viewer, _| viewer.in_details_pane = true);
+            } else {
+                cx.subscribe_in(
+                    &viewer,
+                    window,
+                    |dialog, _, event, window, cx| match event {
+                        ImageViewerEvent::OpenPath(path) => {
+                            dialog.retarget_to_image_path(path.clone(), window, cx);
+                        }
+                    },
+                )
+                .detach();
+            }
             self.image_viewer = Some(viewer);
             self.image_viewer_path = Some(path);
         }
@@ -2202,6 +2248,9 @@ impl PropertiesDialog {
         let PropertySnapshotState::Ready(snapshot) = &self.snapshot_state else {
             return;
         };
+        if self.apply_task.is_some() {
+            return;
+        }
         let plan = property_apply_plan(snapshot, &self.draft);
         if property_apply_plan_is_empty(&plan) {
             return;
@@ -2230,6 +2279,19 @@ impl PropertiesDialog {
                 } else {
                     dialog.apply_error = Some(outcome.errors.join("\n"));
                 }
+                if let Some(inline) = &mut dialog.inline {
+                    let next = inline.after_apply.take();
+                    if !outcome.errors.is_empty() {
+                        cx.notify();
+                        return;
+                    }
+                    dialog.revert_inline(cx);
+                    if let (Some(next), Some(handle)) = (next, window_handle) {
+                        cx.defer(move |cx| {
+                            let _ = handle.update(cx, |_, window, cx| next(window, cx));
+                        });
+                    }
+                }
                 if let Some(snapshot) = snapshot {
                     dialog.set_ready_snapshot(snapshot, cx);
                 }
@@ -2247,6 +2309,7 @@ impl PropertiesDialog {
             });
         });
         self.apply_task = Some(task);
+        cx.notify();
     }
 
     #[cfg(target_os = "windows")]
@@ -2630,18 +2693,27 @@ impl PropertiesDialog {
     }
 
     fn toggle_readonly(&mut self, cx: &mut Context<Self>) {
+        if self.apply_task.is_some() {
+            return;
+        }
         let current = self.draft.readonly.unwrap_or(false);
         self.draft.readonly = Some(!current);
         cx.notify();
     }
 
     fn toggle_hidden(&mut self, cx: &mut Context<Self>) {
+        if self.apply_task.is_some() {
+            return;
+        }
         let current = self.draft.hidden.unwrap_or(false);
         self.draft.hidden = Some(!current);
         cx.notify();
     }
 
     fn toggle_run_as_admin(&mut self, cx: &mut Context<Self>) {
+        if self.apply_task.is_some() {
+            return;
+        }
         let current = self.draft.run_as_admin.unwrap_or(false);
         self.draft.run_as_admin = Some(!current);
         cx.notify();
@@ -2651,6 +2723,9 @@ impl PropertiesDialog {
 impl Render for PropertiesDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.native_icon_leases.borrow_mut().clear();
+        if self.inline.is_some() {
+            return self.render_inline(window, cx);
+        }
         div()
             .font(self.font.clone())
             .key_context("ExplorerDialog PropertiesDialog")
@@ -2681,6 +2756,7 @@ impl Render for PropertiesDialog {
                 self.render_image_copy_context_menu_overlay(window, cx),
                 |this, menu| this.child(menu),
             )
+            .into_any_element()
     }
 }
 
@@ -2943,14 +3019,27 @@ impl PropertiesDialog {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let menu = self.image_copy_context_menu.as_ref()?;
-        let window_size = (
-            f32::from(window.bounds().size.width),
-            f32::from(window.bounds().size.height),
-        );
+        let (origin, window_size) = if let Some(pane) = &self.inline {
+            (
+                menu.origin - pane.bounds.origin,
+                (
+                    pane.bounds.size.width.into(),
+                    pane.bounds.size.height.into(),
+                ),
+            )
+        } else {
+            (
+                menu.origin,
+                (
+                    window.bounds().size.width.into(),
+                    window.bounds().size.height.into(),
+                ),
+            )
+        };
         let menu_width = PROPERTIES_IMAGE_CONTEXT_MENU_WIDTH;
         let menu_height = property_image_context_menu_height();
         let (left, top) = clamped_context_menu_origin(
-            (f32::from(menu.origin.x), f32::from(menu.origin.y)),
+            (f32::from(origin.x), f32::from(origin.y)),
             (menu_width, menu_height),
             window_size,
         );
@@ -3097,6 +3186,22 @@ impl PropertiesDialog {
         fit: &DialogHeight,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let body = self.general_body(snapshot, window, cx);
+        div()
+            .id("properties-general-body")
+            .flex_1()
+            .min_h(px(0.0))
+            .overflow_y_scroll()
+            .child(fit.measure_body(body, px(property_dialog_chrome_height())))
+            .into_any_element()
+    }
+
+    fn general_body(
+        &self,
+        snapshot: &PropertySnapshot,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let type_label = type_of_file_label(snapshot);
         let location = location_label(snapshot);
         let created = mixed_time_label(&snapshot.created, &self.date_format);
@@ -3110,9 +3215,15 @@ impl PropertiesDialog {
             .flex()
             .flex_col()
             .min_w(px(0.0))
-            .p(px(PROPERTIES_PANEL_PADDING))
+            .when(self.inline.is_none(), |body| {
+                body.p(px(PROPERTIES_PANEL_PADDING))
+            })
             .child(self.render_title_row(snapshot, cx))
-            .child(separator());
+            .child(if self.inline.is_some() {
+                pane::heading("General").into_any_element()
+            } else {
+                separator()
+            });
 
         if let Some(type_label) = non_empty_property_value(type_label) {
             body = body.child(property_row(
@@ -3139,7 +3250,12 @@ impl PropertiesDialog {
             .child(property_row(
                 PROPERTIES_ROW_SIZE_ID,
                 "Size:",
-                property_size_value_label(&snapshot.size),
+                self.inline
+                    .as_ref()
+                    .and_then(|pane| pane.cached_size)
+                    .filter(|_| snapshot.size.is_loading())
+                    .map(property_size_label)
+                    .unwrap_or_else(|| property_size_value_label(&snapshot.size)),
                 cx,
             ))
             .child(property_row(
@@ -3193,17 +3309,13 @@ impl PropertiesDialog {
         if let Some(error) = self.default_app_error.as_ref() {
             body = body.child(error_message(error));
         }
-        if let Some(error) = self.apply_error.as_ref() {
+        if self.inline.is_none()
+            && let Some(error) = self.apply_error.as_ref()
+        {
             body = body.child(error_message(error));
         }
 
-        div()
-            .id("properties-general-body")
-            .flex_1()
-            .min_h(px(0.0))
-            .overflow_y_scroll()
-            .child(fit.measure_body(body, px(property_dialog_chrome_height())))
-            .into_any_element()
+        body
     }
 
     fn render_title_row(&self, snapshot: &PropertySnapshot, cx: &mut Context<Self>) -> AnyElement {
@@ -3213,6 +3325,29 @@ impl PropertiesDialog {
             snapshot.title.clone()
         };
 
+        if self.inline.is_some() {
+            return div()
+                .id("details-title")
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .min_h(px(42.))
+                .child(self.render_item_icon(snapshot, cx))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .truncate()
+                        .text_size(px(15.))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .child(title_text.clone()),
+                )
+                .tooltip(explorer_tooltip(title_text.clone()))
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    copy_property_to_clipboard("Name", &title_text, cx)
+                }))
+                .into_any_element();
+        }
         div()
             .flex()
             .flex_row()
@@ -3397,16 +3532,21 @@ impl PropertiesDialog {
                     cx.stop_propagation();
                 }),
             ))
-            .child(attribute_inline(
-                "Hidden",
-                self.draft
-                    .hidden
-                    .or(mixed_bool_value(&snapshot.attributes.hidden)),
-                cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.toggle_hidden(cx);
-                    cx.stop_propagation();
-                }),
-            ))
+            .when(
+                self.inline.is_none() || cfg!(target_os = "windows"),
+                |row| {
+                    row.child(attribute_inline(
+                        "Hidden",
+                        self.draft
+                            .hidden
+                            .or(mixed_bool_value(&snapshot.attributes.hidden)),
+                        cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.toggle_hidden(cx);
+                            cx.stop_propagation();
+                        }),
+                    ))
+                },
+            )
             .into_any_element()
     }
 
@@ -3432,6 +3572,7 @@ impl PropertiesDialog {
                         detail_row_index,
                         &detail.name,
                         &detail.value,
+                        154.,
                         cx,
                     ));
                     detail_row_index += 1;
@@ -3441,6 +3582,7 @@ impl PropertiesDialog {
                         &checksum_state,
                         &mut detail_children,
                         &mut detail_row_index,
+                        154.,
                         cx,
                     );
                 }
@@ -3578,12 +3720,45 @@ impl PropertiesDialog {
             self.code_state,
             PropertyCodeState::NotStarted | PropertyCodeState::Loading
         );
+        let body = self.code_body(cx);
+        let progress = LinearProgressStyle::explorer_copy_green();
+        let chrome =
+            property_dialog_chrome_height() + if loading_code { progress.height } else { 0.0 };
+        let body = div()
+            .id("properties-code-body")
+            .flex_1()
+            .min_h(px(0.0))
+            .min_w(px(0.0))
+            .overflow_y_scroll()
+            .child(fit.measure_body(body, px(chrome)));
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.0))
+            .min_w(px(0.0))
+            .w_full()
+            .overflow_hidden()
+            .child(body)
+            .when(loading_code, |this| {
+                this.child(linear_indeterminate(
+                    "properties-code-linear-progress",
+                    progress,
+                ))
+            })
+            .into_any_element()
+    }
+
+    fn code_body(&self, cx: &mut Context<Self>) -> Div {
         let mut body = div()
             .flex()
             .flex_col()
             .w_full()
             .min_w(px(0.0))
-            .p(px(PROPERTIES_PANEL_PADDING));
+            .when(self.inline.is_none(), |body| {
+                body.p(px(PROPERTIES_PANEL_PADDING))
+            });
 
         match &self.code_state {
             PropertyCodeState::NotStarted | PropertyCodeState::Loading => {
@@ -3656,7 +3831,12 @@ impl PropertiesDialog {
                     );
                 } else {
                     body = body
-                        .child(properties_code_makeup_bar(&summary.codebase))
+                        .child(properties_code_makeup_bar(
+                            &summary.codebase,
+                            self.inline
+                                .as_ref()
+                                .map_or(PROPERTIES_CODE_MAKEUP_BAR_WIDTH, |pane| pane.width - 56.),
+                        ))
                         .child(code_language_header(&summary.codebase));
                     for (index, language) in summary.codebase.languages.iter().enumerate() {
                         body =
@@ -3665,33 +3845,7 @@ impl PropertiesDialog {
                 }
             }
         }
-        let progress = LinearProgressStyle::explorer_copy_green();
-        let chrome =
-            property_dialog_chrome_height() + if loading_code { progress.height } else { 0.0 };
-        let body = div()
-            .id("properties-code-body")
-            .flex_1()
-            .min_h(px(0.0))
-            .min_w(px(0.0))
-            .overflow_y_scroll()
-            .child(fit.measure_body(body, px(chrome)));
-
-        div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h(px(0.0))
-            .min_w(px(0.0))
-            .w_full()
-            .overflow_hidden()
-            .child(body)
-            .when(loading_code, |this| {
-                this.child(linear_indeterminate(
-                    "properties-code-linear-progress",
-                    progress,
-                ))
-            })
-            .into_any_element()
+        body
     }
 
     fn render_image(
@@ -3834,7 +3988,13 @@ impl PropertiesDialog {
                         cx.stop_propagation();
                     }),
                 );
-                let max_size = property_cover_preview_max_size(window);
+                let max_size = self.inline.as_ref().map_or_else(
+                    || property_cover_preview_max_size(window),
+                    |pane| PropertyPreviewSize {
+                        width: pane.width - 80.,
+                        height: pane.width.clamp(260., 520.) - 80.,
+                    },
+                );
 
                 body.child(
                     div()
@@ -10312,10 +10472,10 @@ fn git_divergence_value(divergence: Option<GitDivergence>, side: GitDivergenceSi
     .separate_with_commas()
 }
 
-fn properties_code_makeup_bar(summary: &CodebaseSummary) -> AnyElement {
+fn properties_code_makeup_bar(summary: &CodebaseSummary, width: f32) -> AnyElement {
     let separator_count = summary.languages.len().saturating_sub(1);
     let separator_width = PROPERTIES_CODE_MAKEUP_SEPARATOR_WIDTH * separator_count as f32;
-    let language_width = (PROPERTIES_CODE_MAKEUP_BAR_WIDTH - separator_width).max(0.0);
+    let language_width = (width - separator_width).max(0.0);
     let widths = language_segment_widths(&summary.languages, summary.total_code, language_width);
     let segments = summary
         .languages
@@ -10341,7 +10501,7 @@ fn properties_code_makeup_bar(summary: &CodebaseSummary) -> AnyElement {
         .mt(px(8.0))
         .mb(px(8.0))
         .h(px(PROPERTIES_CODE_MAKEUP_BAR_HEIGHT))
-        .w(px(PROPERTIES_CODE_MAKEUP_BAR_WIDTH))
+        .w(px(width))
         .max_w_full()
         .flex()
         .flex_row()
@@ -10528,7 +10688,7 @@ fn property_copy_text(label: &str, value: &str) -> String {
     format!("{label}: {value}")
 }
 
-fn copy_property_to_clipboard(label: &str, value: &str, cx: &mut Context<PropertiesDialog>) {
+fn copy_property_to_clipboard(label: &str, value: &str, cx: &mut App) {
     crate::explorer::clipboard::write_to_clipboard_and_refresh(
         ClipboardItem::new_string(property_copy_text(label, value)),
         cx,
@@ -10558,6 +10718,7 @@ fn copyable_property_row_base(
         .child(SharedString::from(label));
 
     row.flex()
+        .tooltip(explorer_tooltip(value.clone()))
         .flex_row()
         .items_center()
         .w_full()
@@ -10600,6 +10761,7 @@ fn detail_row(
     index: usize,
     label: &str,
     value: &str,
+    label_width: f32,
     cx: &mut Context<PropertiesDialog>,
 ) -> AnyElement {
     copyable_property_row_base(
@@ -10607,7 +10769,7 @@ fn detail_row(
         label.to_owned(),
         value.to_owned(),
         PropertyRowStyle {
-            label_width: 154.0,
+            label_width,
             truncate_label: true,
         },
         cx,
@@ -10618,22 +10780,35 @@ fn push_checksum_detail_rows(
     state: &PropertyChecksumState,
     children: &mut Vec<AnyElement>,
     detail_row_index: &mut usize,
+    label_width: f32,
     cx: &mut Context<PropertiesDialog>,
 ) {
     match state {
         PropertyChecksumState::NotRequested => {
-            children.push(checksum_action_row("Not calculated", Some("Calculate"), cx));
+            children.push(checksum_action_row(
+                "Not calculated",
+                Some("Calculate"),
+                label_width,
+                cx,
+            ));
         }
         PropertyChecksumState::Loading => {
-            children.push(checksum_action_row("Calculating...", None, cx));
+            children.push(checksum_action_row("Calculating...", None, label_width, cx));
         }
         PropertyChecksumState::Ready(checksums) => {
-            children.push(detail_row(*detail_row_index, "CRC32", &checksums.crc32, cx));
+            children.push(detail_row(
+                *detail_row_index,
+                "CRC32",
+                &checksums.crc32,
+                label_width,
+                cx,
+            ));
             *detail_row_index += 1;
             children.push(detail_row(
                 *detail_row_index,
                 "SHA256",
                 &checksums.sha256,
+                label_width,
                 cx,
             ));
             *detail_row_index += 1;
@@ -10642,6 +10817,7 @@ fn push_checksum_detail_rows(
             children.push(checksum_action_row(
                 &format!("Could not calculate checksums: {error}"),
                 Some("Retry"),
+                label_width,
                 cx,
             ));
         }
@@ -10651,6 +10827,7 @@ fn push_checksum_detail_rows(
 fn checksum_action_row(
     value: &str,
     button_label: Option<&'static str>,
+    label_width: f32,
     cx: &mut Context<PropertiesDialog>,
 ) -> AnyElement {
     let mut row = div()
@@ -10663,7 +10840,7 @@ fn checksum_action_row(
         .min_h(px(PROPERTIES_ROW_HEIGHT))
         .child(
             div()
-                .w(px(154.0))
+                .w(px(label_width))
                 .flex_shrink_0()
                 .text_color(rgb(PROPERTIES_MUTED_TEXT))
                 .truncate()
@@ -10760,6 +10937,7 @@ fn attribute_inline(
     };
     div()
         .id(id)
+        .debug_selector(move || id.to_owned())
         .flex()
         .flex_row()
         .items_center()

@@ -1,3 +1,4 @@
+use super::properties::DetailsGuard;
 use std::{
     any::Any,
     cell::Cell,
@@ -383,7 +384,7 @@ fn effective_sidebar_is_visible(
     !sidebar_auto_hide_is_active(sidebar_width, window_width) || sidebar_auto_hide_expanded
 }
 
-fn effective_sidebar_layout_width(
+pub(super) fn effective_sidebar_layout_width(
     sidebar_width: f32,
     window_width: f32,
     sidebar_auto_hide_expanded: bool,
@@ -481,7 +482,7 @@ impl ExplorerView {
         }
     }
 
-    fn list_viewport_width(&self, window: &Window) -> f32 {
+    fn list_viewport_width(&self, window: &Window, cx: &App) -> f32 {
         let measured_width = f32::from(self.view_size.width);
         if self.shared_chrome_hosted && measured_width > 0.0 {
             measured_width
@@ -492,12 +493,13 @@ impl ExplorerView {
                 window_width,
                 self.sidebar_auto_hide_expanded,
             );
-            (window_width - sidebar_width).max(0.0)
+            (window_width - sidebar_width - self.details_width(window, cx).unwrap_or_default())
+                .max(0.0)
         }
     }
 
-    fn name_column_width(&self, window: &Window) -> f32 {
-        self.effective_name_column_width(self.list_viewport_width(window))
+    fn name_column_width(&self, window: &Window, cx: &App) -> f32 {
+        self.effective_name_column_width(self.list_viewport_width(window, cx))
     }
 
     fn render_navbar(&self, window: &Window, cx: &mut Context<Self>) -> Div {
@@ -525,7 +527,7 @@ impl ExplorerView {
                 NavIcon::Back,
                 "Back",
                 self.can_go_back(),
-                cx.listener(|this, _: &ClickEvent, _, cx| {
+                cx.leaving_item(|this, _: &ClickEvent, _, cx| {
                     this.close_context_menu();
                     this.navigate_back_with_watcher(cx);
                     cx.notify();
@@ -536,7 +538,7 @@ impl ExplorerView {
                 NavIcon::Forward,
                 "Forward",
                 self.can_go_forward(),
-                cx.listener(|this, _: &ClickEvent, _, cx| {
+                cx.leaving_item(|this, _: &ClickEvent, _, cx| {
                     this.close_context_menu();
                     this.navigate_forward_with_watcher(cx);
                     cx.notify();
@@ -547,7 +549,7 @@ impl ExplorerView {
                 NavIcon::Up,
                 "Up",
                 self.can_go_up(),
-                cx.listener(|this, _: &ClickEvent, _, cx| {
+                cx.leaving_item(|this, _: &ClickEvent, _, cx| {
                     this.close_context_menu();
                     this.navigate_up_with_watcher(cx);
                     cx.notify();
@@ -613,12 +615,12 @@ impl ExplorerView {
             )
             .debug_selector(|| "search-bar".to_owned())
             .key_context("ExplorerSearchInput")
-            .on_action(cx.listener(Self::handle_move_up))
-            .on_action(cx.listener(Self::handle_move_down))
-            .on_action(cx.listener(Self::handle_search_edit))
-            .on_action(cx.listener(Self::handle_recursive_search_edit))
-            .on_action(cx.listener(Self::handle_search_commit))
-            .on_action(cx.listener(Self::handle_search_cancel))
+            .on_action(cx.leaving_item(Self::handle_move_up))
+            .on_action(cx.leaving_item(Self::handle_move_down))
+            .on_action(cx.leaving_item(Self::handle_search_edit))
+            .on_action(cx.leaving_item(Self::handle_recursive_search_edit))
+            .on_action(cx.leaving_item(Self::handle_search_commit))
+            .on_action(cx.leaving_item(Self::handle_search_cancel))
             .on_action(cx.listener(Self::handle_search_backspace))
             .on_action(cx.listener(Self::handle_search_backspace_word))
             .on_action(cx.listener(Self::handle_search_delete))
@@ -664,7 +666,7 @@ impl ExplorerView {
                 this.track_focus(focus)
             })
             .when(!editing, |this| {
-                this.on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                this.on_click(cx.leaving_item(|this, _: &ClickEvent, window, cx| {
                     this.start_search_edit(window, cx);
                     cx.stop_propagation();
                     cx.notify();
@@ -969,6 +971,67 @@ impl ExplorerView {
         menu_bounds: Option<&Rc<UtilityMenuBounds>>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let commands = self.render_utility_commands(
+            sidebar_auto_hide_active,
+            sidebar_visible,
+            menu_bounds,
+            cx,
+        );
+        if self.is_sidebar_group_view() {
+            return commands;
+        }
+        let icon = div()
+            .w(px(16.0))
+            .h(px(14.0))
+            .rounded(px(2.0))
+            .border_1()
+            .border_color(rgb(0x0067c0))
+            .flex()
+            .justify_end()
+            .p(px(2.0))
+            .child(div().w(px(4.0)).h_full().bg(rgb(0x0067c0)));
+        div()
+            .flex()
+            .items_center()
+            .w_full()
+            .flex_shrink_0()
+            .bg(rgb(0xf8f8f8))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .overflow_hidden()
+                    .child(commands),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .h(px(UTILITY_BAR_HEIGHT))
+                    .pr(px(UTILITY_BAR_HORIZONTAL_PADDING))
+                    .border_t_1()
+                    .border_b_1()
+                    .border_color(rgb(0xe9e9e9))
+                    .child(utility_text_button_base(
+                        "utility-details-pane",
+                        Some(icon.into_any_element()),
+                        "Details",
+                        self.details_pane_enabled(cx),
+                        false,
+                        true,
+                        cx.listener(|this, _, window, cx| this.toggle_details_pane(window, cx)),
+                    )),
+            )
+            .into_any_element()
+    }
+
+    fn render_utility_commands(
+        &self,
+        sidebar_auto_hide_active: bool,
+        sidebar_visible: bool,
+        menu_bounds: Option<&Rc<UtilityMenuBounds>>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let dismissal =
             menu_bounds.map(|bounds| self.render_utility_menu_dismissal(bounds.clone(), cx));
         if self.is_trash_view() {
@@ -1140,7 +1203,7 @@ impl ExplorerView {
                 PASTE_ICON.clone(),
                 "Paste",
                 can_paste,
-                cx.listener(|this, _: &ClickEvent, window, cx| {
+                cx.leaving_item(|this, _: &ClickEvent, window, cx| {
                     this.close_context_menu();
                     this.open_utility_menu = None;
                     if this.commit_active_rename_before_interaction(window, cx) {
@@ -1155,7 +1218,7 @@ impl ExplorerView {
                 RENAME_ICON.clone(),
                 "Rename",
                 can_rename,
-                cx.listener(|this, _: &ClickEvent, window, cx| {
+                cx.leaving_item(|this, _: &ClickEvent, window, cx| {
                     this.close_context_menu();
                     this.open_utility_menu = None;
                     if this.commit_active_rename_before_interaction(window, cx) {
@@ -1184,7 +1247,7 @@ impl ExplorerView {
                 DELETE_ICON.clone(),
                 "Delete",
                 has_selection && can_mutate_location,
-                cx.listener(|this, _: &ClickEvent, window, cx| {
+                cx.leaving_item(|this, _: &ClickEvent, window, cx| {
                     this.close_context_menu();
                     this.open_utility_menu = None;
                     if this.commit_active_rename_before_interaction(window, cx) {
@@ -1412,7 +1475,7 @@ impl ExplorerView {
                         "utility-new-folder",
                         Some(folder_icon().into_any_element()),
                         "Folder",
-                        cx.listener(|this, _: &ClickEvent, window, cx| {
+                        cx.leaving_item(|this, _: &ClickEvent, window, cx| {
                             this.open_utility_menu = None;
                             if this.commit_active_rename_before_interaction(window, cx) {
                                 this.create_new_folder(window, cx);
@@ -1425,7 +1488,7 @@ impl ExplorerView {
                         "utility-new-file",
                         Some(file_icon().into_any_element()),
                         "File",
-                        cx.listener(|this, _: &ClickEvent, window, cx| {
+                        cx.leaving_item(|this, _: &ClickEvent, window, cx| {
                             this.open_utility_menu = None;
                             if this.commit_active_rename_before_interaction(window, cx) {
                                 this.create_new_file(window, cx);
@@ -1487,6 +1550,15 @@ impl ExplorerView {
                         cx.notify();
                     }),
                 ))
+                .when(!self.is_sidebar_group_view(), |menu| {
+                    menu.child(utility_menu_separator())
+                        .child(utility_checkbox_row(
+                            "utility-show-details-pane",
+                            self.details_pane_enabled(cx),
+                            "Details pane",
+                            cx.listener(|this, _, window, cx| this.toggle_details_pane(window, cx)),
+                        ))
+                })
                 .when(self.has_saved_folder_view(cx), |menu| {
                     menu.child(utility_menu_row(
                         "utility-use-default-view",
@@ -2294,7 +2366,7 @@ impl ExplorerView {
             .w_full()
             .min_w(px(self.minimum_file_columns_width()))
             .child(name_header_cell(
-                self.name_column_width(window),
+                self.name_column_width(window, cx),
                 self.name_column_is_manual_width(),
                 cx.entity(),
                 active_sort,
@@ -2813,7 +2885,7 @@ impl ExplorerView {
                 this.hover(|style| style.bg(rgb(SIDEBAR_ROW_HOVER_BG)))
             })
             .active(|style| style.opacity(NAV_BUTTON_ACTIVE_OPACITY))
-            .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+            .on_click(cx.leaving_item(move |this, event: &ClickEvent, _, cx| {
                 this.close_context_menu();
                 if event.modifiers().control {
                     cx.emit(ExplorerViewEvent::OpenSidebarGroupInNewTab(kind));
@@ -3068,35 +3140,37 @@ impl ExplorerView {
                 this.hover(|style| style.bg(rgb(SIDEBAR_ROW_HOVER_BG)))
             })
             .active(|style| style.opacity(NAV_BUTTON_ACTIVE_OPACITY))
-            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                this.close_context_menu();
-                if event.modifiers().control {
-                    cx.emit(ExplorerViewEvent::OpenDirectoryInNewTab(click_path.clone()));
-                } else {
-                    #[cfg(target_os = "windows")]
-                    {
-                        #[cfg(not(test))]
-                        let parent = crate::explorer::windows_shell::parent_hwnd(window);
-                        #[cfg(test)]
-                        let parent = {
+            .on_click(
+                cx.leaving_item(move |this, event: &ClickEvent, window, cx| {
+                    this.close_context_menu();
+                    if event.modifiers().control {
+                        cx.emit(ExplorerViewEvent::OpenDirectoryInNewTab(click_path.clone()));
+                    } else {
+                        #[cfg(target_os = "windows")]
+                        {
+                            #[cfg(not(test))]
+                            let parent = crate::explorer::windows_shell::parent_hwnd(window);
+                            #[cfg(test)]
+                            let parent = {
+                                let _ = window;
+                                None
+                            };
+                            this.navigate_to_sidebar_path_with_watcher_and_parent(
+                                click_path.clone(),
+                                parent,
+                                cx,
+                            );
+                        }
+                        #[cfg(not(target_os = "windows"))]
+                        {
                             let _ = window;
-                            None
-                        };
-                        this.navigate_to_sidebar_path_with_watcher_and_parent(
-                            click_path.clone(),
-                            parent,
-                            cx,
-                        );
+                            this.navigate_to_sidebar_path_with_watcher(click_path.clone(), cx);
+                        }
                     }
-                    #[cfg(not(target_os = "windows"))]
-                    {
-                        let _ = window;
-                        this.navigate_to_sidebar_path_with_watcher(click_path.clone(), cx);
-                    }
-                }
-                cx.stop_propagation();
-                cx.notify();
-            }))
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
             .on_mouse_down(
                 MouseButton::Middle,
                 cx.listener(move |_, _: &MouseDownEvent, _, cx| {
@@ -3511,7 +3585,7 @@ impl ExplorerView {
                 &entry,
                 app_icon,
                 self.active_rename_focus_handle(),
-                self.name_column_width(window),
+                self.name_column_width(window, cx),
                 self.name_column_is_manual_width(),
                 cx,
             )
@@ -3523,7 +3597,7 @@ impl ExplorerView {
                 &entry,
                 self.show_file_name_extensions,
                 show_full_path,
-                self.name_column_width(window),
+                self.name_column_width(window, cx),
                 &self.font,
                 window,
             );
@@ -3576,7 +3650,7 @@ impl ExplorerView {
             );
 
             let name_cell =
-                name_cell_container(self.name_column_width(window), name_is_manual_width)
+                name_cell_container(self.name_column_width(window, cx), name_is_manual_width)
                     .id(("explorer-entry-name", ix))
                     .debug_selector(move || format!("explorer-entry-name-{ix}"));
             let name_cell = add_selected_entry_drag(name_cell, can_start_selected_drag, ix, entity);
@@ -3775,7 +3849,8 @@ impl ExplorerView {
         {
             self.large_icon_row_render_count = 0;
         }
-        let viewport_width = (self.list_viewport_width(window) - SCROLLBAR_GUTTER_WIDTH).max(0.0);
+        let viewport_width =
+            (self.list_viewport_width(window, cx) - SCROLLBAR_GUTTER_WIDTH).max(0.0);
         let shift = self.index_grid_shift();
         let layout_key = LargeIconLayoutCacheKey::new(
             self.visible_entries_revision,
@@ -3985,8 +4060,9 @@ impl ExplorerView {
         } else {
             SIDEBAR_GROUP_DRIVE_TILE_WIDTH
         };
-        let viewport_width =
-            (self.list_viewport_width(window) - SIDEBAR_GROUP_VIEW_PADDING * 2.0).max(tile_width);
+        let viewport_width = (self.list_viewport_width(window, cx)
+            - SIDEBAR_GROUP_VIEW_PADDING * 2.0)
+            .max(tile_width);
         let columns = ((viewport_width + SIDEBAR_GROUP_VIEW_GAP)
             / (tile_width + SIDEBAR_GROUP_VIEW_GAP))
             .floor()
@@ -4743,6 +4819,7 @@ impl ExplorerView {
                         }
                         if !matches!(event.button, MouseButton::Left | MouseButton::Right)
                             || !hitbox.is_hovered(window)
+                            || super::properties::has_pending_edits(window,cx)
                         {
                             return;
                         }
@@ -5065,44 +5142,52 @@ impl Render for ExplorerView {
         div()
             .key_context(key_context)
             .track_focus(&focus_handle)
-            .on_key_down(cx.listener(Self::handle_type_to_search))
-            .on_action(cx.listener(Self::handle_move_large_icon_left))
-            .on_action(cx.listener(Self::handle_move_large_icon_right))
-            .on_action(cx.listener(Self::handle_move_large_icon_up))
-            .on_action(cx.listener(Self::handle_move_large_icon_down))
-            .on_action(cx.listener(Self::handle_extend_large_icon_left))
-            .on_action(cx.listener(Self::handle_extend_large_icon_right))
-            .on_action(cx.listener(Self::handle_extend_large_icon_up))
-            .on_action(cx.listener(Self::handle_extend_large_icon_down))
-            .on_action(cx.listener(Self::handle_move_up))
-            .on_action(cx.listener(Self::handle_move_down))
-            .on_action(cx.listener(Self::handle_extend_up))
-            .on_action(cx.listener(Self::handle_extend_down))
-            .on_action(cx.listener(Self::handle_move_home))
-            .on_action(cx.listener(Self::handle_move_end))
-            .on_action(cx.listener(Self::handle_extend_home))
-            .on_action(cx.listener(Self::handle_extend_end))
-            .on_action(cx.listener(Self::handle_go_back))
-            .on_action(cx.listener(Self::handle_go_forward))
-            .on_action(cx.listener(Self::handle_go_up))
+            .on_key_down(cx.leaving_item_if(
+                |view, event| view.type_to_search_text(event).is_some(),
+                Self::handle_type_to_search,
+            ))
+            .on_action(cx.leaving_item(Self::handle_move_large_icon_left))
+            .on_action(cx.leaving_item(Self::handle_move_large_icon_right))
+            .on_action(cx.leaving_item(Self::handle_move_large_icon_up))
+            .on_action(cx.leaving_item(Self::handle_move_large_icon_down))
+            .on_action(cx.leaving_item(Self::handle_extend_large_icon_left))
+            .on_action(cx.leaving_item(Self::handle_extend_large_icon_right))
+            .on_action(cx.leaving_item(Self::handle_extend_large_icon_up))
+            .on_action(cx.leaving_item(Self::handle_extend_large_icon_down))
+            .on_action(cx.leaving_item(Self::handle_move_up))
+            .on_action(cx.leaving_item(Self::handle_move_down))
+            .on_action(cx.leaving_item(Self::handle_extend_up))
+            .on_action(cx.leaving_item(Self::handle_extend_down))
+            .on_action(cx.leaving_item(Self::handle_move_home))
+            .on_action(cx.leaving_item(Self::handle_move_end))
+            .on_action(cx.leaving_item(Self::handle_extend_home))
+            .on_action(cx.leaving_item(Self::handle_extend_end))
+            .on_action(cx.leaving_item(Self::handle_go_back))
+            .on_action(cx.leaving_item(Self::handle_go_forward))
+            .on_action(cx.leaving_item(Self::handle_go_up))
             .on_action(cx.listener(Self::handle_cancel_drag))
-            .on_action(cx.listener(Self::handle_open_selected))
-            .on_action(cx.listener(Self::handle_open_selected_in_new_tab))
+            .on_action(cx.leaving_item(Self::handle_open_selected))
+            .on_action(cx.leaving_item(Self::handle_open_selected_in_new_tab))
             .on_action(cx.listener(Self::handle_open_properties))
+            .on_action(
+                cx.listener(|this, _: &super::ToggleDetailsPane, window, cx| {
+                    this.toggle_details_pane(window, cx)
+                }),
+            )
             .on_action(cx.listener(Self::handle_open_settings))
-            .on_action(cx.listener(Self::handle_enter_selected))
-            .on_action(cx.listener(Self::handle_enter_selected_in_new_tab))
-            .on_action(cx.listener(Self::handle_refresh))
-            .on_action(cx.listener(Self::handle_select_all))
+            .on_action(cx.leaving_item(Self::handle_enter_selected))
+            .on_action(cx.leaving_item(Self::handle_enter_selected_in_new_tab))
+            .on_action(cx.leaving_item(Self::handle_refresh))
+            .on_action(cx.leaving_item(Self::handle_select_all))
             .on_action(cx.listener(Self::handle_copy_selected))
             .on_action(cx.listener(Self::handle_cut_selected))
-            .on_action(cx.listener(Self::handle_paste_clipboard))
-            .on_action(cx.listener(Self::handle_undo_file_operation))
-            .on_action(cx.listener(Self::handle_trash_selected))
-            .on_action(cx.listener(Self::handle_permanently_delete_selected))
-            .on_action(cx.listener(Self::handle_create_new_folder))
-            .on_action(cx.listener(Self::handle_create_new_file))
-            .on_action(cx.listener(Self::handle_rename_selected))
+            .on_action(cx.leaving_item(Self::handle_paste_clipboard))
+            .on_action(cx.leaving_item(Self::handle_undo_file_operation))
+            .on_action(cx.leaving_item(Self::handle_trash_selected))
+            .on_action(cx.leaving_item(Self::handle_permanently_delete_selected))
+            .on_action(cx.leaving_item(Self::handle_create_new_folder))
+            .on_action(cx.leaving_item(Self::handle_create_new_file))
+            .on_action(cx.leaving_item(Self::handle_rename_selected))
             .on_action(cx.listener(Self::handle_rename_commit))
             .on_action(cx.listener(Self::handle_rename_cancel))
             .on_action(cx.listener(Self::handle_rename_backspace))
@@ -5136,7 +5221,7 @@ impl Render for ExplorerView {
             .on_action(cx.listener(Self::handle_text_input_undo))
             .on_action(cx.listener(Self::handle_text_input_redo))
             .on_action(cx.listener(Self::handle_address_edit))
-            .on_action(cx.listener(Self::handle_address_commit))
+            .on_action(cx.leaving_item(Self::handle_address_commit))
             .on_action(cx.listener(Self::handle_address_cancel))
             .on_action(cx.listener(Self::handle_address_backspace))
             .on_action(cx.listener(Self::handle_address_backspace_word))
@@ -5160,10 +5245,10 @@ impl Render for ExplorerView {
             .on_action(cx.listener(Self::handle_address_suggestion_up))
             .on_action(cx.listener(Self::handle_address_suggestion_down))
             .on_action(cx.listener(Self::handle_address_accept_suggestion))
-            .on_action(cx.listener(Self::handle_search_edit))
-            .on_action(cx.listener(Self::handle_recursive_search_edit))
-            .on_action(cx.listener(Self::handle_search_commit))
-            .on_action(cx.listener(Self::handle_search_cancel))
+            .on_action(cx.leaving_item(Self::handle_search_edit))
+            .on_action(cx.leaving_item(Self::handle_recursive_search_edit))
+            .on_action(cx.leaving_item(Self::handle_search_commit))
+            .on_action(cx.leaving_item(Self::handle_search_cancel))
             .on_action(cx.listener(Self::handle_search_backspace))
             .on_action(cx.listener(Self::handle_search_backspace_word))
             .on_action(cx.listener(Self::handle_search_delete))
@@ -5185,14 +5270,14 @@ impl Render for ExplorerView {
             .on_action(cx.listener(Self::handle_search_paste))
             .on_mouse_down(
                 MouseButton::Navigate(NavigationDirection::Back),
-                cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                cx.leaving_item(|this, _: &MouseDownEvent, _, cx| {
                     this.navigate_back_with_watcher(cx);
                     cx.notify();
                 }),
             )
             .on_mouse_down(
                 MouseButton::Navigate(NavigationDirection::Forward),
-                cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                cx.leaving_item(|this, _: &MouseDownEvent, _, cx| {
                     this.navigate_forward_with_watcher(cx);
                     cx.notify();
                 }),
@@ -5257,6 +5342,7 @@ impl Render for ExplorerView {
                     .overflow_hidden()
                     .when(sidebar_visible, |this| this.child(self.render_sidebar(cx)))
                     .child(self.render_pane_body(window, cx))
+                    .children(self.render_details_pane(window, cx))
             })
             .when(!self.shared_chrome_hosted, |this| {
                 this.when_some(
@@ -6090,66 +6176,81 @@ fn add_entry_primary_click(
     target: EntryClickTarget,
     cx: &mut Context<ExplorerView>,
 ) -> gpui::Stateful<Div> {
-    element.on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-        if !is_normal_entry_click(event) {
-            cx.stop_propagation();
-            return;
-        }
+    let path = entry.path.clone();
+    element.on_click(cx.leaving_item_if(
+        move |view, event: &ClickEvent| {
+            let modifiers = selection_modifiers_for_click(event);
+            event.click_count() > 1
+                || modifiers.toggle
+                || modifiers.extend
+                || !view
+                    .selection
+                    .selected_indices
+                    .first()
+                    .and_then(|ix| view.entries.get(*ix))
+                    .is_some_and(|entry| entry.path == path)
+        },
+        move |this, event: &ClickEvent, window, cx| {
+            if !is_normal_entry_click(event) {
+                cx.stop_propagation();
+                return;
+            }
 
-        this.close_context_menu();
-        this.clear_details_name_whitespace_press();
-        if this.suppress_next_click() {
-            this.cancel_pending_click_rename();
+            this.close_context_menu();
+            this.clear_details_name_whitespace_press();
+            if this.suppress_next_click() {
+                this.cancel_pending_click_rename();
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+
+            if target == EntryClickTarget::Row
+                && !this.commit_active_rename_before_interaction(window, cx)
+            {
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+
+            if is_mouse_entry_click(event) {
+                this.set_hovered_entry(&entry);
+            }
+
+            let click_count = this.normalize_entry_click_count(&entry, event.click_count());
+            if is_alt_entry_double_click(event, click_count) {
+                this.handle_entry_properties_click(&entry, selection_modifiers_for_click(event));
+                this.open_selected_properties(window, cx);
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+
+            let directory_open_mode = directory_open_mode_for_entry_click(event, click_count);
+            let action = match target {
+                EntryClickTarget::Row => this.handle_entry_click_with_watcher_and_directory_mode(
+                    &entry,
+                    click_count,
+                    selection_modifiers_for_click(event),
+                    directory_open_mode,
+                    cx,
+                ),
+                EntryClickTarget::Name => this.handle_entry_name_click(
+                    &entry,
+                    click_count,
+                    selection_modifiers_for_click(event),
+                    directory_open_mode,
+                    window,
+                    cx,
+                ),
+            };
+            if let Some(action) = action {
+                this.perform_entry_action(action, window, cx);
+            }
             cx.stop_propagation();
             cx.notify();
-            return;
-        }
-
-        if target == EntryClickTarget::Row
-            && !this.commit_active_rename_before_interaction(window, cx)
-        {
-            cx.stop_propagation();
-            cx.notify();
-            return;
-        }
-
-        if is_mouse_entry_click(event) {
-            this.set_hovered_entry(&entry);
-        }
-
-        let click_count = this.normalize_entry_click_count(&entry, event.click_count());
-        if is_alt_entry_double_click(event, click_count) {
-            this.handle_entry_properties_click(&entry, selection_modifiers_for_click(event));
-            this.open_selected_properties(window, cx);
-            cx.stop_propagation();
-            cx.notify();
-            return;
-        }
-
-        let directory_open_mode = directory_open_mode_for_entry_click(event, click_count);
-        let action = match target {
-            EntryClickTarget::Row => this.handle_entry_click_with_watcher_and_directory_mode(
-                &entry,
-                click_count,
-                selection_modifiers_for_click(event),
-                directory_open_mode,
-                cx,
-            ),
-            EntryClickTarget::Name => this.handle_entry_name_click(
-                &entry,
-                click_count,
-                selection_modifiers_for_click(event),
-                directory_open_mode,
-                window,
-                cx,
-            ),
-        };
-        if let Some(action) = action {
-            this.perform_entry_action(action, window, cx);
-        }
-        cx.stop_propagation();
-        cx.notify();
-    }))
+        },
+    ))
 }
 
 fn add_entry_mouse_down_selection(
@@ -6167,6 +6268,11 @@ fn add_entry_mouse_down_selection(
                 return;
             }
 
+            // The click listener holds the requested selection until edits are resolved.
+            if super::properties::has_pending_edits(window, cx) {
+                cx.stop_propagation();
+                return;
+            }
             this.set_hovered_entry(&entry);
             this.apply_entry_mouse_down_selection(
                 &entry,
@@ -6220,21 +6326,32 @@ fn add_entry_context_menu(
     target: EntryContextMenuTarget,
     cx: &mut Context<ExplorerView>,
 ) -> gpui::Stateful<Div> {
+    let path = entry.path.clone();
     element.on_mouse_up(
         MouseButton::Right,
-        cx.listener(move |this, event: &MouseUpEvent, window, cx| match target {
-            EntryContextMenuTarget::WholeEntry => {
-                open_entry_context_menu_from_event(this, event, &entry, window, cx);
-            }
-            EntryContextMenuTarget::NameCell => {
-                let clicked_index = this.entry_index_by_path(&entry.path);
-                if clicked_index.is_some_and(|ix| this.entry_is_selected(ix)) {
+        cx.leaving_item_if(
+            move |view, _| {
+                !view
+                    .selection
+                    .selected_indices
+                    .first()
+                    .and_then(|ix| view.entries.get(*ix))
+                    .is_some_and(|entry| entry.path == path)
+            },
+            move |this, event: &MouseUpEvent, window, cx| match target {
+                EntryContextMenuTarget::WholeEntry => {
                     open_entry_context_menu_from_event(this, event, &entry, window, cx);
-                } else {
-                    open_current_folder_context_menu_from_event(this, event, window, cx);
                 }
-            }
-        }),
+                EntryContextMenuTarget::NameCell => {
+                    let clicked_index = this.entry_index_by_path(&entry.path);
+                    if clicked_index.is_some_and(|ix| this.entry_is_selected(ix)) {
+                        open_entry_context_menu_from_event(this, event, &entry, window, cx);
+                    } else {
+                        open_current_folder_context_menu_from_event(this, event, window, cx);
+                    }
+                }
+            },
+        ),
     )
 }
 
@@ -6245,7 +6362,7 @@ fn add_entry_middle_click(
 ) -> gpui::Stateful<Div> {
     element.on_mouse_down(
         MouseButton::Middle,
-        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+        cx.leaving_item(move |this, event: &MouseDownEvent, window, cx| {
             if !this.commit_active_rename_before_interaction(window, cx) {
                 cx.stop_propagation();
                 cx.notify();
@@ -6446,49 +6563,52 @@ fn add_current_folder_drop_handlers(
     )
     .on_mouse_up(
         MouseButton::Right,
-        cx.listener(|this, event: &MouseUpEvent, window, cx| {
+        cx.leaving_item(|this, event: &MouseUpEvent, window, cx| {
             open_current_folder_context_menu_from_event(this, event, window, cx);
         }),
     )
-    .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-        if !event.standard_click() {
-            cx.stop_propagation();
-            return;
-        }
-
-        match target {
-            CurrentFolderClickTarget::Background => {
-                this.cancel_pending_transfer_reveal();
-                this.close_context_menu();
-                if this.suppress_next_click() {
-                    this.cancel_pending_click_rename();
-                    cx.stop_propagation();
-                    cx.notify();
-                    return;
-                }
-
-                if !this.commit_active_rename_before_interaction(window, cx) {
-                    cx.stop_propagation();
-                    cx.notify();
-                    return;
-                }
-
-                this.clear_selection();
-                this.clear_hovered_entry();
-                this.close_context_menu();
+    .on_click(cx.leaving_item_if(
+        |view, _| !view.selection.selected_indices.is_empty(),
+        move |this, event: &ClickEvent, window, cx| {
+            if !event.standard_click() {
+                cx.stop_propagation();
+                return;
             }
-            CurrentFolderClickTarget::EmptyFolder => {
-                this.cancel_pending_transfer_reveal();
-                this.close_context_menu();
-                if this.commit_active_rename_before_interaction(window, cx) {
+
+            match target {
+                CurrentFolderClickTarget::Background => {
+                    this.cancel_pending_transfer_reveal();
+                    this.close_context_menu();
+                    if this.suppress_next_click() {
+                        this.cancel_pending_click_rename();
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
+
+                    if !this.commit_active_rename_before_interaction(window, cx) {
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
+
                     this.clear_selection();
                     this.clear_hovered_entry();
+                    this.close_context_menu();
+                }
+                CurrentFolderClickTarget::EmptyFolder => {
+                    this.cancel_pending_transfer_reveal();
+                    this.close_context_menu();
+                    if this.commit_active_rename_before_interaction(window, cx) {
+                        this.clear_selection();
+                        this.clear_hovered_entry();
+                    }
                 }
             }
-        }
-        cx.stop_propagation();
-        cx.notify();
-    }))
+            cx.stop_propagation();
+            cx.notify();
+        },
+    ))
 }
 
 fn bin_action_button(
@@ -6839,11 +6959,27 @@ fn context_menu_action_row(
     .child(context_menu_label(label, true))
     .when(!enabled, |this| this.opacity(0.45))
     .when(enabled, |this| {
-        this.on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-            this.execute_context_menu_command(command.clone(), window, cx);
-            cx.stop_propagation();
-            cx.notify();
-        }))
+        let leaving = matches!(
+            command,
+            ContextMenuCommand::OpenDirectory { .. }
+                | ContextMenuCommand::OpenDirectoryInNewTab { .. }
+                | ContextMenuCommand::OpenItemLocation { .. }
+                | ContextMenuCommand::OpenSelectedDirectoriesInNewTabs
+                | ContextMenuCommand::Paste
+                | ContextMenuCommand::DeleteSelected
+                | ContextMenuCommand::RenameSelected
+                | ContextMenuCommand::NewFile
+                | ContextMenuCommand::NewFolder
+                | ContextMenuCommand::EjectMountedVolume { .. }
+        );
+        this.on_click(cx.leaving_item_if(
+            move |_, _| leaving,
+            move |this, _: &ClickEvent, window, cx| {
+                this.execute_context_menu_command(command.clone(), window, cx);
+                cx.stop_propagation();
+                cx.notify();
+            },
+        ))
     })
     .child(context_menu_trailing_slot(None))
     .into_any_element()
@@ -7405,7 +7541,7 @@ fn address_suggestion_row(
         .active(|style| style.opacity(NAV_BUTTON_ACTIVE_OPACITY))
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+            cx.leaving_item(move |this, _: &MouseDownEvent, window, cx| {
                 this.navigate_to_address_suggestion_path(path.clone(), window, cx);
                 cx.stop_propagation();
                 cx.notify();
@@ -7630,7 +7766,7 @@ fn editable_directory_bar(
         .debug_selector(|| "directory-bar-input".to_owned())
         .key_context("ExplorerAddressInput")
         .on_action(cx.listener(ExplorerView::handle_address_edit))
-        .on_action(cx.listener(ExplorerView::handle_address_commit))
+        .on_action(cx.leaving_item(ExplorerView::handle_address_commit))
         .on_action(cx.listener(ExplorerView::handle_address_cancel))
         .on_action(cx.listener(ExplorerView::handle_address_backspace))
         .on_action(cx.listener(ExplorerView::handle_address_backspace_word))
@@ -7842,7 +7978,7 @@ fn directory_bar_label(
                 cx.notify();
             }
         }))
-        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+        .on_click(cx.leaving_item(move |this, _: &ClickEvent, _, cx| {
             this.navigate_to_directory_with_watcher(
                 navigation_target.clone(),
                 HistoryMode::Record,
@@ -13233,11 +13369,7 @@ mod tests {
         );
     }
 
-    #[gpui::test]
-    fn narrow_toolbar_scrolls_to_properties_and_keeps_sort_aligned(cx: &mut gpui::TestAppContext) {
-        let (_temp, _, cx) = test_view_entity(cx, &[]);
-        let width = gpui::px(400.0);
-        cx.simulate_resize(gpui::size(width, gpui::px(600.0)));
+    fn scroll_toolbar_right(cx: &mut gpui::VisualTestContext, width: gpui::Pixels) {
         let position = run_until_debug_bounds(cx, "utility-new").center();
         cx.simulate_mouse_move(position, None, Modifiers::default());
         cx.simulate_event(gpui::ScrollWheelEvent {
@@ -13246,6 +13378,14 @@ mod tests {
             ..Default::default()
         });
         cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn narrow_toolbar_scrolls_to_properties_and_keeps_sort_aligned(cx: &mut gpui::TestAppContext) {
+        let (_temp, _, cx) = test_view_entity(cx, &[]);
+        let width = gpui::px(400.0);
+        cx.simulate_resize(gpui::size(width, gpui::px(600.0)));
+        scroll_toolbar_right(cx, width);
         assert!(cx.debug_bounds("utility-properties").unwrap().right() <= width);
         click_toolbar_item(cx, "utility-sort");
         let sort = cx.debug_bounds("utility-sort").unwrap();
@@ -13313,11 +13453,20 @@ mod tests {
                     properties.left() - view_button.right(),
                     gap * 2.0 + gpui::px(1.0)
                 );
-                for (button, menu_row) in [
-                    (new, "utility-new-connect"),
-                    (sort, "utility-sort-name"),
-                    (view_button, "utility-large-icons"),
+                let details = cx.debug_bounds("utility-details-pane").unwrap();
+                for (selector, menu_row) in [
+                    ("utility-new", "utility-new-connect"),
+                    ("utility-sort", "utility-sort-name"),
+                    ("utility-view", "utility-large-icons"),
                 ] {
+                    // The pinned Details button reduces the space for scrolling commands.
+                    let mut button = cx.debug_bounds(selector).unwrap();
+                    if button.right() > details.left() {
+                        scroll_toolbar_right(cx, gpui::px(width));
+                        assert_eq!(cx.debug_bounds("utility-details-pane").unwrap(), details);
+                        button = cx.debug_bounds(selector).unwrap();
+                    }
+                    assert!(button.right() <= details.left());
                     cx.simulate_click(button.center(), Modifiers::default());
                     cx.run_until_parked();
                     let row = cx.debug_bounds(menu_row).expect("Menu row bounds");

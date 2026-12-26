@@ -163,19 +163,22 @@ fn recursive_search_query_is_ready(query: &str) -> bool {
 }
 
 impl ExplorerView {
+    pub(super) fn type_to_search_text<'a>(&self, event: &'a KeyDownEvent) -> Option<&'a str> {
+        if self.has_active_text_input() || event.keystroke.modifiers != Modifiers::none() {
+            return None;
+        }
+        event.keystroke.key_char.as_deref().filter(|text| {
+            !text.is_empty() && text.chars().all(|character| !character.is_control())
+        })
+    }
+
     pub(super) fn handle_type_to_search(
         &mut self,
         event: &KeyDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.has_active_text_input() || event.keystroke.modifiers != Modifiers::none() {
-            return;
-        }
-
-        let Some(text) = event.keystroke.key_char.as_deref().filter(|text| {
-            !text.is_empty() && text.chars().all(|character| !character.is_control())
-        }) else {
+        let Some(text) = self.type_to_search_text(event) else {
             return;
         };
 

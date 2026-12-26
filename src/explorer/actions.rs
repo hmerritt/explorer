@@ -33,6 +33,7 @@ actions!(
         OpenSelected,
         OpenSelectedInNewTab,
         OpenProperties,
+        ToggleDetailsPane,
         PropertiesOpenPrevious,
         PropertiesOpenNext,
         OpenSettings,

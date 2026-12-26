@@ -297,7 +297,11 @@ fn linux_caption_button(button: WindowCaptionButton) -> AnyElement {
                 WindowCaptionButton::Maximize | WindowCaptionButton::Restore => {
                     window.zoom_window()
                 }
-                WindowCaptionButton::Close => window.remove_window(),
+                WindowCaptionButton::Close => {
+                    if crate::explorer::may_close_window(window, cx) {
+                        window.remove_window();
+                    }
+                }
             }
             cx.stop_propagation();
         })

@@ -1062,6 +1062,8 @@ pub struct ViewSettings {
     pub address_slash: AddressSlash,
     #[serde(default = "default_date_format")]
     pub date_format: String,
+    pub details_pane: bool,
+    pub details_pane_width: u32,
     #[serde(default = "default_file_columns")]
     pub file_columns: FileColumnSettings,
     #[cfg(target_os = "windows")]
@@ -1250,6 +1252,8 @@ impl Default for ViewSettings {
             native_icons: true,
             show_extensions: true,
             show_folder_sizes: false,
+            details_pane: false,
+            details_pane_width: 360,
             show_dotfiles: true,
             show_hidden: false,
             sort: default_file_sort(),
@@ -1530,6 +1534,14 @@ pub(crate) fn set_show_hidden(value: bool, cx: &mut App) {
 
 pub(crate) fn set_show_dotfiles(value: bool, cx: &mut App) {
     update_settings(cx, |settings| settings.view.show_dotfiles = value);
+}
+
+pub(crate) fn set_details_pane(visible: bool, cx: &mut App) {
+    update_settings(cx, |settings| settings.view.details_pane = visible);
+}
+
+pub(crate) fn set_details_pane_width(width: u32, cx: &mut App) {
+    update_settings(cx, |settings| settings.view.details_pane_width = width);
 }
 
 pub(crate) fn set_show_folder_sizes(value: bool, cx: &mut App) {
@@ -4591,6 +4603,19 @@ mod tests {
                 .expect("deserialize settings");
 
         assert_eq!(settings.view.mode_media, FileViewMode::LargeIcons);
+    }
+
+    #[test]
+    fn details_pane_is_opt_in_and_size_round_trips() {
+        let mut settings: ExplorerSettings = serde_json::from_str(r#"{"view":{}}"#).unwrap();
+        assert!(!settings.view.details_pane);
+        assert_eq!(settings.view.details_pane_width, 360);
+        settings.view.details_pane = true;
+        settings.view.details_pane_width = 402;
+        let restored: ExplorerSettings =
+            serde_json::from_value(settings_document(&settings)).unwrap();
+        assert!(restored.view.details_pane);
+        assert_eq!(restored.view.details_pane_width, 402);
     }
 
     #[test]
