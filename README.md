@@ -97,13 +97,20 @@ scoop install hmerritt/explorer
 
 ### Media servers
 
-Choose **Media servers** in **Drives** or **Network**. Explorer searches the
-network and checks for a local dms server on port 1338. Select a result or
-enter a hostname, IP address, or address with a port such as `192.0.2.15:1338`.
-If the server uses a custom description path, enter its full URL.
+Choose **Connect** in **Drives** or **Network**, or use **New → Connect** from
+any folder. Expand **Search for media servers** to search the local network
+and check for a local dms server on port 1338. Selecting a result fills
+**Address** and suggests a name without replacing one you typed.
 
-Choose **Open** to browse once or **Save & open** to keep a Network shortcut.
-Inside a library, **Save to Network** saves the current folder.
+You can also enter an HTTP or HTTPS device description URL directly. For a
+hostname, IP address or address with a port such as `192.0.2.15:1338`, select
+**Media server** instead of the default **SFTP**. For SFTP, you can also
+enter an SSH config alias, `user@host` or `sftp://user@host/folder`.
+
+Choose **Connect** or press Enter. **Save to Network** is checked by default
+for SFTP and unchecked for media servers. Leave it unchecked to browse once,
+or check it to save a shortcut with an optional name. Inside a media library,
+**Save to Network** saves the current folder and **Edit location** updates it.
 
 ### Editing SFTP files
 

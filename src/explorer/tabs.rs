@@ -10650,14 +10650,8 @@ mod tests {
                 assert_eq!(options.display_id, display_id);
             }
             let dialog = background.update(app, |view, cx| {
-                super::super::remote_dialog::open_site_dialog(
-                    cx.entity(),
-                    view.dialog_placement,
-                    Some(&view.path),
-                    &view.sidebar_settings.remote,
-                    cx,
-                )
-                .unwrap()
+                view.open_connect_dialog(true, cx);
+                view.active_dialog_window.unwrap()
             });
             dialog
                 .update(app, |_, window, _| {

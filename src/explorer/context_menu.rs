@@ -867,7 +867,7 @@ impl ExplorerView {
             ContextMenuCommand::EjectMountedVolume { path } => {
                 self.eject_mounted_volume(path, cx);
             }
-            ContextMenuCommand::MediaLocation(path) => self.open_media_dialog(Some(path), cx),
+            ContextMenuCommand::MediaLocation(path) => self.open_media_location(path, cx),
             ContextMenuCommand::UnpinSidebar { configured_index } => {
                 crate::settings::unpin_sidebar_item(configured_index, cx);
             }

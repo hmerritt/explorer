@@ -901,6 +901,9 @@ impl ExplorerView {
     }
 
     fn show_toolbar_connect(&self) -> bool {
+        if self.is_media_view() {
+            return true;
+        }
         match self.active_sidebar_group() {
             Some(group) => matches!(group, SidebarGroupKind::Network | SidebarGroupKind::Drives),
             None => {
@@ -916,26 +919,6 @@ impl ExplorerView {
                     })
             }
         }
-    }
-
-    fn open_utility_connect_dialog(&mut self, prefill_current_path: bool, cx: &mut Context<Self>) {
-        self.open_utility_menu = None;
-        if self.active_dialog_window.is_none() {
-            let path = (prefill_current_path && !self.is_sidebar_group_view())
-                .then_some(self.path.as_path());
-            match super::remote_dialog::open_site_dialog(
-                cx.entity(),
-                self.dialog_placement,
-                path,
-                &self.sidebar_settings.remote,
-                cx,
-            ) {
-                Ok(handle) => self.active_dialog_window = Some(handle),
-                Err(error) => self.set_error_notice(error),
-            }
-        }
-        cx.stop_propagation();
-        cx.notify();
     }
 
     fn render_properties_utility_button(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -1102,27 +1085,10 @@ impl ExplorerView {
                     true,
                     None,
                     cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.open_utility_connect_dialog(true, cx);
+                        this.open_connect_dialog(true, cx);
                     }),
                 ))
             })
-            .when(
-                matches!(
-                    self.active_sidebar_group(),
-                    Some(SidebarGroupKind::Network | SidebarGroupKind::Drives)
-                ) || self.is_media_view(),
-                |this| {
-                    this.child(utility_dropdown_button(
-                        "utility-media-servers",
-                        None,
-                        Some("Media servers"),
-                        false,
-                        true,
-                        None,
-                        cx.listener(|this, _: &ClickEvent, _, cx| this.open_media_dialog(None, cx)),
-                    ))
-                },
-            )
             .when(self.is_media_view(), |this| {
                 let saved = self.has_media_bookmark(&self.path);
                 this.child(utility_dropdown_button(
@@ -1137,7 +1103,7 @@ impl ExplorerView {
                     true,
                     None,
                     cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.open_media_dialog(Some(this.path.clone()), cx)
+                        this.open_media_location(this.path.clone(), cx)
                     }),
                 ))
             })
@@ -1537,7 +1503,7 @@ impl ExplorerView {
                     Some(utility_menu_image_icon(FTP_CONNECT_ICON.clone())),
                     "Connect",
                     cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.open_utility_connect_dialog(false, cx);
+                        this.open_connect_dialog(false, cx);
                     }),
                 )),
             UtilityMenu::Sort => self.render_sort_menu(cx),

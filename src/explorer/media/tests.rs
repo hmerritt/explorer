@@ -577,7 +577,7 @@ fn interrupted_download_and_cancel_leave_no_partial_file() {
 }
 
 #[gpui::test]
-fn both_groups_offer_media_servers_next_to_sftp(cx: &mut gpui::TestAppContext) {
+fn media_and_both_groups_offer_one_connect_button(cx: &mut gpui::TestAppContext) {
     use crate::{explorer::test_support::test_view_entity, settings::SidebarGroupKind};
     let (_temp, view, cx) = test_view_entity(cx, &[]);
     cx.update(|_, app| {
@@ -593,6 +593,8 @@ fn both_groups_offer_media_servers_next_to_sftp(cx: &mut gpui::TestAppContext) {
     });
     cx.run_until_parked();
     assert!(cx.debug_bounds("utility-media-save").is_some());
+    assert!(cx.debug_bounds("utility-connect-sftp").is_some());
+    assert!(cx.debug_bounds("utility-media-servers").is_none());
     assert!(cx.debug_bounds("recursive-search-toggle").is_none());
     assert!(cx.debug_bounds("media-root").is_some());
     assert!(cx.debug_bounds("media-retry").is_some());
@@ -604,9 +606,8 @@ fn both_groups_offer_media_servers_next_to_sftp(cx: &mut gpui::TestAppContext) {
             })
         });
         cx.run_until_parked();
-        let connect = cx.debug_bounds("utility-connect-sftp").unwrap();
-        let media = cx.debug_bounds("utility-media-servers").unwrap();
-        assert!(connect.right() < media.left());
+        assert!(cx.debug_bounds("utility-connect-sftp").is_some());
+        assert!(cx.debug_bounds("utility-media-servers").is_none());
         assert!(cx.debug_bounds("utility-media-save").is_none());
     }
 }

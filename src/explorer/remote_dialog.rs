@@ -1,5 +1,5 @@
 use crate::dialog_height::DialogHeight;
-use std::{ops::Range, path::Path};
+use std::ops::Range;
 
 use gpui::{
     AnyElement, AnyWindowHandle, App, Bounds, ClickEvent, ClipboardItem, Context, CursorStyle,
@@ -21,21 +21,13 @@ use crate::explorer::{
     text_input::{EditableTextEditKind, EditableTextState},
     view::ExplorerView,
 };
-use crate::settings::RemoteSidebarItem;
 
 const DIALOG_WIDTH: f32 = 430.0;
 const DIALOG_PADDING: f32 = 20.0;
-const SITE_INITIAL_HEIGHT: f32 = 266.0;
 const CREDENTIALS_INITIAL_HEIGHT: f32 = 260.0;
 const HOST_KEY_INITIAL_HEIGHT: f32 = 240.0;
 
 enum RemoteDialogKind {
-    Site {
-        original: Option<crate::settings::RemoteSidebarItem>,
-        name: Entity<DialogTextInput>,
-        address: Entity<DialogTextInput>,
-        error: Option<String>,
-    },
     Credentials {
         id: u64,
         host: String,
@@ -55,7 +47,6 @@ struct RemoteDownloadDialog {
     explorer: WeakEntity<ExplorerView>,
     focus_handle: FocusHandle,
     completed: bool,
-    saving_site: bool,
     font: gpui::Font,
 }
 
@@ -65,67 +56,6 @@ pub(super) struct DialogTextInput {
     placeholder: SharedString,
     password: bool,
     borderless: bool,
-}
-
-pub(super) fn open_site_dialog(
-    explorer: Entity<ExplorerView>,
-    placement: super::dialog_placement::DialogPlacement,
-    path: Option<&Path>,
-    remote: &[RemoteSidebarItem],
-    cx: &mut Context<ExplorerView>,
-) -> Result<AnyWindowHandle, String> {
-    let (original, name, address) = site_dialog_initial_values(path, remote);
-    let mut options = remote_window_options("Connect to SFTP server", SITE_INITIAL_HEIGHT, cx);
-    placement.apply(&mut options);
-    cx.open_window(options, move |window, cx| {
-        let name = cx
-            .new(|cx| DialogTextInput::new(name, "Site name (optional)", false, cx.focus_handle()));
-        let address = cx.new(|cx| {
-            DialogTextInput::new(address, "sftp://user@host/folder", false, cx.focus_handle())
-        });
-        address.read(cx).focus_handle.focus(window);
-        cx.new(|cx| {
-            cx.on_release(|dialog: &mut RemoteDownloadDialog, cx| dialog.release(cx))
-                .detach();
-            RemoteDownloadDialog::new(
-                RemoteDialogKind::Site {
-                    original,
-                    name,
-                    address,
-                    error: None,
-                },
-                explorer.downgrade(),
-                cx.focus_handle(),
-                cx,
-            )
-        })
-    })
-    .map(Into::into)
-    .map_err(|e| e.to_string())
-}
-
-fn site_dialog_initial_values(
-    path: Option<&Path>,
-    remote: &[RemoteSidebarItem],
-) -> (Option<RemoteSidebarItem>, String, String) {
-    let location = path.and_then(super::remote_fs::RemoteLocation::from_provider);
-    let original = location.as_ref().and_then(|location| {
-        remote
-            .iter()
-            .find(|item| {
-                item.endpoint().is_ok_and(|site| site == location.site)
-                    && item.path.trim_end_matches('/') == location.path.trim_end_matches('/')
-            })
-            .cloned()
-    });
-    let name = original
-        .as_ref()
-        .and_then(|item| item.label.clone())
-        .unwrap_or_default();
-    let address = location
-        .map(|loc| loc.address())
-        .unwrap_or_else(|| "sftp://".into());
-    (original, name, address)
 }
 
 pub(super) fn open_remote_credentials_dialog(
@@ -244,7 +174,6 @@ impl RemoteDownloadDialog {
             explorer,
             focus_handle,
             completed: false,
-            saving_site: false,
             font: crate::settings::current_app_font(cx),
         };
         cx.observe_global::<crate::settings::SettingsState>(|this, cx| {
@@ -257,44 +186,6 @@ impl RemoteDownloadDialog {
 
     fn submit(&mut self, _: &RenameCommit, window: &mut Window, cx: &mut Context<Self>) {
         match &self.kind {
-            RemoteDialogKind::Site {
-                name,
-                address,
-                original,
-                ..
-            } => {
-                let input = address.read(cx).text.content.trim().to_owned();
-                let input = if input.contains("://") {
-                    input
-                } else {
-                    format!("sftp://{input}")
-                };
-                if self.saving_site {
-                    return;
-                }
-                let result = super::remote_fs::RemoteLocation::parse(&input).and_then(|location| {
-                    let label = name.read(cx).text.content.trim().to_owned();
-                    let item = crate::settings::RemoteSidebarItem {
-                        address: location.site.trim_end_matches('/').into(),
-                        path: location.path.clone(),
-                        label: (!label.is_empty()).then_some(label),
-                    };
-                    let saved = crate::settings::update_remote_sidebar_item(
-                        original.as_ref(),
-                        Some(item),
-                        cx,
-                    )?;
-                    Ok((saved, location))
-                });
-                match result {
-                    Ok((saved, location)) => {
-                        self.finish_site_save(saved, Some(location), window, cx)
-                    }
-                    Err(error) => self.show_site_error(error, cx),
-                }
-                cx.stop_propagation();
-                return;
-            }
             RemoteDialogKind::Credentials {
                 id,
                 username,
@@ -336,52 +227,6 @@ impl RemoteDownloadDialog {
         cx.stop_propagation();
     }
 
-    fn show_site_error(&mut self, message: String, cx: &mut Context<Self>) {
-        if let RemoteDialogKind::Site { error, .. } = &mut self.kind {
-            *error = Some(message);
-        }
-        cx.notify();
-    }
-
-    fn finish_site_save(
-        &mut self,
-        saved: gpui::Task<Result<(), String>>,
-        location: Option<super::remote_fs::RemoteLocation>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.saving_site = true;
-        cx.spawn_in(window, async move |this, cx| {
-            let saved = saved.await;
-            let _ = this.update_in(cx, |dialog, window, cx| {
-                dialog.saving_site = false;
-                if let Err(error) = saved {
-                    dialog.show_site_error(error, cx);
-                    return;
-                }
-                if let Some(location) = location {
-                    dialog.completed = true;
-                    let _ = dialog.explorer.update(cx, |explorer, cx| {
-                        explorer.active_dialog_window = None;
-                        explorer.navigate_to_directory_with_watcher(
-                            location.provider_path(),
-                            super::navigation::HistoryMode::Record,
-                            cx,
-                        );
-                        cx.notify();
-                    });
-                    window.remove_window();
-                } else {
-                    let _ = dialog.explorer.update(cx, |view, cx| {
-                        view.reload_with_entry_metadata_resolution(cx)
-                    });
-                    dialog.cancel_inner(window, cx);
-                }
-            });
-        })
-        .detach();
-    }
-
     fn cancel(&mut self, _: &RenameCancel, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_inner(window, cx);
         cx.stop_propagation();
@@ -390,11 +235,6 @@ impl RemoteDownloadDialog {
     fn cancel_inner(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.completed = true;
         let id = match &self.kind {
-            RemoteDialogKind::Site { .. } => {
-                self.clear_site_dialog(cx);
-                window.remove_window();
-                return;
-            }
             RemoteDialogKind::Credentials { id, .. } | RemoteDialogKind::HostKey { id, .. } => *id,
         };
         let _ = self.explorer.update(cx, |explorer, cx| {
@@ -412,7 +252,6 @@ impl RemoteDownloadDialog {
             RemoteDialogKind::Credentials {
                 username, password, ..
             } => (username, password),
-            RemoteDialogKind::Site { name, address, .. } => (name, address),
             _ => return,
         };
         if username.read(cx).focus_handle.is_focused(window) {
@@ -428,79 +267,12 @@ impl RemoteDownloadDialog {
             return;
         }
         let id = match &self.kind {
-            RemoteDialogKind::Site { .. } => {
-                self.clear_site_dialog(cx);
-                return;
-            }
             RemoteDialogKind::Credentials { id, .. } | RemoteDialogKind::HostKey { id, .. } => *id,
         };
         let _ = self.explorer.update(cx, |explorer, cx| {
             explorer.cancel_remote_prompt(id, cx);
             cx.notify();
         });
-    }
-
-    fn clear_site_dialog(&self, cx: &mut App) {
-        let _ = self.explorer.update(cx, |explorer, cx| {
-            explorer.active_dialog_window = None;
-            cx.notify();
-        });
-    }
-
-    fn render_site(
-        &self,
-        name: Entity<DialogTextInput>,
-        address: Entity<DialogTextInput>,
-        error: Option<String>,
-        cx: &mut Context<Self>,
-    ) -> (AnyElement, AnyElement) {
-        let body = div()
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .child(div().text_size(px(16.0)).child("Connect to SFTP server"))
-            .child("Use a server address or an alias from your SSH config.")
-            .child("Site name")
-            .child(name)
-            .child("Address")
-            .child(address)
-            .when_some(error, |this, error| {
-                this.child(div().text_color(rgb(0x9b1c1c)).child(error))
-            })
-            .into_any_element();
-        let actions = div()
-            .flex()
-            .justify_end()
-            .gap(px(8.0))
-            .mt(px(18.0))
-            .child(
-                remote_button("site-forget", "Forget site").on_click(cx.listener(
-                    |this, _: &ClickEvent, window, cx| {
-                        if let RemoteDialogKind::Site { original, .. } = &this.kind
-                            && !this.saving_site
-                        {
-                            match crate::settings::update_remote_sidebar_item(
-                                original.as_ref(),
-                                None,
-                                cx,
-                            ) {
-                                Ok(saved) => this.finish_site_save(saved, None, window, cx),
-                                Err(error) => this.show_site_error(error, cx),
-                            }
-                        }
-                    },
-                )),
-            )
-            .child(
-                remote_button("site-connect", "Connect").on_click(cx.listener(
-                    |this, _: &ClickEvent, window, cx| this.submit(&RenameCommit, window, cx),
-                )),
-            )
-            .child(remote_button("site-cancel", "Cancel").on_click(
-                cx.listener(|this, _: &ClickEvent, window, cx| this.cancel_inner(window, cx)),
-            ))
-            .into_any_element();
-        (body, actions)
     }
 
     fn render_credentials(
@@ -613,12 +385,6 @@ impl RemoteDownloadDialog {
 impl Render for RemoteDownloadDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (body, actions) = match &self.kind {
-            RemoteDialogKind::Site {
-                name,
-                address,
-                error,
-                ..
-            } => self.render_site(name.clone(), address.clone(), error.clone(), cx),
             RemoteDialogKind::Credentials {
                 host,
                 message,
@@ -710,6 +476,15 @@ impl DialogTextInput {
 
     pub(super) fn content(&self) -> &str {
         &self.text.content
+    }
+
+    #[cfg(test)]
+    pub(super) fn placeholder(&self) -> &str {
+        &self.placeholder
+    }
+
+    pub(super) fn set_placeholder(&mut self, placeholder: impl Into<SharedString>) {
+        self.placeholder = placeholder.into();
     }
 
     pub(super) fn set_content(&mut self, content: String, select_all: bool) {
@@ -1243,195 +1018,6 @@ impl Element for RemoteTextElement {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::explorer::{
-        filesystem::NetworkDriveState,
-        remote_fs::RemoteLocation,
-        sidebar::{SidebarItem, SidebarItemKind},
-        test_support::TempDir,
-    };
-    use crate::settings::SidebarGroupKind;
-    use crate::settings::{ExplorerSettings, SettingsState};
-
-    #[gpui::test]
-    fn connect_menu_starts_fresh_and_toolbar_prefills_saved_site(cx: &mut gpui::TestAppContext) {
-        let temp = TempDir::new();
-        cx.set_global(SettingsState::for_test(ExplorerSettings::default()));
-        let path = temp.path().to_path_buf();
-        let (view, cx) = cx.add_window_view(move |window, cx| {
-            let focus = cx.focus_handle();
-            focus.focus(window);
-            let mut view = ExplorerView::new_with_focus_handle_for_test(path, focus);
-            view.sidebar_sections.network_drives.clear();
-            view
-        });
-        let address = "sftp://alice@example.com:2222/team";
-        let remote = RemoteLocation::parse(address).unwrap();
-        let saved = RemoteSidebarItem {
-            address: remote.site.trim_end_matches('/').to_owned(),
-            path: remote.path.clone(),
-            label: Some("Team files".into()),
-        };
-        cx.run_until_parked();
-        assert!(cx.debug_bounds("explorer-sidebar-group-network").is_none());
-        assert!(cx.debug_bounds("utility-connect-sftp").is_none());
-
-        let click = |cx: &mut gpui::VisualTestContext, selector: &'static str| {
-            let position = cx.debug_bounds(selector).expect(selector).center();
-            cx.simulate_click(position, gpui::Modifiers::default());
-            cx.run_until_parked();
-        };
-        let check_dialog = |cx: &mut gpui::VisualTestContext, prefilled: bool| {
-            assert_eq!(cx.windows().len(), 2);
-            let dialog = cx.read_entity(&view, |view, _| {
-                assert!(view.open_utility_menu.is_none());
-                view.active_dialog_window.unwrap()
-            });
-            cx.cx.update(|app| {
-                dialog
-                    .downcast::<RemoteDownloadDialog>()
-                    .unwrap()
-                    .update(app, |dialog, window, cx| {
-                        let RemoteDialogKind::Site {
-                            original,
-                            name,
-                            address: input,
-                            ..
-                        } = &dialog.kind
-                        else {
-                            panic!("expected the SFTP site dialog");
-                        };
-                        assert_eq!(original.as_ref(), prefilled.then_some(&saved));
-                        assert_eq!(
-                            name.read(cx).text.content.as_str(),
-                            if prefilled { "Team files" } else { "" }
-                        );
-                        assert_eq!(
-                            input.read(cx).text.content.as_str(),
-                            if prefilled { address } else { "sftp://" }
-                        );
-                        window.remove_window();
-                    })
-                    .unwrap();
-            });
-            cx.run_until_parked();
-            assert_eq!(cx.windows().len(), 1);
-        };
-
-        click(cx, "utility-new");
-        let connect = cx.debug_bounds("utility-new-connect").unwrap();
-        for row in [
-            "utility-new-folder",
-            "utility-new-file",
-            "utility-new-shortcut",
-        ] {
-            assert!(cx.debug_bounds(row).unwrap().bottom() < connect.top());
-        }
-        click(cx, "utility-new-connect");
-        check_dialog(cx, false);
-
-        cx.update(|_, app| {
-            view.update(app, |view, cx| {
-                view.path = remote.provider_path();
-                view.sidebar_settings.remote = vec![saved.clone()];
-                view.sidebar_sections.network_drives = vec![SidebarItem {
-                    path: view.path.clone(),
-                    label: "Team files".into(),
-                    kind: SidebarItemKind::Remote(NetworkDriveState::Disconnected),
-                    configured_index: None,
-                }];
-                cx.notify();
-            });
-        });
-        cx.run_until_parked();
-        click(cx, "utility-connect-sftp");
-        check_dialog(cx, true);
-        click(cx, "utility-new");
-        click(cx, "utility-new-connect");
-        check_dialog(cx, false);
-
-        cx.update(|_, app| {
-            view.update(app, |view, cx| {
-                view.navigate_to_sidebar_group(SidebarGroupKind::Network, cx);
-                cx.notify();
-            });
-        });
-        cx.run_until_parked();
-        click(cx, "utility-connect-sftp");
-        check_dialog(cx, false);
-        click(cx, "utility-new");
-        let menu = cx.debug_bounds("utility-menu").unwrap();
-        let connect = cx.debug_bounds("utility-new-connect").unwrap();
-        assert!(connect.top() - menu.top() <= px(8.0));
-        assert!(menu.bottom() - connect.bottom() <= px(8.0));
-        click(cx, "utility-new-connect");
-        check_dialog(cx, false);
-    }
-
-    #[gpui::test]
-    fn site_dialog_fits_actions_with_and_without_wrapped_error(cx: &mut gpui::TestAppContext) {
-        let settings = ExplorerSettings::default();
-        cx.set_global(SettingsState::for_test(settings.clone()));
-        let path = Path::new("local-folder");
-        let explorer = cx.new(|cx| {
-            ExplorerView::new_unloaded_with_settings_for_test(
-                path.to_path_buf(),
-                Some(cx.focus_handle()),
-                &settings,
-            )
-        });
-        let window = explorer.update(cx, |_, cx| {
-            open_site_dialog(explorer.clone(), Default::default(), Some(path), &[], cx).unwrap()
-        });
-        let dialog = window.downcast::<RemoteDownloadDialog>().unwrap();
-        let mut cx = gpui::VisualTestContext::from_window(window, cx);
-
-        let check_bottom_padding = |cx: &mut gpui::VisualTestContext| {
-            let height = crate::dialog_height::settle_dialog_height(cx).height;
-            for id in ["site-forget", "site-connect", "site-cancel"] {
-                let bottom = cx.debug_bounds(id).unwrap().bottom();
-                assert!((height - bottom - px(DIALOG_PADDING)).abs() <= px(1.0));
-            }
-            height
-        };
-
-        let initial_height = check_bottom_padding(&mut cx);
-        dialog
-            .update(&mut cx, |dialog, _, cx| {
-                let RemoteDialogKind::Site { error, .. } = &mut dialog.kind else {
-                    panic!("expected the SFTP site dialog");
-                };
-                *error = Some("Could not save the site settings. ".repeat(8));
-                cx.notify();
-            })
-            .unwrap();
-        assert!(check_bottom_padding(&mut cx) >= initial_height + px(46.0));
-    }
-
-    #[test]
-    fn local_folder_starts_with_blank_site_name_and_address() {
-        let (original, name, address) =
-            site_dialog_initial_values(Some(Path::new("local-folder")), &[]);
-        assert!(original.is_none());
-        assert!(name.is_empty());
-        assert_eq!(address, "sftp://");
-    }
-
-    #[test]
-    fn saved_sftp_location_prefills_site_name_and_address() {
-        let location =
-            super::super::remote_fs::RemoteLocation::parse("sftp://alice@example.com:2222/team")
-                .unwrap();
-        let saved = RemoteSidebarItem {
-            address: location.site.trim_end_matches('/').to_owned(),
-            path: location.path.clone(),
-            label: Some("Team files".to_owned()),
-        };
-        let (original, name, address) =
-            site_dialog_initial_values(Some(&location.provider_path()), &[saved.clone()]);
-        assert_eq!(original, Some(saved));
-        assert_eq!(name, "Team files");
-        assert_eq!(address, "sftp://alice@example.com:2222/team");
-    }
 
     #[test]
     fn password_display_never_contains_the_password() {
