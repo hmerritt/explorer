@@ -948,6 +948,16 @@ impl ExplorerView {
         )
     }
 
+    #[cfg(target_os = "windows")]
+    fn can_open_file_locksmith(&self) -> bool {
+        super::file_locksmith::eligible(
+            self.selection
+                .selected_indices
+                .iter()
+                .filter_map(|index| self.entries.get(*index).map(|entry| entry.path.as_path())),
+        )
+    }
+
     fn render_utility_bar(
         &self,
         sidebar_auto_hide_active: bool,
@@ -969,6 +979,32 @@ impl ExplorerView {
         let can_mount = self.selected_mountable_image_path().is_some();
         let can_mutate_location = self.can_mutate_current_location();
         let can_paste = can_mutate_location && super::clipboard::clipboard_can_paste(cx);
+
+        #[cfg(target_os = "windows")]
+        let locksmith = cx
+            .try_global::<SettingsState>()
+            .is_none_or(|settings| settings.value.view.file_locksmith)
+            .then(|| {
+                utility_icon_button(
+                    "utility-file-locksmith",
+                    super::icons::FILE_LOCKSMITH_ICON.clone(),
+                    "File Locksmith",
+                    self.can_open_file_locksmith(),
+                    cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.close_context_menu();
+                        this.open_utility_menu = None;
+                        if this.commit_active_rename_before_interaction(window, cx)
+                            && this.can_open_file_locksmith()
+                        {
+                            super::file_locksmith::open(this.selected_paths(), window, cx);
+                        }
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                )
+            });
+        #[cfg(not(target_os = "windows"))]
+        let locksmith: Option<AnyElement> = None;
 
         div()
             .id("utility-bar-actions")
@@ -1090,6 +1126,7 @@ impl ExplorerView {
                     cx.notify();
                 }),
             ))
+            .children(locksmith)
             .child(utility_icon_button(
                 "utility-delete",
                 DELETE_ICON.clone(),
@@ -13091,6 +13128,32 @@ mod tests {
             );
             assert_eq!(view.show_toolbar_connect(), visible, "{group:?}");
         }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[gpui::test]
+    fn file_locksmith_follows_settings_and_local_selection(cx: &mut gpui::TestAppContext) {
+        let (_temp, view, cx) = test_view_entity(cx, &["a.txt", "b.txt"]);
+        let lock = run_until_debug_bounds(cx, "utility-file-locksmith");
+        let rename = cx.debug_bounds("utility-rename").unwrap();
+        let delete = cx.debug_bounds("utility-delete").unwrap();
+        assert!(rename.right() < lock.left() && lock.right() < delete.left());
+        cx.update(|_, app| {
+            app.global_mut::<SettingsState>().value.view.file_locksmith = false;
+            view.update(app, |view, cx| {
+                assert!(!view.can_open_file_locksmith());
+                view.select_all_entries();
+                assert!(view.can_open_file_locksmith());
+                view.entries[1].path = PathBuf::from(r"\\server\share\b.txt");
+                assert!(!view.can_open_file_locksmith());
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            cx.debug_bounds("utility-delete").unwrap().left(),
+            lock.left()
+        );
     }
 
     #[gpui::test]

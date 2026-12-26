@@ -178,6 +178,8 @@ svg_icon!(DELETE_ICON, "utility", "delete.svg");
 svg_icon!(DETAILS_ICON, "utility", "details.svg");
 svg_icon!(EJECT_ICON, "utility", "eject.svg");
 svg_icon!(EXTRACT_ICON, "utility", "extract.svg");
+#[cfg(target_os = "windows")]
+svg_icon!(FILE_LOCKSMITH_ICON, "utility", "file_locksmith.svg");
 svg_icon!(
     FAVORITE_PIN_REMOVE_ICON,
     "utility",

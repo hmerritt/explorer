@@ -80,6 +80,10 @@ pub fn run() {
     performance::startup::initialize();
     let args = std::env::args_os().collect::<Vec<_>>();
     #[cfg(target_os = "windows")]
+    if explorer::file_locksmith::handle_startup(&args) {
+        return;
+    }
+    #[cfg(target_os = "windows")]
     let args = match {
         let _span = startup_trace::Span::new("installer_lifecycle");
         windows_squirrel::handle_startup(args)

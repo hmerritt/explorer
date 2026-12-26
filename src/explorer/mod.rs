@@ -22,6 +22,8 @@ mod entry;
 mod epub_hover_preview;
 mod explorer_fs;
 mod file_commands;
+#[cfg(target_os = "windows")]
+pub(crate) mod file_locksmith;
 mod filesystem;
 mod folder_size;
 mod folder_views;

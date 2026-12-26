@@ -53,7 +53,7 @@ pub(super) enum WinScpDropBridgeResult {
     Committed,
 }
 
-struct OwnedHandle(HANDLE);
+pub(super) struct OwnedHandle(pub(super) HANDLE);
 
 impl Drop for OwnedHandle {
     fn drop(&mut self) {
@@ -452,6 +452,23 @@ pub(super) fn shell_execute_file_with_class_key_request(
 
 pub(super) fn execute_shell_request(request: &mut ShellExecuteRequest) -> io::Result<bool> {
     shell_execute_result(unsafe { ShellExecuteExW(request.execute_info_mut()) })
+}
+
+pub(super) fn run_current_exe_elevated(
+    parameters: &OsStr,
+    parent: Option<HWND>,
+) -> io::Result<bool> {
+    let exe = std::env::current_exe()?;
+    let mut request =
+        shell_execute_file_request(&exe, OsStr::new("runas"), None, true, true, parent);
+    let parameters = null_terminated_wide(parameters);
+    if parameters.len() + request._file.len() + 4 > 32767 {
+        return Err(io::Error::other(
+            "Select fewer items to restart as administrator.",
+        ));
+    }
+    request.execute_info.lpParameters = PCWSTR(parameters.as_ptr());
+    execute_shell_request_with_com(&mut request)
 }
 
 pub(super) fn execute_shell_request_with_com(

@@ -1042,6 +1042,8 @@ pub struct ViewSettings {
     pub date_format: String,
     #[serde(default = "default_file_columns")]
     pub file_columns: FileColumnSettings,
+    #[cfg(target_os = "windows")]
+    pub file_locksmith: bool,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[serde(default = "default_filesystem_name")]
     pub filesystem_name: String,
@@ -1211,6 +1213,8 @@ impl Default for ViewSettings {
             address_slash: AddressSlash::Forward,
             date_format: default_date_format(),
             file_columns: default_file_columns(),
+            #[cfg(target_os = "windows")]
+            file_locksmith: true,
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             filesystem_name: default_filesystem_name(),
             font: default_font(),
@@ -4258,6 +4262,24 @@ mod tests {
         );
         assert!(document["app"]["start"].is_string());
         let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn file_locksmith_defaults_on_and_round_trips() {
+        for (json, enabled) in [
+            (r#"{}"#, true),
+            (r#"{"view":{"show_hidden":true}}"#, true),
+            (r#"{"view":{"file_locksmith":true}}"#, true),
+            (r#"{"view":{"file_locksmith":false}}"#, false),
+        ] {
+            let settings: ExplorerSettings = serde_json::from_str(json).unwrap();
+            assert_eq!(settings.view.file_locksmith, enabled);
+            assert_eq!(
+                serde_json::to_value(settings).unwrap()["view"]["file_locksmith"],
+                enabled
+            );
+        }
     }
 
     #[cfg(target_os = "windows")]
