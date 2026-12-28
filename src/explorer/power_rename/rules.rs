@@ -367,6 +367,7 @@ impl Rules {
         let source = Source::new(item.clone());
         self.process(
             &Tokens {
+                cancelled: &|| false,
                 source: &source,
                 now: date.unwrap_or_default(),
                 index: 1,
@@ -386,7 +387,7 @@ impl Rules {
         feedback: &mut Feedback,
         number: bool,
     ) -> Result<String, String> {
-        let Some(proposal) = self.prepare(tokens, feedback)? else {
+        let Some(proposal) = self.prepare(tokens, feedback, None)? else {
             return Ok(tokens.source.entry.name.clone());
         };
         let value = if number && self.number != Placement::Off {
@@ -398,23 +399,7 @@ impl Rules {
         Ok(proposal.finish(self, value.as_deref()))
     }
 
-    pub fn prepare<'a>(
-        &self,
-        tokens: &Tokens<'a>,
-        feedback: &mut Feedback,
-    ) -> Result<Option<Proposal<'a>>, String> {
-        let item = &tokens.source.entry;
-        let protected = hidden_rename_suffix(item, true);
-        let suffix = hidden_rename_suffix(item, false);
-        let split = item.name.len() - suffix.as_deref().map_or(0, str::len);
-        let (before, input, after) = match self.scope {
-            Scope::Extension if protected.is_some() || suffix.is_none() => {
-                return Ok(None);
-            }
-            Scope::Extension => (&item.name[..split], &item.name[split + 1..], ""),
-            Scope::Both if protected.is_none() => ("", item.name.as_str(), ""),
-            _ => ("", &item.name[..split], &item.name[split..]),
-        };
+    fn transform_text(&self, input: &str, feedback: &mut Feedback) -> Result<String, String> {
         let mut name = input.to_owned();
         if let Some(regex) = &self.regex {
             let had_text = !name.is_empty();
@@ -454,6 +439,38 @@ impl Rules {
         }
         name = self.removal.apply(name, &self.left, &self.right);
         name = self.cleanup.apply(name);
+        Ok(name)
+    }
+
+    pub fn prepare<'a>(
+        &self,
+        tokens: &Tokens<'a>,
+        feedback: &mut Feedback,
+        cached: Option<&mut Option<String>>,
+    ) -> Result<Option<Proposal<'a>>, String> {
+        let item = &tokens.source.entry;
+        let protected = hidden_rename_suffix(item, true);
+        let suffix = hidden_rename_suffix(item, false);
+        let split = item.name.len() - suffix.as_deref().map_or(0, str::len);
+        let (before, input, after) = match self.scope {
+            Scope::Extension if protected.is_some() || suffix.is_none() => {
+                return Ok(None);
+            }
+            Scope::Extension => (&item.name[..split], &item.name[split + 1..], ""),
+            Scope::Both if protected.is_none() => ("", item.name.as_str(), ""),
+            _ => ("", &item.name[..split], &item.name[split..]),
+        };
+        let mut name = match cached {
+            Some(slot) => match slot {
+                Some(name) => name.clone(),
+                None => {
+                    let name = self.transform_text(input, feedback)?;
+                    *slot = Some(name.clone());
+                    name
+                }
+            },
+            None => self.transform_text(input, feedback)?,
+        };
         if !self.insert.is_empty() {
             match self.anchor {
                 Anchor::Position => place(
@@ -494,11 +511,21 @@ impl Rules {
             feedback.add.get_or_insert_with(|| name.clone());
         }
         if self.date != Placement::Off {
-            let read = |source| tokens.source.date(source, tokens.now, self.utc);
-            let date = match self.fixed.or_else(|| read(self.source)) {
+            let read = |source| {
+                tokens
+                    .source
+                    .checked_date(source, tokens.now, self.utc, tokens.cancelled)
+            };
+            let primary = if self.fixed.is_some() {
+                Ok(self.fixed)
+            } else {
+                read(self.source)
+            };
+            let date = match primary.as_ref().ok().copied().flatten() {
                 Some(date) => date,
                 None => match self.fallback {
                     Fallback::Error => {
+                        primary?;
                         return Err(
                             "Date unavailable. Choose a fallback or exclude this item.".into()
                         );
@@ -508,7 +535,7 @@ impl Rules {
                         return Ok(None);
                     }
                     Fallback::Use(alt) => {
-                        let date = read(alt).ok_or("Both dates unavailable.")?;
+                        let date = read(alt)?.ok_or("Both dates unavailable.")?;
                         feedback.fallback += 1;
                         date
                     }

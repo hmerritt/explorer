@@ -16,7 +16,6 @@ pub(super) struct Source {
     identity: Arc<OnceLock<String>>,
     info: OnceLock<Info>,
     error: Mutex<Option<(Instant, String)>>,
-    provider_photo: OnceLock<Photo>,
     photo: OnceLock<Option<NaiveDateTime>>,
     dimensions: OnceLock<Option<(u32, u32)>>,
 }
@@ -35,7 +34,6 @@ impl Source {
             identity: Arc::default(),
             info: OnceLock::new(),
             error: Mutex::default(),
-            provider_photo: OnceLock::new(),
             photo: OnceLock::new(),
             dimensions: OnceLock::new(),
         }
@@ -97,35 +95,64 @@ impl Source {
         Ok(self.info.get_or_init(|| info))
     }
 
-    // EXIF and dimensions share a single bounded provider read. Only the
-    // extracted values are retained, never the image bytes.
-    fn provider_photo(&self) -> Option<&Photo> {
+    // Cache only definitive answers. An interrupted read or a transport error
+    // must not permanently turn into "no metadata" on the next edit.
+    fn read_provider(&self, need_date: bool, cancelled: &dyn Fn() -> bool) -> Result<(), String> {
         let path = &self.entry.path;
-        if !remote::is_remote(path) && !portable::is_portable_path(path) {
-            return None;
+        if cancelled() {
+            return Err("Cancelled".into());
         }
-        Some(self.provider_photo.get_or_init(|| {
-            let Some(bytes) = provider_header(self) else {
-                return Photo::default();
-            };
-            let taken = read_date(&mut Cursor::new(&bytes));
-            let dimensions = image::ImageReader::new(Cursor::new(bytes))
-                .with_guessed_format()
-                .ok()
-                .and_then(|r| r.into_dimensions().ok());
-            Photo { taken, dimensions }
-        }))
+        let photo = if portable::is_portable_path(path) {
+            let bytes = portable::photo_header(path, INITIAL_HEADER)?;
+            let mut photo = Photo::parse(&bytes);
+            if !photo.sufficient(need_date)
+                && bytes.len() == INITIAL_HEADER as usize
+                && !cancelled()
+            {
+                photo = Photo::parse(&portable::photo_header(path, HEADER_LIMIT)?);
+            }
+            photo
+        } else {
+            let location = remote::RemoteLocation::from_provider(path)
+                .ok_or("Remote location unavailable.")?;
+            let length = self
+                .info()?
+                .size
+                .ok_or("Image size unavailable.")?
+                .min(HEADER_LIMIT as u64) as usize;
+            remote::runtime()
+                .block_on(remote_header(location, length, need_date, cancelled))
+                .map_err(|e| format!("Could not read the remote image. {e}"))?
+        };
+        if cancelled() {
+            return Err("Cancelled".into());
+        }
+        if need_date || photo.taken.is_some() {
+            let _ = self.photo.set(photo.taken);
+        }
+        if !need_date || photo.dimensions.is_some() {
+            let _ = self.dimensions.set(photo.dimensions);
+        }
+        Ok(())
     }
 
+    #[cfg(test)]
     pub fn dimensions(&self) -> Option<(u32, u32)> {
-        *self.dimensions.get_or_init(|| {
-            if self.entry.is_directory_like() {
-                return None;
-            }
+        self.image_dimensions(&|| false).ok().flatten()
+    }
+
+    pub fn image_dimensions(
+        &self,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Option<(u32, u32)>, String> {
+        if self.entry.is_directory_like() {
+            return Ok(None);
+        }
+        if self.dimensions.get().is_none() && !self.is_local() {
+            self.read_provider(false, cancelled)?;
+        }
+        Ok(*self.dimensions.get_or_init(|| {
             let path = &self.entry.path;
-            if let Some(photo) = self.provider_photo() {
-                return photo.dimensions;
-            }
             if !fs::symlink_metadata(path).ok()?.is_file() {
                 return None;
             }
@@ -135,7 +162,27 @@ impl Source {
                 .ok()?
                 .into_dimensions()
                 .ok()
-        })
+        }))
+    }
+
+    pub fn checked_date(
+        &self,
+        source: DateSource,
+        now: NaiveDateTime,
+        utc: bool,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Option<NaiveDateTime>, String> {
+        if source == DateSource::Taken
+            && !self.entry.is_directory_like()
+            && self.photo.get().is_none()
+            && !self.is_local()
+        {
+            self.read_provider(true, cancelled)?;
+        }
+        if matches!(source, DateSource::Created | DateSource::Modified) {
+            self.info()?;
+        }
+        Ok(self.date(source, now, utc))
     }
 
     pub fn date(&self, source: DateSource, now: NaiveDateTime, utc: bool) -> Option<NaiveDateTime> {
@@ -154,9 +201,6 @@ impl Source {
                 return *self.photo.get_or_init(|| {
                     if self.entry.is_directory_like() {
                         return None;
-                    }
-                    if let Some(photo) = self.provider_photo() {
-                        return photo.taken;
                     }
                     photo_date(&self.entry)
                 });
@@ -225,22 +269,31 @@ pub(super) fn inspect(path: &Path, name: &str) -> Result<Info, String> {
 // the rule can use its configured fallback for missing metadata.
 const HEADER_LIMIT: u32 = 2 * 1024 * 1024;
 
-fn provider_header(source: &Source) -> Option<Vec<u8>> {
-    let path = &source.entry.path;
-    if portable::is_portable_path(path) {
-        return portable::photo_header(path, HEADER_LIMIT).ok();
-    }
-    let location = remote::RemoteLocation::from_provider(path)?;
-    let length = source.size()?.min(HEADER_LIMIT as u64) as usize;
-    remote::runtime()
-        .block_on(remote_header(location, length))
-        .ok()
-}
+const INITIAL_HEADER: u32 = 16 * 1024;
 
 #[derive(Default)]
 struct Photo {
     taken: Option<NaiveDateTime>,
     dimensions: Option<(u32, u32)>,
+}
+
+impl Photo {
+    fn parse(bytes: &[u8]) -> Self {
+        Self {
+            taken: read_date(&mut Cursor::new(bytes)),
+            dimensions: image::ImageReader::new(Cursor::new(bytes))
+                .with_guessed_format()
+                .ok()
+                .and_then(|r| r.into_dimensions().ok()),
+        }
+    }
+    fn sufficient(&self, need_date: bool) -> bool {
+        if need_date {
+            self.taken.is_some()
+        } else {
+            self.dimensions.is_some()
+        }
+    }
 }
 
 fn photo_date(entry: &FileEntry) -> Option<NaiveDateTime> {
@@ -269,7 +322,12 @@ fn read_date(input: &mut (impl io::BufRead + io::Seek)) -> Option<NaiveDateTime>
     .ok()
 }
 
-async fn remote_header(loc: remote::RemoteLocation, length: usize) -> io::Result<Vec<u8>> {
+async fn remote_header(
+    loc: remote::RemoteLocation,
+    length: usize,
+    need_date: bool,
+    cancelled: &dyn Fn() -> bool,
+) -> io::Result<Photo> {
     use russh_sftp::protocol::{FileAttributes, OpenFlags};
     let session = remote::session(&loc.site, 0).await?;
     let handle = session
@@ -278,26 +336,60 @@ async fn remote_header(loc: remote::RemoteLocation, length: usize) -> io::Result
         .await
         .map_err(remote::sftp_error)?
         .handle;
-    let result = async {
-        let mut data = Vec::new();
-        while data.len() < length {
-            let count = session.chunk_size.min((length - data.len()) as u32);
-            let chunk = session
-                .raw
-                .read(&handle, data.len() as u64, count)
-                .await
-                .map_err(remote::sftp_error)?
-                .data;
-            if chunk.is_empty() {
-                break;
+    let result = read_chunks(
+        length,
+        session.chunk_size,
+        need_date,
+        cancelled,
+        |offset, count| {
+            let session = &session;
+            let handle = &handle;
+            async move {
+                session
+                    .raw
+                    .read(handle, offset, count)
+                    .await
+                    .map(|v| v.data)
+                    .map_err(remote::sftp_error)
             }
-            data.extend_from_slice(&chunk);
-        }
-        Ok(data)
-    }
+        },
+    )
     .await;
     let _ = session.raw.close(handle).await;
     result
+}
+
+// Probe at exponentially increasing boundaries, independently of the SFTP
+// packet size. Always close the handle in the caller, including on cancellation.
+async fn read_chunks<F: std::future::Future<Output = io::Result<Vec<u8>>>>(
+    length: usize,
+    packet: u32,
+    need_date: bool,
+    cancelled: &dyn Fn() -> bool,
+    mut read: impl FnMut(u64, u32) -> F,
+) -> io::Result<Photo> {
+    let mut bytes = Vec::new();
+    let mut end = length.min(INITIAL_HEADER as usize);
+    loop {
+        while bytes.len() < end {
+            if cancelled() {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            let chunk = read(bytes.len() as u64, packet.min((end - bytes.len()) as u32)).await?;
+            if chunk.is_empty() {
+                return Ok(Photo::parse(&bytes));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        if cancelled() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        let photo = Photo::parse(&bytes);
+        if end >= length || photo.sufficient(need_date) {
+            return Ok(photo);
+        }
+        end = length.min(end * 4);
+    }
 }
 
 #[cfg(test)]
@@ -321,6 +413,37 @@ mod tests {
         fs::rename(&path, &moved).unwrap();
         fs::write(&path, "replacement").unwrap();
         assert!(refreshed.refreshed().info().is_err());
+    }
+
+    #[test]
+    fn remote_header_stops_early_and_checks_every_packet() {
+        let mut image = Cursor::new(Vec::new());
+        image::RgbImage::new(24, 12)
+            .write_to(&mut image, image::ImageFormat::Png)
+            .unwrap();
+        let mut bytes = image.into_inner();
+        bytes.resize(HEADER_LIMIT as usize, 0);
+        let calls = std::cell::Cell::new(0);
+        let read = |offset: u64, count: u32| {
+            calls.set(calls.get() + 1);
+            let start = offset as usize;
+            std::future::ready(Ok(bytes[start..start + count as usize].to_vec()))
+        };
+        let result =
+            futures::executor::block_on(read_chunks(bytes.len(), 65536, false, &|| false, read))
+                .unwrap();
+        assert_eq!(result.dimensions, Some((24, 12)));
+        assert_eq!(calls.get(), 1);
+        calls.set(0);
+        let result = futures::executor::block_on(read_chunks(
+            bytes.len(),
+            4096,
+            true,
+            &|| calls.get() == 2,
+            read,
+        ));
+        assert_eq!(result.err().unwrap().kind(), io::ErrorKind::Interrupted);
+        assert_eq!(calls.get(), 2);
     }
 
     #[test]

@@ -1,3 +1,5 @@
+#[cfg(all(not(test),any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+mod accessibility;
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 mod app;
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]

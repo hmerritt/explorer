@@ -30,17 +30,17 @@ pub(in crate::explorer::power_rename) fn pattern_runs(
     for c in text.chars() {
         let color = if escaped {
             escaped = false;
-            rgb(0x007065).into()
+            rgb(colors().escape).into()
         } else if c == '\\' {
             escaped = true;
-            rgb(0x007065).into()
+            rgb(colors().escape).into()
         } else if c == '[' || class {
             class = c != ']';
-            rgb(0x874300).into()
+            rgb(colors().operator).into()
         } else if "(){}|".contains(c) {
-            rgb(0x7540a2).into()
+            rgb(colors().capture).into()
         } else if "^$*+?.".contains(c) {
-            rgb(ACCENT).into()
+            rgb(colors().accent).into()
         } else {
             base.color
         };
@@ -72,7 +72,12 @@ pub(in crate::explorer::power_rename) fn token_runs(
         }
         runs.push(gpui::TextRun {
             len: span.len(),
-            color: rgb(if known { ACCENT } else { 0x855700 }).into(),
+            color: rgb(if known {
+                colors().accent
+            } else {
+                colors().warning_text
+            })
+            .into(),
             ..base.clone()
         });
         end = span.end;
@@ -93,7 +98,7 @@ fn example(id: &'static str, text: String) -> Stateful<Div> {
         .w_full()
         .flex_none()
         .when(text.chars().count() > 32, |d| d.truncate())
-        .text_color(rgb(ACCENT))
+        .text_color(rgb(colors().accent))
         .tooltip(explorer_tooltip(text))
 }
 
@@ -108,7 +113,7 @@ impl PowerRename {
             return line()
                 .size(px(30.))
                 .justify_center()
-                .text_color(rgb(0xa1a1a1))
+                .text_color(rgb(colors().disabled))
                 .child(icon)
                 .into_any_element();
         }
@@ -135,6 +140,7 @@ impl PowerRename {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let on = *get(&mut self.form);
+        self.access.describe(id, label, State::Check(Some(on)));
         self.control(id, false, cx, move |this, _, cx| {
             *get(&mut this.form) = !on;
             this.update_preview(cx);
@@ -148,6 +154,7 @@ impl PowerRename {
 
     fn more(&mut self, i: usize, label: &'static str, cx: &mut Context<Self>) -> Stateful<Div> {
         let open = self.extras[i];
+        self.access.describe(label, label, State::Expand(open));
         self.control(label, false, cx, move |this, w, _| {
             this.extras[i] = !open;
             this.controls[label].focus(w);
@@ -156,7 +163,7 @@ impl PowerRename {
         .h(px(26.))
         .gap(px(6.))
         .px(px(3.))
-        .text_color(rgb(ACCENT))
+        .text_color(rgb(colors().accent))
         .child(glyph(if open { "\u{E70D}" } else { "\u{E76C}" }).text_size(px(10.)))
         .child(label)
     }
@@ -306,7 +313,8 @@ impl PowerRename {
                 ));
             }
             if let Some(warning) = &info.warning {
-                panel = panel.child(caption(warning.clone()).text_color(rgb(0x905000)));
+                panel =
+                    panel.child(caption(warning.clone()).text_color(rgb(colors().warning_text)));
             }
             let captures = info.captures.clone();
             if regex
@@ -314,7 +322,7 @@ impl PowerRename {
                 && self.feedback().regex_empty == self.table.checked_count
             {
                 let warning = "Regex clears every name in this scope. Add text or another rule to rebuild them.";
-                panel = panel.child(caption(warning).text_color(rgb(0x855700)));
+                panel = panel.child(caption(warning).text_color(rgb(colors().warning_text)));
             }
             if !captures.is_empty() {
                 const IDS: [&str; 12] = [
@@ -336,13 +344,15 @@ impl PowerRename {
                     let caption = format!("${reference} = {value}");
                     let replacement = format!("${{{reference}}}");
                     let tip = format!("Insert {replacement} into Replace");
+                    self.access
+                        .describe(id, format!("{caption}. {tip}"), State::Button);
                     chips = chips.child(
                         self.control(id, false, cx, move |this, w, cx| {
                             this.insert_text("replacement", &replacement, w, cx)
                         })
                         .h(px(26.))
                         .px(px(6.))
-                        .border_color(rgb(BORDER))
+                        .border_color(rgb(colors().border))
                         .max_w_full()
                         .child(div().truncate().child(caption))
                         .tooltip(explorer_tooltip(tip)),
@@ -389,7 +399,7 @@ impl PowerRename {
                                     this.form.text.insert("replacement", repl.to_owned());
                                     this.sync_inputs(cx);
                                 })
-                                .border_color(rgb(BORDER))
+                                .border_color(rgb(colors().border))
                                 .px(px(6.))
                                 .h(px(26.))
                                 .child(label)
@@ -606,7 +616,7 @@ impl PowerRename {
                             "Unknown token “{}” will be kept as text.",
                             &text[range]
                         ))
-                        .text_color(rgb(0x855700)),
+                        .text_color(rgb(colors().warning_text)),
                     );
                 }
             }
@@ -621,6 +631,8 @@ impl PowerRename {
             ("target-suffix", "suffix", "Suffix"),
         ] {
             let active = self.token_target == key;
+            self.access
+                .describe(id, format!("Insert into {label}"), State::Choice(active));
             targets = targets.child(
                 self.control(id, active, cx, move |this, w, _| {
                     this.controls[id].focus(w);
@@ -633,12 +645,13 @@ impl PowerRename {
         }
         let mut buttons = line().flex_wrap().gap(px(4.));
         for (key, hint) in tokens::CHOICES {
+            self.access.describe(key, hint, State::Button);
             buttons = buttons.child(
                 self.control(key, false, cx, move |this, w, cx| {
                     this.insert_text(this.token_target, key, w, cx);
                 })
                 .tooltip(explorer_tooltip(hint))
-                .border_color(rgb(BORDER))
+                .border_color(rgb(colors().border))
                 .px(px(6.))
                 .h(px(26.))
                 .child(key),
@@ -803,7 +816,8 @@ impl PowerRename {
             ));
         if self.form.text["step"].trim().parse::<i64>() == Ok(0) {
             panel = panel.child(
-                caption("An increment of 0 repeats the starting number.").text_color(rgb(0x855700)),
+                caption("An increment of 0 repeats the starting number.")
+                    .text_color(rgb(colors().warning_text)),
             );
         }
         if self.form.sequence.style == Style::Digits {
@@ -853,7 +867,7 @@ impl PowerRename {
                     })
                     .h(px(28.))
                     .px(px(6.))
-                    .border_color(rgb(BORDER))
+                    .border_color(rgb(colors().border))
                     .child("Use current preview order"),
                 );
             } else {
@@ -874,7 +888,7 @@ impl PowerRename {
                         })
                         .h(px(28.))
                         .px(px(6.))
-                        .text_color(rgb(ACCENT))
+                        .text_color(rgb(colors().accent))
                         .child("Restore Explorer order"),
                     );
             }

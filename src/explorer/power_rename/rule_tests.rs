@@ -27,6 +27,7 @@ fn evaluate(form: Form, name: &str) -> (String, Feedback) {
         .unwrap()
         .process(
             &Tokens {
+                cancelled: &|| false,
                 source: &item,
                 index: 2,
                 now: now(),
@@ -156,6 +157,7 @@ fn tokens_expand_original_metadata_without_recursion() {
     image::RgbImage::new(23, 12).save(&path).unwrap();
     let source = Source::new(FileEntry::from_path(path).unwrap());
     let tokens = Tokens {
+        cancelled: &|| false,
         source: &source,
         index: 2,
         now: now(),
@@ -195,7 +197,7 @@ fn numbering_can_sort_restart_reserve_excluded_slots_and_target_duplicates() {
     let run = |f: Form, checked: &[bool]| {
         let p = Preview::build(&items, checked, &f.rules().unwrap(), now());
         assert_eq!(p.errors, 0);
-        p.rows.into_iter().map(|r| r.name).collect::<Vec<_>>()
+        p.rows.iter().map(|r| r.name.clone()).collect::<Vec<_>>()
     };
     let mut f = form();
     f.number = Placement::Suffix;
@@ -440,4 +442,141 @@ fn automatic_resolution_follows_rules_and_respects_manual_and_hidden_names() {
     assert_eq!(p.rows[2].generated.as_deref(), Some("Holiday.jpg"));
     assert!(p.rows[2].numbered_from.is_none());
     assert!(dir.path().join("a.jpg").exists());
+}
+
+// Run explicitly with --ignored --nocapture. Keep timing out of CI assertions.
+#[test]
+#[ignore = "creates 10,000 real files to profile repeated changed previews"]
+fn profile_power_rename_large_batches() {
+    use super::super::search::SearchMatcher;
+    let dir = tempfile::tempdir().unwrap();
+    let items: Vec<_> = (0..10_000)
+        .map(|i| {
+            let path = dir.path().join(format!("IMG_{}.jpg", (i * 7331) % 10_000));
+            std::fs::write(&path, []).unwrap();
+            Source::new(FileEntry::from_path(path).unwrap())
+        })
+        .collect();
+    let mut form = form();
+    form.text.insert("pattern", r"^IMG_(\d+)$".into());
+    form.text.insert("replacement", "photo-$1".into());
+    form.sequence.order = sequence::Order::Name;
+    form.number = Placement::Suffix;
+    let mut cache = batch::Snapshots::default();
+    let checked = vec![true; items.len()];
+    let mut text = batch::TextCache::default();
+    let overrides = Arc::new(HashMap::new());
+    for prefix in ["T", "Tr", "Tri", "Trip"] {
+        let start = Instant::now();
+        form.text.insert("prefix", prefix.into());
+        let preview = Preview::generate_cached(
+            &items,
+            &checked,
+            &form.clone().rules().unwrap(),
+            now(),
+            &overrides,
+            batch::PreviewRun {
+                snapshots: &mut cache,
+                text: Some(text.for_rules(&form, &overrides)),
+                progress: &|_| {},
+            },
+            || false,
+        )
+        .unwrap();
+        assert_eq!(preview.changes.len(), items.len());
+        assert_eq!(preview.errors, 0);
+        assert!(
+            preview
+                .rows
+                .iter()
+                .all(|r| r.name.starts_with(&format!("{prefix}photo-")))
+        );
+        eprintln!("10k changed {prefix} {:?}", start.elapsed());
+    }
+    let names: Vec<_> = (0..50_000)
+        .map(|i| format!("Photo-{}.jpg", (i * 7331) % 50_000))
+        .collect();
+    let start = Instant::now();
+    let matcher = SearchMatcher::new("photo-*2*.jpg");
+    let mut visible: Vec<_> = (0..names.len())
+        .filter(|&i| matcher.matches(&names[i]))
+        .collect();
+    assert!(visible.len() > 10_000);
+    super::super::sorting::sort_name_indices(&mut visible, |i| &names[i], false);
+    eprintln!(
+        "50k search and natural sort, {} matches {:?}",
+        visible.len(),
+        start.elapsed()
+    );
+}
+
+#[test]
+fn cached_rule_stages_keep_feedback_and_reject_stale_inputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let items = ["a1.jpg", "b2.jpg"].map(|name| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, []).unwrap();
+        Source::new(FileEntry::from_path(path).unwrap())
+    });
+    let mut form = form();
+    form.text.insert("pattern", r"(\d)".into());
+    form.text.insert("replacement", "X".into());
+    let mut cache = batch::TextCache::default();
+    let mut snapshots = batch::Snapshots::default();
+    let mut run = |form: &Form, checked: [bool; 2], edits: HashMap<usize, String>| {
+        let edits = Arc::new(edits);
+        Preview::generate_cached(
+            &items,
+            &checked,
+            &form.clone().rules().unwrap(),
+            now(),
+            &edits,
+            batch::PreviewRun {
+                snapshots: &mut snapshots,
+                text: Some(cache.for_rules(form, &edits)),
+                progress: &|_| {},
+            },
+            || false,
+        )
+        .unwrap()
+    };
+    let first = run(&form, [true, true], HashMap::new());
+    form.text.insert("prefix", "copy-".into());
+    let second = run(&form, [true, true], HashMap::new());
+    assert_eq!(first.feedback.regex.count, 2);
+    assert_eq!(second.feedback.regex.count, 2);
+    assert_eq!(second.rows[0].name, "copy-aX.jpg");
+    assert_eq!(second.feedback.add.as_deref(), Some("copy-aX"));
+    form.text.insert("replacement", "Y".into());
+    assert_eq!(
+        run(&form, [true, true], HashMap::new()).rows[1].name,
+        "copy-bY.jpg"
+    );
+    let subset = run(&form, [false, true], HashMap::new());
+    assert_eq!(subset.feedback.regex.count, 1);
+    let manual = run(
+        &form,
+        [true, true],
+        HashMap::from([(1, "manual.jpg".into())]),
+    );
+    assert_eq!(manual.feedback.regex.count, 1);
+    assert_eq!(manual.rows[1].generated.as_deref(), Some("copy-bY.jpg"));
+}
+
+#[test]
+fn only_changed_included_names_in_the_viewport_animate_even_in_large_batches() {
+    let mut previous = (0..10_000)
+        .map(|_| batch::Row::default())
+        .collect::<Vec<_>>();
+    let next = (0..10_000)
+        .map(|_| batch::Row::default())
+        .collect::<Vec<_>>();
+    let mut checked = vec![true; previous.len()];
+    checked[967] = false;
+    for i in [2, 967, 970] {
+        previous[i].name = "changed".into();
+    }
+    let visible = (0..10_000).collect::<Vec<_>>();
+    let anim = table::animated_names(&previous, &next, &visible, 960..980, &checked);
+    assert_eq!(anim, HashMap::from([(970, String::from("changed"))]));
 }

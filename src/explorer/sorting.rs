@@ -60,6 +60,26 @@ pub(super) fn benchmark_entries_are_sorted(entries: &[FileEntry], sort: FileSort
         .all(|pair| !compare_entries(&pair[0], &pair[1], sort).is_gt())
 }
 
+/// Sort a subset of row indices without recreating natural keys for each comparison.
+/// Equal names retain their incoming order, including in descending order.
+pub(super) fn sort_name_indices<'a>(
+    indices: &mut [usize],
+    name: impl Fn(usize) -> &'a str,
+    descending: bool,
+) {
+    let mut keyed: Vec<_> = indices.iter().map(|&i| (i, name_key(name(i)))).collect();
+    keyed.sort_by(|(_, a), (_, b)| {
+        if descending {
+            compare_keys(b, a)
+        } else {
+            compare_keys(a, b)
+        }
+    });
+    for (idx, (row, _)) in indices.iter_mut().zip(keyed) {
+        *idx = row;
+    }
+}
+
 pub(crate) fn compare_file_names(a: &str, b: &str) -> Ordering {
     compare_names(a, b)
 }

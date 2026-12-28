@@ -1,5 +1,5 @@
 use super::{
-    super::{rename::hidden_rename_suffix, sorting::compare_file_names},
+    super::{rename::hidden_rename_suffix, sorting::sort_name_indices},
     DateSource, Rules, Source,
 };
 use chrono::NaiveDateTime;
@@ -66,8 +66,7 @@ impl Sequence {
                 }
                 indices.sort_by_key(|&i| ranks[i]);
             }
-            Order::Name => indices
-                .sort_by(|&a, &b| compare_file_names(&items[a].entry.name, &items[b].entry.name)),
+            Order::Name => sort_name_indices(&mut indices, |i| &items[i].entry.name, false),
             Order::Size => {
                 let mut sizes = Vec::with_capacity(items.len());
                 for item in items {
@@ -89,7 +88,10 @@ impl Sequence {
                     if cancelled() {
                         return None;
                     }
-                    dates[i] = items[i].date(source, now, true);
+                    dates[i] = items[i]
+                        .checked_date(source, now, true, cancelled)
+                        .ok()
+                        .flatten();
                 }
                 indices.sort_by_key(|&i| dates[i]);
             }

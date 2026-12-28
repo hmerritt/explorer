@@ -1,3 +1,4 @@
+mod access;
 mod batch;
 mod diff;
 mod history;
@@ -9,6 +10,7 @@ mod rules;
 mod sequence;
 mod table;
 mod text_rules;
+mod theme;
 mod tokens;
 mod window;
 pub(super) use batch::{Change, undo};
@@ -110,6 +112,7 @@ impl ExplorerView {
         let mut options = WindowOptions {
             window_bounds: Some(WindowBounds::centered(dimensions, cx)),
             window_min_size: Some(size(px(560.), px(445.))),
+            show: cfg!(test) || cfg!(target_os = "linux"),
             titlebar: Some(TitlebarOptions {
                 title: Some("Power Rename".into()),
                 ..Default::default()
@@ -132,10 +135,24 @@ impl ExplorerView {
                 .min(screen.bottom() - b.size.height - px(48.))
                 .max(screen.top());
         }
-        if let Err(e) = cx.open_window(options, move |_, cx| {
-            cx.new(|cx| PowerRename::new(owner, origin, items, cx))
+        match cx.open_window(options, move |window, cx| {
+            cx.new(|cx| {
+                let dialog = PowerRename::new(owner, origin, items, cx);
+                #[cfg(not(test))]
+                let dialog = {
+                    let mut dialog = dialog;
+                    dialog.connect_access(window, cx);
+                    dialog
+                };
+                #[cfg(test)]
+                let _ = window;
+                dialog
+            })
         }) {
-            self.set_error_notice(format!("Could not open Power Rename: {e}"));
+            Ok(handle) => {
+                let _ = handle.update(cx, |_, w, _| w.activate_window());
+            }
+            Err(e) => self.set_error_notice(format!("Could not open Power Rename: {e}")),
         }
         cx.notify();
     }
@@ -521,9 +538,11 @@ impl Form {
 struct PreviewWorker {
     selection: std::sync::Weak<Vec<Source>>,
     snapshots: batch::Snapshots,
+    text: batch::TextCache,
 }
 
 struct PowerRename {
+    access: access::Access,
     owner: WeakEntity<ExplorerView>,
     origin: PathBuf,
     items: Arc<Vec<Source>>,
@@ -541,7 +560,7 @@ struct PowerRename {
     partial_failure: bool,
     retry_plan: Option<Vec<batch::Change>>,
     last_change_count: usize,
-    slow: bool,
+    preview_progress: Option<usize>,
     // Request focus reveal after layout. An expanding group also reveals its first fields.
     reveal_field: Option<bool>,
     now: NaiveDateTime,
@@ -558,10 +577,12 @@ struct PowerRename {
     // Only a current preview may supply changes to submit(). While recalculating
     // or correcting a rule, retain the previous display rows without its plan.
     preview: Option<Preview>,
-    previous_rows: Vec<batch::Row>,
+    previous_rows: Arc<Vec<batch::Row>>,
+    refresh_pending: bool,
+    selection_changed: bool,
     previous_feedback: text_rules::Feedback,
     last_extension_notice: Option<String>,
-    transition: Option<(Instant, Vec<batch::Row>)>,
+    transition: Option<(Instant, HashMap<usize, String>)>,
     error: Option<String>,
     operation: Option<Arc<progress::Operation>>,
     job: Option<Task<()>>,
@@ -594,6 +615,7 @@ impl PowerRename {
                     _ => None,
                 })
                 .pass_vertical_keys(numeric_field(id))
+                .colors(theme::input_colors)
                 .without_border()
             });
             form.text.insert(id, value.into());
@@ -631,6 +653,7 @@ impl PowerRename {
             })
             .detach();
         let mut view = Self {
+            access: Default::default(),
             owner,
             origin,
             table: Table::new(items.len(), cx),
@@ -645,7 +668,7 @@ impl PowerRename {
             partial_failure: false,
             retry_plan: None,
             last_change_count: 0,
-            slow: false,
+            preview_progress: None,
             reveal_field: None,
             items,
             worker: Arc::default(),
@@ -662,7 +685,9 @@ impl PowerRename {
             scroll_drag: None,
             sections: [false, true, false, false, false, false, false, false],
             preview: None,
-            previous_rows: Vec::new(),
+            previous_rows: Arc::default(),
+            refresh_pending: false,
+            selection_changed: false,
             previous_feedback: Default::default(),
             last_extension_notice: None,
             transition: None,
@@ -698,7 +723,7 @@ impl PowerRename {
         if self.operation.is_some() || self.partial_failure {
             return;
         }
-        self.items = Arc::new(self.items.iter().map(Source::refreshed).collect());
+        self.refresh_pending = true;
         self.now = Local::now().naive_local();
         self.update_preview(cx);
     }
@@ -718,20 +743,26 @@ impl PowerRename {
             self.previous_rows = previous.rows;
             self.previous_feedback = previous.feedback;
         }
-        self.table.checked_count = self.checked.iter().filter(|&&c| c).count();
-        self.table.visible_checked = self
-            .table
-            .visible
-            .iter()
-            .filter(|&&i| self.checked[i])
-            .count();
+        let selection_changed = std::mem::take(&mut self.selection_changed);
+        if selection_changed {
+            self.table.checked_count = self.checked.iter().filter(|&&c| c).count();
+            self.table.visible_checked = self
+                .table
+                .visible
+                .iter()
+                .filter(|&&i| self.checked[i])
+                .count();
+            self.transition = None;
+        }
         if self.issue.take().is_some_and(|issue| issue.span.is_some()) {
             self.inputs["pattern"].update(cx, |input, cx| input.set_diagnostic(None, cx));
         }
         self.error = None;
-        self.slow = false;
+        self.preview_progress = None;
         let overrides = self.overrides.clone();
         let items = self.items.clone();
+        let refresh = self.refresh_pending;
+        let filter = self.filter_spec();
         let preview_worker = self.worker.clone();
         let checked = self.checked.clone();
         let now = self.now;
@@ -742,15 +773,31 @@ impl PowerRename {
             cx.background_executor()
                 .timer(Duration::from_millis(100))
                 .await;
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            let processed = Arc::new(AtomicUsize::new(0));
+            let count = processed.clone();
             let slow_target = this.clone();
             let _slow = cx.spawn(async move |cx| {
                 cx.background_executor()
                     .timer(Duration::from_millis(180))
                     .await;
-                let _ = slow_target.update(cx, |this, cx| {
-                    this.slow = true;
-                    cx.notify();
-                });
+                loop {
+                    let done = count.load(Ordering::Relaxed);
+                    if slow_target
+                        .update(cx, |this, cx| {
+                            if this.preview_progress != Some(done) {
+                                this.preview_progress = Some(done);
+                                cx.notify();
+                            }
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                    cx.background_executor()
+                        .timer(Duration::from_millis(250))
+                        .await;
+                }
             });
             let active = Arc::new(());
             let worker = Arc::downgrade(&active);
@@ -765,39 +812,69 @@ impl PowerRename {
                     }
                     // F5 replaces the metadata sources. Invalidate their listings
                     // under the same lock, even if the refresh itself was superseded.
+                    let items = if refresh {
+                        Arc::new(items.iter().map(Source::refreshed).collect())
+                    } else {
+                        items
+                    };
                     let selection = Arc::downgrade(&items);
                     if !cache.selection.ptr_eq(&selection) {
                         cache.selection = selection;
                         cache.snapshots = batch::Snapshots::default();
+                        cache.text = Default::default();
                     }
+                    let PreviewWorker {
+                        text, snapshots, ..
+                    } = &mut *cache;
+                    let base = (items.len() >= 128).then(|| text.for_rules(&form, &overrides));
                     form.rules().map(|rules| {
-                        Preview::generate(
+                        Preview::generate_cached(
                             &items,
                             &checked,
                             &rules,
                             now,
                             &overrides,
-                            &mut cache.snapshots,
+                            batch::PreviewRun {
+                                snapshots,
+                                text: base,
+                                progress: &|n| processed.store(n, Ordering::Relaxed),
+                            },
                             || worker.strong_count() == 0,
                         )
+                        .map(|preview| {
+                            let filtered = filter.run(&items, &preview.rows, &checked, &overrides);
+                            (preview, items, filter, filtered)
+                        })
                     })
                 })
                 .await;
             drop(active);
             let _ = this.update(cx, |this, cx| {
+                this.preview_progress = None;
                 match result {
-                    Ok(Some(preview)) => {
+                    Ok(Some((preview, items, filter, filtered))) => {
+                        this.items = items;
+                        this.refresh_pending = false;
                         let previous = std::mem::take(&mut this.previous_rows);
-                        // Large batches update in one paint without retaining an entire
-                        // previous batch or scheduling extra frames for every edit.
-                        let changed = this.table.motion
-                            && previous.len() <= 1_000
-                            && previous
-                                .iter()
-                                .zip(&preview.rows)
-                                .any(|(old, new)| old.name != new.name);
+                        this.table.diffs.retain(|&i, _| {
+                            previous
+                                .get(i)
+                                .is_some_and(|row| row.name == preview.rows[i].name)
+                        });
+                        // Retain only the old names needed for this viewport, never the batch.
+                        let old = if this.motion() && !selection_changed {
+                            table::animated_names(
+                                &previous,
+                                &preview.rows,
+                                &this.table.visible,
+                                this.table.viewport.clone(),
+                                &this.checked,
+                            )
+                        } else {
+                            HashMap::new()
+                        };
                         this.transition =
-                            changed.then(|| (cx.background_executor().now(), previous));
+                            (!old.is_empty()).then(|| (cx.background_executor().now(), old));
                         this.last_change_count = preview.changes.len();
                         this.last_extension_notice
                             .clone_from(&preview.extension_notice);
@@ -805,8 +882,11 @@ impl PowerRename {
                         if let Some(i) = this.table.editing {
                             this.load_edit_check(i, cx);
                         }
-                        this.table.diffs.clear();
-                        this.refilter();
+                        if this.filter_spec() == filter {
+                            this.install_filter(filtered);
+                        } else {
+                            this.request_filter(true, cx);
+                        }
                     }
                     Ok(None) => return,
                     Err(e) => {
@@ -816,13 +896,22 @@ impl PowerRename {
                         }
                         this.error = Some(e.message.clone());
                         this.issue = Some(e);
-                        this.refilter();
+                        this.request_filter(false, cx);
                     }
                 }
                 cx.notify();
             });
         }));
         cx.notify();
+    }
+
+    fn loading_message(&self) -> String {
+        let total = self.table.checked_count;
+        match self.preview_progress {
+            Some(n) if n < total => format!("Reading metadata and applying rules · {n} of {total}"),
+            Some(_) => "Checking proposed names…".into(),
+            None => "Updating preview…".into(),
+        }
     }
 
     fn feedback(&self) -> &text_rules::Feedback {
@@ -840,6 +929,7 @@ impl PowerRename {
     fn ready(&self) -> bool {
         self.operation.is_none()
             && !self.partial_failure
+            && self.table.filter_job.is_none()
             && self.table.editing.is_none()
             && self
                 .preview
@@ -952,6 +1042,7 @@ impl PowerRename {
                     }
                     cx.notify();
                 } else {
+                    this.access.completed(changes.len(), window);
                     this.close(window, cx);
                 }
             });
@@ -971,7 +1062,11 @@ pub(super) fn test_provider_photo(path: PathBuf, size: u64) {
         None,
     ));
     assert_eq!(
-        source.date(DateSource::Taken, NaiveDateTime::default(), false),
+        source
+            .checked_date(DateSource::Taken, NaiveDateTime::default(), false, &|| {
+                false
+            })
+            .unwrap(),
         None
     );
     assert_eq!(source.dimensions(), Some((24, 12)));
@@ -1126,6 +1221,153 @@ mod tests {
     }
 
     #[gpui::test]
+    fn large_search_replaces_stale_queries_without_changing_hidden_inclusion(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (_temp, owner, host) = test_view_entity(cx, &["a.txt", "b.txt"]);
+        let mut cx = open_dialog(&owner, host);
+        let dialog = cx.update(|w, _| w.root::<PowerRename>().unwrap().unwrap());
+        // Virtual rows keep this interaction test independent of disk speed.
+        cx.update_entity(&dialog, |v, cx| {
+            v.items = Arc::new(
+                (0..2500)
+                    .map(|i| {
+                        Source::new(super::super::entry::FileEntry::test(
+                            &format!("photo{i}.txt"),
+                            false,
+                            None,
+                            None,
+                        ))
+                    })
+                    .collect(),
+            );
+            v.checked = vec![true; v.items.len()];
+            v.selection_changed = true;
+            v.update_preview(cx);
+        });
+        settle(&mut cx);
+        press(&mut cx, "ctrl-f");
+        cx.simulate_input("photo");
+        cx.executor().advance_clock(Duration::from_millis(30));
+        cx.simulate_input("247.");
+        cx.update(|w, cx| {
+            dialog.update(cx, |v, cx| {
+                assert!(v.table.filter_job.is_some());
+                v.command(table::Command::Select(false), w, cx);
+                assert!(v.checked.iter().all(|&x| x));
+            })
+        });
+        settle(&mut cx);
+        cx.read_entity(&dialog, |v, _| {
+            assert_eq!(v.table.visible, [247]);
+            assert!(v.table.filter_job.is_none());
+        });
+        click(&mut cx, "power-toggle-all");
+        cx.read_entity(&dialog, |v, _| {
+            assert!(!v.checked[247]);
+            assert_eq!(v.table.checked_count, 2499);
+            assert!(v.transition.is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn accessible_controls_follow_focus_validation_and_modal_scope(cx: &mut gpui::TestAppContext) {
+        use accesskit::{Action, ActionData, ActionRequest, Live, NodeId, Toggled, TreeId};
+        let (_temp, owner, host) = test_view_entity(cx, &["a.txt", "b.txt"]);
+        let mut cx = open_dialog(&owner, host);
+        let dialog = cx.update(|w, _| w.root::<PowerRename>().unwrap().unwrap());
+        let request = |target_node, action, data| ActionRequest {
+            action,
+            target_tree: TreeId::ROOT,
+            target_node,
+            data,
+        };
+        let find = |v: &PowerRename, name: &str| {
+            let tree = v.access.tree.as_ref().unwrap();
+            tree.nodes
+                .iter()
+                .find(|(_, n)| n.label() == Some(name))
+                .unwrap_or_else(|| panic!("missing {name}"))
+                .clone()
+        };
+        let section = cx.read_entity(&dialog, |v, _| {
+            let tree = v.access.tree.as_ref().unwrap();
+            assert_eq!(
+                tree.nodes
+                    .iter()
+                    .map(|(id, _)| id)
+                    .collect::<HashSet<_>>()
+                    .len(),
+                tree.nodes.len()
+            );
+            let (id, section) = find(v, "Regex");
+            assert_eq!(section.is_expanded(), Some(false));
+            assert!(section.bounds().is_some());
+            assert_eq!(
+                find(v, "Include all shown items").1.toggled(),
+                Some(Toggled::True)
+            );
+            assert!(tree.nodes.iter().any(|(node, _)| node.0 >= 100_000));
+            id
+        });
+        press(&mut cx, "f1");
+        settle(&mut cx);
+        assert!(cx.debug_bounds("keyboard-help").is_some());
+        press(&mut cx, "f1");
+        cx.update(|w, cx| {
+            dialog.update(cx, |v, cx| {
+                v.access_action(request(section, Action::Click, None), w, cx)
+            })
+        });
+        settle(&mut cx);
+        let pattern = cx.read_entity(&dialog, |v, _| {
+            assert_eq!(find(v, "Regex").1.is_expanded(), Some(true));
+            find(v, "Match").0
+        });
+        cx.update(|w, cx| {
+            dialog.update(cx, |v, cx| {
+                v.access_action(
+                    request(
+                        pattern,
+                        Action::SetValue,
+                        Some(ActionData::Value("(".into())),
+                    ),
+                    w,
+                    cx,
+                )
+            })
+        });
+        settle(&mut cx);
+        cx.read_entity(&dialog, |v, _| {
+            let tree = v.access.tree.as_ref().unwrap();
+            assert_eq!(tree.focus, pattern);
+            assert_eq!(find(v, "Match").1.invalid(), Some(accesskit::Invalid::True));
+            let status = &tree
+                .nodes
+                .iter()
+                .find(|(id, _)| *id == NodeId(2))
+                .unwrap()
+                .1;
+            assert_eq!(status.live(), Some(Live::Assertive));
+            assert!(status.label().unwrap().contains("Character"));
+        });
+        cx.update(|w, cx| dialog.update(cx, |v, cx| v.command(table::Command::Edit(0), w, cx)));
+        settle(&mut cx);
+        cx.read_entity(&dialog, |v, _| {
+            assert!(
+                v.access
+                    .tree
+                    .as_ref()
+                    .unwrap()
+                    .nodes
+                    .iter()
+                    .all(|(id, _)| *id != section)
+            );
+            assert_eq!(find(v, "Proposed name for a.txt").1.value(), Some("a.txt"));
+        });
+    }
+
+    #[gpui::test]
     fn pending_and_invalid_rules_preserve_names_but_cannot_submit(cx: &mut gpui::TestAppContext) {
         let (temp, owner, host) = test_view_entity(cx, &["a.txt", "b.txt"]);
         let mut cx = open_dialog(&owner, host);
@@ -1138,8 +1380,8 @@ mod tests {
             assert!(v.ready());
             assert_eq!(v.displayed_rows()[0].name, "first.txt");
             let previous = &v.transition.as_ref().unwrap().1;
-            assert_eq!(previous[0].name, "a.txt");
-            assert_eq!(previous[1].name, v.displayed_rows()[1].name);
+            assert_eq!(previous[&0], "a.txt");
+            assert!(!previous.contains_key(&1));
         });
         cx.simulate_input("2");
         cx.executor().advance_clock(Duration::from_millis(60));

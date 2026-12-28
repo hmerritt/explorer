@@ -1,4 +1,4 @@
-use super::super::sorting::compare_file_names;
+use super::super::sorting::sort_name_indices;
 use super::*;
 use gpui::{ClipboardItem, Pixels, Point, ScrollStrategy, UniformListScrollHandle};
 
@@ -116,6 +116,8 @@ pub(super) struct Table {
     // All view and numbering orders refer to the original selection indices.
     pub visible: Vec<usize>,
     pub checked_count: usize,
+    pub viewport: std::ops::Range<usize>,
+    pub filter_job: Option<Task<()>>,
     pub visible_checked: usize,
     pub visible_changed: usize,
     pub cursor: usize,
@@ -145,6 +147,7 @@ impl Table {
                     false,
                     cx.focus_handle().tab_stop(true),
                 )
+                .colors(theme::input_colors)
                 .without_border()
             })
         };
@@ -155,10 +158,7 @@ impl Table {
             let query = input.read(cx).content().to_lowercase();
             if this.table.query != query {
                 this.table.query = query;
-                this.refilter();
-                this.table
-                    .scroll
-                    .scroll_to_item_strict(0, ScrollStrategy::Top);
+                this.request_filter(true, cx);
                 cx.notify();
             }
         })
@@ -176,6 +176,8 @@ impl Table {
             grouped: false,
             visible: (0..count).collect(),
             checked_count: count,
+            viewport: 0..0,
+            filter_job: None,
             visible_checked: count,
             visible_changed: 0,
             cursor: 0,
@@ -215,8 +217,11 @@ impl Table {
 
 impl PowerRename {
     pub fn clear_search(&mut self, cx: &mut Context<Self>) {
+        if self.table.query.is_empty() {
+            return;
+        }
         self.table.query.clear();
-        self.refilter();
+        self.request_filter(true, cx);
         self.table.search.update(cx, |input, cx| {
             input.set_content(String::new(), false);
             cx.notify();
@@ -325,61 +330,82 @@ impl PowerRename {
         self.table.reveal();
     }
 
-    pub fn refilter(&mut self) {
-        use Filter::*;
-        let t = &self.table;
-        let matcher = super::super::search::SearchMatcher::new(&t.query);
-        let mut visible = self.manual_order();
-        let mut counts = [0; Filter::ALL.len()];
-        let mut totals = [0; Filter::ALL.len()];
-        visible.retain(|&i| {
-            let item = &self.items[i].entry;
-            let found =
-                t.query.is_empty() || matcher.matches(&item.name) || matcher.matches(self.after(i));
-            let included = self.checked[i];
-            let issue = self.has_issue(i);
-            let changed = self.after(i) != item.name;
-            let row = self.displayed_rows().get(i);
-            let mut show = false;
-            for filter in Filter::ALL {
-                let matches = match filter {
-                    All => true,
-                    Changed => included && !issue && changed,
-                    Unchanged => included && !issue && !changed,
-                    Issues => issue,
-                    Empty => included && self.after(i).is_empty(),
-                    Included => included,
-                    Excluded => !included,
-                    Files => !item.is_directory_like(),
-                    Folders => item.is_directory_like(),
-                    Edited => self.overrides.contains_key(&i),
-                    Extensions => included && row.is_some_and(|r| r.extension.is_some()),
-                    Conflicts => included && row.is_some_and(|r| r.conflict),
-                    Automatic => included && row.is_some_and(|r| r.numbered_from.is_some()),
-                };
-                if matches {
-                    totals[filter as usize] += 1;
-                }
-                if found && matches {
-                    counts[filter as usize] += 1;
-                    show |= t.filter == filter;
-                }
+    pub fn filter_spec(&self) -> FilterSpec {
+        FilterSpec {
+            query: self.table.query.clone(),
+            filter: self.table.filter,
+            sort: self.table.sort,
+            grouped: self.table.grouped,
+            manual: self.manual().then(|| self.form.sequence.manual.clone()),
+            reverse: self.manual() && self.form.sequence.reverse,
+        }
+    }
+
+    pub fn request_filter(&mut self, search: bool, cx: &mut Context<Self>) {
+        if self.items.len() < 2_000 {
+            self.refilter();
+            self.finish_filter(search);
+            return;
+        }
+        let spec = self.filter_spec();
+        let items = self.items.clone();
+        let rows = self
+            .preview
+            .as_ref()
+            .map_or(&self.previous_rows, |p| &p.rows)
+            .clone();
+        let checked = self.checked.clone();
+        let overrides = self.overrides.clone();
+        // Replacing the task drops stale searches and their results.
+        self.table.filter_job = Some(cx.spawn(async move |this, cx| {
+            if search {
+                cx.background_executor()
+                    .timer(Duration::from_millis(65))
+                    .await;
             }
-            show
-        });
-        if let Some((column, desc)) = t.sort {
-            let name = |i: usize| match column {
-                Sort::Before => self.items[i].entry.name.as_str(),
-                Sort::After => self.after(i),
-            };
-            visible.sort_by(|&a, &b| {
-                let order = compare_file_names(name(a), name(b));
-                if desc { order.reverse() } else { order }
+            let result = cx
+                .background_executor()
+                .spawn(async move { spec.run(&items, &rows, &checked, &overrides) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.install_filter(result);
+                this.finish_filter(search);
+                cx.notify();
             });
+        }));
+    }
+
+    fn finish_filter(&mut self, search: bool) {
+        if search {
+            self.table.cursor = self.table.visible.first().copied().unwrap_or(0);
+            self.table
+                .scroll
+                .scroll_to_item_strict(0, ScrollStrategy::Top);
+        } else {
+            self.table.reveal();
         }
-        if t.grouped {
-            visible.sort_by_key(|&i| self.items[i].entry.path.parent());
-        }
+    }
+
+    pub fn refilter(&mut self) {
+        let result = self.filter_spec().run(
+            &self.items,
+            self.displayed_rows(),
+            &self.checked,
+            &self.overrides,
+        );
+        self.install_filter(result);
+    }
+
+    pub fn install_filter(&mut self, result: FilterResult) {
+        self.table.filter_job = None;
+        let FilterResult {
+            visible,
+            counts,
+            totals,
+            visible_checked,
+            visible_changed,
+        } = result;
+        let t = &self.table;
         if !visible.contains(&t.cursor) {
             let old = t.visible.iter().position(|&i| i == t.cursor).unwrap_or(0);
             self.table.cursor = visible.get(old).or(visible.last()).copied().unwrap_or(0);
@@ -389,19 +415,15 @@ impl PowerRename {
         }
         self.table.counts = counts;
         self.table.totals = totals;
-        self.table.visible_checked = visible.iter().filter(|&&i| self.checked[i]).count();
-        self.table.visible_changed = visible.iter().filter(|&&i| self.changed(i)).count();
+        self.table.visible_checked = visible_checked;
+        self.table.visible_changed = visible_changed;
         self.table.visible = visible;
     }
 
-    pub fn set_filter(&mut self, filter: Filter) {
+    pub fn set_filter(&mut self, filter: Filter, cx: &mut Context<Self>) {
         self.table.filter = filter;
-        self.refilter();
         self.table.reset_range();
-        self.table.cursor = self.table.visible.first().copied().unwrap_or(0);
-        self.table
-            .scroll
-            .scroll_to_item_strict(0, ScrollStrategy::Top);
+        self.request_filter(true, cx);
     }
 
     pub fn select_row(&mut self, i: usize, extend: bool, cx: &mut Context<Self>) {
@@ -421,6 +443,7 @@ impl PowerRename {
             t.anchor = Some(i);
         }
         t.cursor = i;
+        self.selection_changed = true;
         self.update_preview(cx);
     }
 
@@ -485,6 +508,16 @@ impl PowerRename {
 
     pub fn command(&mut self, action: Command, w: &mut Window, cx: &mut Context<Self>) {
         use Command::*;
+        // Bulk actions must never act on the previous search results.
+        if self.table.filter_job.is_some()
+            && matches!(
+                action,
+                Select(_) | Invert | Changed | ExcludeIssues | ClearShown | ResolveShown
+            )
+        {
+            return;
+        }
+        self.selection_changed |= matches!(action, Select(_) | Invert | Changed | ExcludeIssues);
         self.table.reset_range();
         if self.keyboard_focus && self.table.menu.is_some() {
             self.dismiss_menu(w);
@@ -495,7 +528,7 @@ impl PowerRename {
         cx.notify();
         match action {
             Filter(f) => {
-                self.set_filter(f);
+                self.set_filter(f, cx);
                 return;
             }
             Refresh => {
@@ -503,13 +536,16 @@ impl PowerRename {
                 return;
             }
             Motion => {
+                if theme::reduce_motion() {
+                    return;
+                }
                 self.table.motion = !self.table.motion;
                 self.transition = None;
                 return;
             }
             Group => {
                 self.table.grouped = !self.table.grouped;
-                self.refilter();
+                self.request_filter(false, cx);
                 return;
             }
             JumpConflict(back) => {
@@ -638,7 +674,7 @@ impl PowerRename {
                             .filter_map(|(i, r)| r.conflict.then_some(i)),
                     );
                     self.clear_search(cx);
-                    self.set_filter(super::table::Filter::All);
+                    self.set_filter(super::table::Filter::All, cx);
                 }
             }
         }
@@ -664,7 +700,9 @@ impl PowerRename {
             .any(|&i| self.displayed_rows().get(i).is_some_and(|r| r.conflict))
         {
             self.clear_search(cx);
-            self.set_filter(Filter::Conflicts);
+            self.table.filter = Filter::Conflicts;
+            // F8 must pick its destination from the new list in this event.
+            self.refilter();
         }
         let list = &self.table.visible;
         let n = list.len();
@@ -741,6 +779,7 @@ impl PowerRename {
                         Some(i),
                     );
                     self.checked[i] = true;
+                    self.selection_changed = true;
                 }
                 self.table.reset_range();
                 self.update_preview(cx);
@@ -749,4 +788,149 @@ impl PowerRename {
             cx.notify();
         }
     }
+}
+
+#[derive(PartialEq, Eq)]
+pub(super) struct FilterSpec {
+    query: String,
+    filter: Filter,
+    sort: Option<(Sort, bool)>,
+    grouped: bool,
+    manual: Option<Arc<Vec<usize>>>,
+    reverse: bool,
+}
+
+pub(super) struct FilterResult {
+    visible: Vec<usize>,
+    counts: [usize; Filter::ALL.len()],
+    totals: [usize; Filter::ALL.len()],
+    visible_checked: usize,
+    visible_changed: usize,
+}
+
+impl FilterSpec {
+    pub fn run(
+        &self,
+        items: &[Source],
+        rows: &[batch::Row],
+        checked: &[bool],
+        overrides: &HashMap<usize, String>,
+    ) -> FilterResult {
+        use Filter::*;
+        let matcher = super::super::search::SearchMatcher::new(&self.query);
+        let mut visible = if let Some(indices) = &self.manual
+            && indices.len() == items.len()
+        {
+            (**indices).clone()
+        } else {
+            (0..items.len()).collect::<Vec<_>>()
+        };
+        if self.reverse {
+            visible.reverse();
+        }
+        let mut counts = [0; Filter::ALL.len()];
+        let mut totals = [0; Filter::ALL.len()];
+        let (mut visible_checked, mut visible_changed) = (0, 0);
+        let after = |i: usize| {
+            rows.get(i)
+                .map_or(items[i].entry.name.as_str(), |r| r.name.as_str())
+        };
+        visible.retain(|&i| {
+            let item = &items[i].entry;
+            let row = rows.get(i);
+            let name = after(i);
+            let included = checked[i];
+            let issue = included && row.is_some_and(|r| r.error.is_some() || r.name.is_empty());
+            let changed = included && !issue && name != item.name;
+            let found = matcher.matches(&item.name) || (name != item.name && matcher.matches(name));
+            let mut show = false;
+            let mut count = |f: Filter| {
+                totals[f as usize] += 1;
+                if found {
+                    counts[f as usize] += 1;
+                    show |= f == self.filter;
+                }
+            };
+            count(All);
+            count(if included { Included } else { Excluded });
+            count(if item.is_directory_like() {
+                Folders
+            } else {
+                Files
+            });
+            if overrides.contains_key(&i) {
+                count(Edited);
+            }
+            if included {
+                if issue {
+                    count(Issues);
+                } else if changed {
+                    count(Changed);
+                } else {
+                    count(Unchanged);
+                }
+                if name.is_empty() {
+                    count(Empty);
+                }
+                if let Some(row) = row {
+                    if row.extension.is_some() {
+                        count(Extensions);
+                    }
+                    if row.conflict {
+                        count(Conflicts);
+                    }
+                    if row.numbered_from.is_some() {
+                        count(Automatic);
+                    }
+                }
+            }
+            visible_checked += usize::from(show && included);
+            visible_changed += usize::from(show && changed);
+            show
+        });
+        if let Some((column, desc)) = self.sort {
+            sort_name_indices(
+                &mut visible,
+                |i| match column {
+                    Sort::Before => items[i].entry.name.as_str(),
+                    Sort::After => after(i),
+                },
+                desc,
+            );
+        }
+        if self.grouped {
+            visible.sort_by_key(|&i| items[i].entry.path.parent());
+        }
+        FilterResult {
+            visible,
+            counts,
+            totals,
+            visible_checked,
+            visible_changed,
+        }
+    }
+}
+
+pub(super) fn animated_names(
+    previous: &[batch::Row],
+    next: &[batch::Row],
+    visible: &[usize],
+    viewport: std::ops::Range<usize>,
+    checked: &[bool],
+) -> HashMap<usize, String> {
+    let mut result = HashMap::new();
+    for pos in viewport {
+        let Some(&i) = visible.get(pos) else { break };
+        if checked[i]
+            && let Some(old) = previous.get(i)
+            && old.name != next[i].name
+        {
+            // Cap simultaneous grapheme diffs even in unusually tall windows.
+            if result.len() == 64 {
+                return HashMap::new();
+            }
+            result.insert(i, old.name.clone());
+        }
+    }
+    result
 }

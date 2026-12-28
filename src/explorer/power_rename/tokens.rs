@@ -152,6 +152,7 @@ pub(super) fn spans(text: &str) -> Vec<(std::ops::Range<usize>, bool)> {
 }
 
 pub(super) struct Tokens<'a> {
+    pub cancelled: &'a dyn Fn() -> bool,
     pub source: &'a Source,
     pub now: NaiveDateTime,
     pub index: usize,
@@ -217,12 +218,15 @@ impl Tokens<'_> {
                     };
                     let date = self
                         .source
-                        .date(source, self.now, self.utc)
+                        .checked_date(source, self.now, self.utc, self.cancelled)?
                         .ok_or_else(missing)?;
                     result.push_str(&date.format(format).to_string());
                 }
                 "width" | "height" => {
-                    let (w, h) = self.source.dimensions().ok_or_else(missing)?;
+                    let (w, h) = self
+                        .source
+                        .image_dimensions(self.cancelled)?
+                        .ok_or_else(missing)?;
                     result.push_str(&if key == "width" { w } else { h }.to_string());
                 }
                 _ => {

@@ -186,7 +186,7 @@ impl Cleanup {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(super) struct MatchInfo {
     pub count: usize,
     pub files: usize,
@@ -195,7 +195,7 @@ pub(super) struct MatchInfo {
     pub warning: Option<String>,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(super) struct Feedback {
     pub regex: MatchInfo,
     pub literal: MatchInfo,

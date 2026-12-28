@@ -236,7 +236,7 @@ impl LabelCache {
             return StyledText::new(label.text.clone());
         }
         let style = HighlightStyle {
-            background_color: Some(Hsla::from(rgb(0x0067c0)).alpha(opacity)),
+            background_color: Some(Hsla::from(rgb(super::theme::colors().accent)).alpha(opacity)),
             ..Default::default()
         };
         let visible = label.project(highlight);

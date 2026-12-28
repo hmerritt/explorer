@@ -75,7 +75,11 @@ impl PowerRename {
         let arrow = |label| {
             glyph(label)
                 .text_size(px(8.))
-                .text_color(rgb(SCROLLBAR_ARROW_COLOR))
+                .text_color(rgb(if colors().contrast {
+                    colors().text
+                } else {
+                    SCROLLBAR_ARROW_COLOR
+                }))
                 .h(px(SCROLLBAR_ARROW_HEIGHT))
                 .flex()
                 .items_center()
@@ -91,7 +95,13 @@ impl PowerRename {
             .w(px(12.))
             .items_center()
             .justify_between()
-            .hover(|s| s.bg(rgb(SCROLLBAR_TRACK_BG)))
+            .hover(|s| {
+                s.bg(rgb(if colors().contrast {
+                    colors().surface
+                } else {
+                    SCROLLBAR_TRACK_BG
+                }))
+            })
             .child(arrow("\u{E70E}"))
             .child(
                 div()
@@ -108,14 +118,20 @@ impl PowerRename {
                         SCROLLBAR_THUMB_WIDTH
                     }))
                     .rounded_full()
-                    .bg(rgb(if held {
+                    .bg(rgb(if colors().contrast {
+                        colors().text
+                    } else if held {
                         SCROLLBAR_THUMB_ACTIVE_BG
                     } else {
                         SCROLLBAR_THUMB_BG
                     }))
                     .hover(|s| {
-                        s.bg(rgb(SCROLLBAR_THUMB_HOVER_BG))
-                            .w(px(SCROLLBAR_THUMB_HOVER_WIDTH))
+                        s.bg(rgb(if colors().contrast {
+                            colors().text
+                        } else {
+                            SCROLLBAR_THUMB_HOVER_BG
+                        }))
+                        .w(px(SCROLLBAR_THUMB_HOVER_WIDTH))
                     }),
             )
             .child(arrow("\u{E70D}"))

@@ -18,12 +18,8 @@ mod status;
 pub(super) use editor::{pattern_runs, token_runs};
 use scroll::Pane;
 
-const TEXT: u32 = 0x1a1a1a;
-const MUTED: u32 = 0x616161;
-const ACCENT: u32 = 0x0067c0;
-const BORDER: u32 = 0xe1e1e1;
-const ERROR: u32 = 0xb32628;
-const WHITE: u32 = 0xffffff;
+use super::access::State;
+use super::theme::colors;
 const STACKED_WIDTH: f32 = 800.;
 pub(super) const SIDEBAR_WIDTH: f32 = 354.;
 const LIFT_DURATION: Duration = Duration::from_millis(175);
@@ -47,16 +43,16 @@ fn line() -> Div {
 }
 fn group() -> Div {
     column()
-        .bg(rgb(WHITE))
+        .bg(rgb(colors().surface))
         .rounded(px(8.))
         .border_1()
-        .border_color(rgb(BORDER))
+        .border_color(rgb(colors().border))
 }
 fn caption(label: impl Into<gpui::SharedString>) -> Div {
     div()
         .text_size(px(12.))
         .line_height(px(16.))
-        .text_color(rgb(MUTED))
+        .text_color(rgb(colors().muted))
         .child(label.into())
 }
 fn heading(label: impl Into<gpui::SharedString>) -> Div {
@@ -79,17 +75,25 @@ fn checkbox(value: Option<bool>) -> Div {
         .flex_none()
         .rounded(px(4.))
         .border_1()
-        .border_color(rgb(if filled { ACCENT } else { 0x808080 }))
-        .bg(rgb(if filled { ACCENT } else { WHITE }))
+        .border_color(rgb(if filled {
+            colors().accent
+        } else {
+            colors().outline
+        }))
+        .bg(rgb(if filled {
+            colors().primary
+        } else {
+            colors().surface
+        }))
         .flex()
         .items_center()
         .justify_center()
-        .text_color(rgb(WHITE))
+        .text_color(rgb(colors().on_primary))
         .text_size(px(11.))
         .font(nav_icon_font())
         .when(value == Some(true), |d| d.child("\u{E73E}"))
         .when(value.is_none(), |d| {
-            d.child(div().w(px(9.)).h(px(2.)).bg(rgb(WHITE)))
+            d.child(div().w(px(9.)).h(px(2.)).bg(rgb(colors().on_primary)))
         })
 }
 
@@ -97,26 +101,37 @@ fn checkbox(value: Option<bool>) -> Div {
 // than the whole editor, so scrolling its enclosing section isn't sufficient.
 #[derive(Clone, Default)]
 pub(super) struct TabStops(
-    std::rc::Rc<std::cell::RefCell<Vec<(FocusHandle, gpui::Pixels, gpui::Pixels)>>>,
+    std::rc::Rc<std::cell::RefCell<Vec<(FocusHandle, gpui::Bounds<gpui::Pixels>)>>>,
 );
 
 impl TabStops {
     fn track(&self, element: Div, focus: FocusHandle) -> Div {
         let stops = self.clone();
         element.on_children_prepainted(move |children, _, _| {
-            if let (Some(first), Some(last)) = (children.first(), children.last()) {
-                stops
-                    .0
-                    .borrow_mut()
-                    .push((focus.clone(), first.top(), last.bottom()));
+            if let Some(first) = children.first() {
+                stops.0.borrow_mut().push((
+                    focus.clone(),
+                    children
+                        .iter()
+                        .copied()
+                        .fold(*first, |b, next| b.union(&next)),
+                ));
             }
         })
     }
 
+    pub(super) fn bounds(&self, handle: &FocusHandle) -> Option<gpui::Bounds<gpui::Pixels>> {
+        self.0
+            .borrow()
+            .iter()
+            .find(|(focus, _)| focus == handle)
+            .map(|(_, b)| *b)
+    }
+
     fn reveal(&self, window: &Window, body: &ScrollHandle, expanding: bool) {
         let stops = self.0.borrow();
-        if let Some((_, top, bottom)) = stops.iter().find(|(focus, _, _)| focus.is_focused(window))
-        {
+        if let Some((_, bounds)) = stops.iter().find(|(focus, _)| focus.is_focused(window)) {
+            let (top, bottom) = (&bounds.top(), &bounds.bottom());
             let viewport = body.bounds();
             let mut offset = body.offset();
             // Reveal enough of a newly opened group to start editing. Keep
@@ -294,6 +309,9 @@ impl PowerRename {
             .controls
             .entry(id)
             .or_insert_with(|| cx.focus_handle().tab_stop(true));
+        let action: access::Activate = std::rc::Rc::new(action);
+        self.access
+            .register(id, focus.clone(), Some(action.clone()), None);
         self.tab_stops
             .track(div(), focus.clone())
             .id(id)
@@ -306,24 +324,28 @@ impl PowerRename {
             .border_color(gpui::transparent_black())
             .hover(move |s| {
                 s.bg(rgb(if matches!(id, "power-apply" | "edit-save") {
-                    0x1976c6
+                    colors().primary_hover
                 } else if selected {
-                    0xd6ebfc
+                    colors().hover
                 } else {
-                    0xf3f3f3
+                    colors().canvas
                 }))
             })
             .active(move |s| {
                 s.bg(rgb(if matches!(id, "power-apply" | "edit-save") {
-                    0x3184cd
+                    colors().primary_pressed
                 } else if selected {
-                    0xc4e0f9
+                    colors().pressed
                 } else {
-                    BORDER
+                    colors().border
                 }))
             })
+            .when(colors().contrast && selected, |d| {
+                d.border_color(rgb(colors().text))
+                    .font_weight(FontWeight::BOLD)
+            })
             .when(self.keyboard_focus, |d| {
-                d.focus(|s| s.border_color(rgb(TEXT)))
+                d.focus(|s| s.border_color(rgb(colors().text)))
             })
             // GPUI sends a keyboard click on Enter/Space release.
             .on_click(cx.listener(move |this, _: &ClickEvent, w, cx| {
@@ -351,6 +373,7 @@ impl PowerRename {
             self.controls.insert(id, focus);
             let prev = options[(current + options.len() - 1) % options.len()];
             let next = options[(current + 1) % options.len()];
+            self.access.describe(id, label, State::Choice(active));
             row = row.child(
                 self.control(id, active, cx, move |this, _, cx| {
                     if *get(&mut this.form) == value {
@@ -374,11 +397,11 @@ impl PowerRename {
                 }))
                 .px(px(8.))
                 .h(px(28.))
-                .border_color(rgb(BORDER))
+                .border_color(rgb(colors().border))
                 .when(active, |d| {
-                    d.bg(rgb(0xe5f1fb))
-                        .border_color(rgb(ACCENT))
-                        .text_color(rgb(0x005498))
+                    d.bg(rgb(colors().selected))
+                        .border_color(rgb(colors().accent))
+                        .text_color(rgb(colors().selected_text))
                         .font_weight(FontWeight::SEMIBOLD)
                 })
                 .child(label),
@@ -387,9 +410,19 @@ impl PowerRename {
         row
     }
 
-    fn field(&self, id: &'static str, label: &'static str, w: &Window, cx: &Context<Self>) -> Div {
+    fn field(
+        &mut self,
+        id: &'static str,
+        label: &'static str,
+        w: &Window,
+        cx: &Context<Self>,
+    ) -> Div {
         let input = self.inputs[id].clone();
         let focus = input.read(cx).focus_handle(cx);
+        self.access
+            .describe(id, if label.is_empty() { id } else { label }, State::Button);
+        self.access
+            .register(id, focus.clone(), None, Some(input.clone()));
         let focused = focus.is_focused(w);
         let numeric = numeric_field(id);
         let issue = self.issue.as_ref().filter(|issue| issue.field == id);
@@ -407,8 +440,8 @@ impl PowerRename {
             .border_1()
             .rounded(px(4.))
             .overflow_hidden()
-            .border_color(rgb(if invalid { ERROR } else { BORDER }))
-            .bg(rgb(WHITE))
+            .border_color(rgb(if invalid { colors().error } else { colors().border }))
+            .bg(rgb(colors().surface))
             .on_click({
                 let focus = focus.clone();
                 move |_, w, _| focus.focus(w)
@@ -428,8 +461,8 @@ impl PowerRename {
                                     .w(px(23.))
                                     .h(px(26.))
                                     .rounded(px(3.))
-                                    .hover(|s| s.bg(rgb(0xeeeeee)))
-                                    .active(|s| s.bg(rgb(BORDER)))
+                                    .hover(|s| s.bg(rgb(colors().subtle)))
+                                    .active(|s| s.bg(rgb(colors().border)))
                                     .child(glyph(if delta < 0 { "\u{E738}" } else { "\u{E710}" }))
                                     .on_click(cx.listener(move |this, ev: &ClickEvent, w, cx| {
                                         this.inputs[id].read(cx).focus_handle(cx).focus(w);
@@ -450,14 +483,14 @@ impl PowerRename {
                     .w_full()
                     .h(px(2.))
                     .when(!focused && !invalid, |d| {
-                        d.border_t_1().border_color(rgb(WHITE))
+                        d.border_t_1().border_color(rgb(colors().surface))
                     })
                     .bg(rgb(if invalid {
-                        ERROR
+                        colors().error
                     } else if focused {
-                        ACCENT
+                        colors().accent
                     } else {
-                        0x888888
+                        colors().outline
                     })),
             );
         self.tab_stops
@@ -468,7 +501,10 @@ impl PowerRename {
             .when(!label.is_empty(), |d| d.child(caption(label)))
             .child(field)
             .when_some(issue, |d, issue| {
-                d.child(caption(issue.message.clone()).when(invalid, |d| d.text_color(rgb(ERROR))))
+                d.child(
+                    caption(issue.message.clone())
+                        .when(invalid, |d| d.text_color(rgb(colors().error))),
+                )
             })
     }
 
@@ -539,6 +575,15 @@ impl PowerRename {
         let invalid = issue.is_some_and(|e| !e.incomplete);
         let active = summary.is_some() && !disabled && issue.is_none();
         let has_issue = issue.is_some();
+        self.access
+            .describe(SECTIONS[i], SECTIONS[i], State::Expand(open));
+        self.access.describe(
+            TOGGLES[i],
+            format!("Enable {}", SECTIONS[i]),
+            State::Check(Some(!disabled)),
+        );
+        self.access
+            .describe(RESETS[i], format!("Reset {}", SECTIONS[i]), State::Button);
         let mut top = self
             .control(SECTIONS[i], false, cx, move |this, w, cx| {
                 this.sections[i] = !this.sections[i];
@@ -554,12 +599,12 @@ impl PowerRename {
             .child(
                 glyph(if open { "\u{E70D}" } else { "\u{E76C}" })
                     .text_size(px(10.))
-                    .text_color(rgb(MUTED)),
+                    .text_color(rgb(colors().muted)),
             )
             .child(
                 heading(SECTIONS[i])
                     .flex_none()
-                    .when(disabled, |d| d.text_color(rgb(MUTED))),
+                    .when(disabled, |d| d.text_color(rgb(colors().muted))),
             )
             .when(active, |d| {
                 d.child(
@@ -567,7 +612,7 @@ impl PowerRename {
                         .size(px(5.))
                         .flex_none()
                         .rounded_full()
-                        .bg(rgb(ACCENT)),
+                        .bg(rgb(colors().primary)),
                 )
             })
             .child(div().flex_1());
@@ -579,7 +624,7 @@ impl PowerRename {
                         caption(info)
                             .min_w(px(0.))
                             .truncate()
-                            .text_color(rgb(ACCENT)),
+                            .text_color(rgb(colors().accent)),
                     )
                 });
         }
@@ -587,7 +632,7 @@ impl PowerRename {
             top = top.child(caption("Paused"));
         }
         if invalid {
-            top = top.child(caption("Check rule").text_color(rgb(ERROR)));
+            top = top.child(caption("Check rule").text_color(rgb(colors().error)));
         } else if has_issue {
             top = top.child(caption("Incomplete"));
         }
@@ -606,7 +651,7 @@ impl PowerRename {
                 })
                 .size(px(28.))
                 .justify_center()
-                .child(glyph("\u{E72C}").text_color(rgb(MUTED)))
+                .child(glyph("\u{E72C}").text_color(rgb(colors().muted)))
                 .tooltip(explorer_tooltip(format!("Reset {}", SECTIONS[i]))),
             );
         }
@@ -628,8 +673,8 @@ impl PowerRename {
         }
         let card = group()
             .flex_none()
-            .when(invalid, |d| d.border_color(rgb(ERROR)))
-            .when(disabled, |d| d.bg(rgb(0xfafafa)))
+            .when(invalid, |d| d.border_color(rgb(colors().error)))
+            .when(disabled, |d| d.bg(rgb(colors().paused)))
             .child(header);
         if !open {
             return card;
@@ -638,12 +683,12 @@ impl PowerRename {
             .p(px(12.))
             .gap(px(10.))
             .border_t_1()
-            .border_color(rgb(0xeeeeee))
+            .border_color(rgb(colors().subtle))
             .when(disabled, |d| {
                 d.child(caption("Paused · Enable to apply these edits."))
             });
         let fields = self.rule_fields(i, content, w, cx);
-        if self.table.motion {
+        if self.motion() {
             card.child(fields.with_animation(
                 ("rule-open", i),
                 Animation::new(Duration::from_millis(135)),
@@ -657,6 +702,10 @@ impl PowerRename {
     fn options(&mut self, cx: &mut Context<Self>) -> Div {
         let match_case = self.form.match_case;
         let all = self.form.all;
+        self.access
+            .describe("match-case", "Match case", State::Check(Some(match_case)));
+        self.access
+            .describe("all-matches", "All matches", State::Check(Some(all)));
         line()
             .flex_none()
             .flex_wrap()
@@ -664,7 +713,7 @@ impl PowerRename {
             .px(px(20.))
             .py(px(10.))
             .border_b_1()
-            .border_color(rgb(BORDER))
+            .border_color(rgb(colors().border))
             .child(heading("Apply to"))
             .child(self.choices(
                 &[
@@ -701,7 +750,10 @@ impl PowerRename {
     }
 
     fn cancel(&mut self, _: &RenameCancel, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(operation) = &self.operation {
+        if self.access.help {
+            self.access.help = false;
+            cx.notify();
+        } else if let Some(operation) = &self.operation {
             operation.cancel();
             cx.notify();
         } else if self.table.editing.is_some() {
@@ -744,6 +796,12 @@ impl PowerRename {
             return;
         }
         let key = e.keystroke.key.as_str();
+        if key == "f1" || (key == "escape" && self.access.help) {
+            self.access.help = key == "f1" && !self.access.help;
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         let m = e.keystroke.modifiers;
         let primary = m.control || m.platform;
         if self.table.editing.is_some() {
@@ -876,6 +934,16 @@ impl Render for PowerRename {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.initialized {
             self.initialized = true;
+            #[cfg(not(test))]
+            {
+                self.refresh_preferences(cx);
+                cx.observe_window_activation(w, |this, w, cx| {
+                    if w.is_window_active() {
+                        this.refresh_preferences(cx);
+                    }
+                })
+                .detach();
+            }
             self.inputs["find"].read(cx).focus_handle(cx).focus(w);
             let weak = cx.weak_entity();
             w.on_window_should_close(cx, move |w, cx| {
@@ -891,13 +959,18 @@ impl Render for PowerRename {
             });
         }
         let stacked = w.viewport_size().width < px(STACKED_WIDTH);
+        self.access.begin();
+        let weak = cx.weak_entity();
         let root = column()
+            .on_children_prepainted(move |_, w, cx| {
+                let _ = weak.update(cx, |this, cx| this.publish_access(w, cx));
+            })
             .size_full()
-            .bg(rgb(0xf3f3f3))
+            .bg(rgb(colors().canvas))
             .text_size(px(13.))
             .line_height(px(18.))
             .font(crate::settings::current_app_font(cx))
-            .text_color(rgb(TEXT))
+            .text_color(rgb(colors().text))
             .track_focus(&self.focus)
             .tab_group()
             .capture_any_mouse_down(cx.listener(|this, _, _, cx| {
@@ -942,7 +1015,7 @@ impl Render for PowerRename {
                 cx.stop_propagation()
             }));
         if let Some((start, _)) = &self.transition {
-            if self.table.motion
+            if self.motion()
                 && cx.background_executor().now().duration_since(*start) < TINT_DURATION
             {
                 w.request_animation_frame();
@@ -1023,18 +1096,22 @@ impl Render for PowerRename {
             .justify_center()
             .min_w(px(84.))
             .h(px(32.))
-            .bg(rgb(WHITE))
-            .border_color(rgb(BORDER))
+            .bg(rgb(colors().surface))
+            .border_color(rgb(colors().border))
             .child("Cancel");
         let rename = if ready {
             self.control("power-apply", false, cx, Self::submit)
-                .bg(rgb(ACCENT))
+                .bg(rgb(colors().primary))
         } else {
             div()
                 .id("power-apply-disabled")
                 .flex()
                 .items_center()
-                .bg(rgb(0xa1a1a1))
+                .bg(rgb(if colors().contrast {
+                    colors().surface
+                } else {
+                    colors().disabled
+                }))
                 .rounded(px(4.))
         };
         let path = if self.multiple_folders {
@@ -1055,8 +1132,8 @@ impl Render for PowerRename {
             .h(px(30.))
             .px(px(9.))
             .gap(px(7.))
-            .border_color(rgb(BORDER))
-            .bg(rgb(WHITE))
+            .border_color(rgb(colors().border))
+            .bg(rgb(colors().surface))
             .child(glyph("\u{E72C}"))
             .child("Reset all")
             .tooltip(explorer_tooltip("Reset rules and manual edits"));
@@ -1064,10 +1141,10 @@ impl Render for PowerRename {
             .flex_none()
             .px(px(16.))
             .py(px(8.))
-            .bg(rgb(WHITE))
+            .bg(rgb(colors().surface))
             .border_b_1()
-            .border_color(rgb(BORDER))
-            .child(glyph("\u{E8B7}").text_color(rgb(MUTED)));
+            .border_color(rgb(colors().border))
+            .child(glyph("\u{E8B7}").text_color(rgb(colors().muted)));
         if self.multiple_folders {
             header = header.child(div().flex_1().child(path));
         } else {
@@ -1086,7 +1163,7 @@ impl Render for PowerRename {
         let divider = if stacked {
             div()
                 .h(px(1.))
-                .bg(rgb(BORDER))
+                .bg(rgb(colors().border))
                 .flex_none()
                 .into_any_element()
         } else {
@@ -1096,9 +1173,9 @@ impl Render for PowerRename {
             .flex_none()
             .px(px(16.))
             .py(px(10.))
-            .bg(rgb(0xf9f9f9))
+            .bg(rgb(colors().footer))
             .border_t_1()
-            .border_color(rgb(BORDER));
+            .border_color(rgb(colors().border));
         let hidden = self
             .last_change_count
             .saturating_sub(self.table.visible_changed);
@@ -1112,7 +1189,7 @@ impl Render for PowerRename {
             let text = caption(message.clone())
                 .min_w(px(0.))
                 .truncate()
-                .when(error, |d| d.text_color(rgb(ERROR)));
+                .when(error, |d| d.text_color(rgb(colors().error)));
             if self.issue.is_some() {
                 footer.child(
                     self.control("power-message", false, cx, Self::show_issue)
@@ -1129,11 +1206,13 @@ impl Render for PowerRename {
                         .tooltip(explorer_tooltip(message)),
                 )
             }
+        } else if self.table.filter_job.is_some() {
+            footer.child(caption("Filtering preview…").flex_1())
         } else if self.table.checked_count == 0 {
             footer.child(
                 self.control("summary-excluded", false, cx, |this, w, cx| {
                     this.clear_search(cx);
-                    this.set_filter(Filter::All);
+                    this.set_filter(Filter::All, cx);
                     this.table.focus.focus(w);
                 })
                 .flex_1()
@@ -1142,7 +1221,7 @@ impl Render for PowerRename {
                 .child(
                     caption("Include at least one item · Show all")
                         .truncate()
-                        .text_color(rgb(ACCENT)),
+                        .text_color(rgb(colors().accent)),
                 ),
             )
         } else if self
@@ -1157,8 +1236,10 @@ impl Render for PowerRename {
                     .flex_1()
                     .truncate(),
             )
-        } else if self.preview.is_none() && (self.slow || self.previous_rows.is_empty()) {
-            footer.child(caption("Updating preview…").flex_1())
+        } else if self.preview.is_none()
+            && (self.preview_progress.is_some() || self.previous_rows.is_empty())
+        {
+            footer.child(caption(self.loading_message()).flex_1().truncate())
         } else if hidden > 0 && (ready || self.preview.is_none()) {
             let message = format!(
                 "{hidden} {} hidden by filters · Show all",
@@ -1167,13 +1248,17 @@ impl Render for PowerRename {
             footer.child(
                 self.control("show-all", false, cx, |this, w, cx| {
                     this.clear_search(cx);
-                    this.set_filter(Filter::All);
+                    this.set_filter(Filter::All, cx);
                     this.table.focus.focus(w);
                 })
                 .flex_1()
                 .min_w(px(0.))
                 .h(px(30.))
-                .child(caption(message.clone()).truncate().text_color(rgb(ACCENT)))
+                .child(
+                    caption(message.clone())
+                        .truncate()
+                        .text_color(rgb(colors().accent)),
+                )
                 .tooltip(explorer_tooltip(message)),
             )
         } else {
@@ -1216,7 +1301,11 @@ impl Render for PowerRename {
                 .h(px(32.))
                 .justify_center()
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(WHITE))
+                .text_color(rgb(if !ready && colors().contrast {
+                    colors().muted
+                } else {
+                    colors().on_primary
+                }))
                 .child(action)
                 .tooltip(explorer_tooltip(if cfg!(target_os = "macos") {
                     "Rename included items · ⌘+Enter"
@@ -1250,7 +1339,26 @@ impl Render for PowerRename {
         if let Some(report) = self.failure.clone() {
             root = root.child(self.failure_panel(report, cx));
         }
-        root.child(footer).children(self.overlay(w, cx))
+        let overlay = self.overlay(w, cx);
+        root.child(footer)
+            .children(overlay)
+            .when(self.access.help, |d| {
+                d.child(
+                    group()
+                        .absolute()
+                        .bottom(px(4.))
+                        .left(px(12.))
+                        .right(px(12.))
+                        .px(px(12.))
+                        .py(px(8.))
+                        .shadow_md()
+                        .debug_selector(|| "keyboard-help".into())
+                        .child(
+                            caption(format!("{} · F1 to close", self.access.help_text(w)))
+                                .text_color(rgb(colors().text)),
+                        ),
+                )
+            })
     }
 }
 
@@ -1297,15 +1405,15 @@ mod contrast_tests {
 
     #[test]
     fn explorer_dialog_text_progress_and_focus_remain_legible() {
-        // Power Rename uses Explorer's explicit light surfaces on all platforms.
+        // Normal Explorer palette. High contrast follows system colors.
         for (ink, surface) in [
-            (TEXT, WHITE),
-            (MUTED, WHITE),
-            (MUTED, 0xf3f3f3),
-            (ACCENT, WHITE),
-            (ERROR, 0xfff3f2),
-            (TEXT, 0xeaf4fd),
-            (TEXT, 0xe5f1fb),
+            (colors().text, colors().surface),
+            (colors().muted, colors().surface),
+            (colors().muted, colors().canvas),
+            (colors().accent, colors().surface),
+            (colors().error, colors().problem),
+            (colors().text, colors().info),
+            (colors().text, colors().selected),
         ] {
             let contrast = (luminance(surface) + 0.05) / (luminance(ink) + 0.05);
             assert!(contrast >= 4.5, "{ink:x} on {surface:x} yields {contrast}");

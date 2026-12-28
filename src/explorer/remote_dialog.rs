@@ -50,7 +50,17 @@ struct RemoteDownloadDialog {
     font: gpui::Font,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct InputColors {
+    pub surface: u32,
+    pub text: u32,
+    pub muted: u32,
+    pub error: u32,
+    pub selection: u32,
+}
+
 pub(super) struct DialogTextInput {
+    colors: Option<fn() -> InputColors>,
     focus_handle: FocusHandle,
     text: EditableTextState,
     placeholder: SharedString,
@@ -472,7 +482,13 @@ impl DialogTextInput {
             pass_vertical_keys: false,
             text_styler: None,
             diagnostic: None,
+            colors: None,
         }
+    }
+
+    pub(super) fn colors(mut self, provider: fn() -> InputColors) -> Self {
+        self.colors = Some(provider);
+        self
     }
 
     pub(super) fn text_styler(mut self, styler: Option<fn(&str, TextRun) -> Vec<TextRun>>) -> Self {
@@ -762,7 +778,8 @@ impl Render for DialogTextInput {
             .when(!self.borderless, |d| {
                 d.border_1().border_color(rgb(0xa0a0a0))
             })
-            .bg(rgb(0xffffff))
+            .bg(rgb(self.colors.map_or(0xffffff, |c| c().surface)))
+            .when_some(self.colors, |d, c| d.text_color(rgb(c().text)))
             .overflow_hidden()
             .px(px(6.0))
             .py(px(4.0))
@@ -908,6 +925,7 @@ impl Element for RemoteTextElement {
         cx: &mut App,
     ) -> Self::PrepaintState {
         let input = self.input.read(cx);
+        let colors = input.colors.map(|c| c());
         let scroll_offset = input.text.scroll_offset;
         let is_placeholder = input.text.content.is_empty();
         let display = credential_display_text(
@@ -920,7 +938,7 @@ impl Element for RemoteTextElement {
             len: display.len(),
             font: style.font(),
             color: if is_placeholder {
-                rgb(0x777777).into()
+                rgb(colors.map_or(0x777777, |c| c.muted)).into()
             } else {
                 style.color
             },
@@ -965,11 +983,11 @@ impl Element for RemoteTextElement {
                     TextRun {
                         len: range.len(),
                         underline: Some(UnderlineStyle {
-                            color: Some(rgb(0xb32628).into()),
+                            color: Some(rgb(colors.map_or(0xb32628, |c| c.error)).into()),
                             thickness: px(1.),
                             wavy: true,
                         }),
-                        color: rgb(0xb32628).into(),
+                        color: rgb(colors.map_or(0xb32628, |c| c.error)).into(),
                         ..base_run.clone()
                     },
                     TextRun {
@@ -1011,7 +1029,7 @@ impl Element for RemoteTextElement {
                         bounds.bottom(),
                     ),
                 ),
-                rgba(0x0078d744),
+                rgba(colors.map_or(0x0078d744, |c| c.selection)),
             )
         });
         let cursor = selection.is_none().then(|| {
@@ -1023,7 +1041,7 @@ impl Element for RemoteTextElement {
                     ),
                     size(px(1.0), bounds.size.height),
                 ),
-                rgb(0x202020),
+                rgb(colors.map_or(0x202020, |c| c.text)),
             )
         });
         RemoteTextPrepaint {

@@ -64,21 +64,21 @@ impl PowerRename {
             .w_full()
             .h(px(4.))
             .rounded(px(2.))
-            .bg(rgb(BORDER))
+            .bg(rgb(colors().border))
             .child(
                 div()
                     .h_full()
                     .rounded(px(2.))
                     .w(gpui::relative(fraction))
-                    .bg(rgb(ACCENT)),
+                    .bg(rgb(colors().primary)),
             );
         let name = state.name;
         shield.child(
             line()
                 .debug_selector(|| "rename-progress".into())
-                .bg(rgb(WHITE))
+                .bg(rgb(colors().surface))
                 .border_t_1()
-                .border_color(rgb(BORDER))
+                .border_color(rgb(colors().border))
                 .px(px(16.))
                 .py(px(10.))
                 .gap(px(16.))
@@ -118,7 +118,7 @@ impl PowerRename {
                         .h(px(32.))
                         .min_w(px(98.))
                         .justify_center()
-                        .border_color(rgb(BORDER))
+                        .border_color(rgb(colors().border))
                         .child("Cancel")
                         .tooltip(explorer_tooltip(
                             "Stop after the current step and restore original names (Esc)",
@@ -145,7 +145,11 @@ impl PowerRename {
             .px(px(16.))
             .py(px(6.))
             .gap(px(4.))
-            .bg(rgb(if neutral { 0xeaf4fd } else { 0xfff3f2 }))
+            .bg(rgb(if neutral {
+                colors().info
+            } else {
+                colors().problem
+            }))
             .child(
                 line()
                     .child(
@@ -155,7 +159,11 @@ impl PowerRename {
                                 caption(report.summary.clone())
                                     .w_full()
                                     .truncate()
-                                    .text_color(rgb(if neutral { TEXT } else { ERROR })),
+                                    .text_color(rgb(if neutral {
+                                        colors().text
+                                    } else {
+                                        colors().error
+                                    })),
                             )
                             .child(
                                 caption(hint.to_owned())
@@ -276,20 +284,20 @@ impl PowerRename {
             row = row.child(
                 self.control(id, active, cx, move |this, w, cx| {
                     this.clear_search(cx);
-                    this.set_filter(if active { All } else { filter });
+                    this.set_filter(if active { All } else { filter }, cx);
                     this.table.focus.focus(w);
                 })
                 .h(px(30.))
                 .min_w(px(0.))
                 .px(px(4.))
-                .when(active, |d| d.bg(rgb(0xe5f1fb)))
+                .when(active, |d| d.bg(rgb(colors().selected)))
                 .child(caption(format!("{n} {label}")).truncate().text_color(rgb(
                     if issues && matches!(filter, Issues | Empty) {
-                        ERROR
+                        colors().error
                     } else if active {
-                        ACCENT
+                        colors().accent
                     } else {
-                        TEXT
+                        colors().text
                     },
                 )))
                 .tooltip(explorer_tooltip(tip)),

@@ -31,7 +31,7 @@ pub(in crate::explorer) struct Change {
 }
 
 pub(super) struct Preview {
-    pub rows: Vec<Row>,
+    pub rows: std::sync::Arc<Vec<Row>>,
     pub order: Vec<usize>,
     pub feedback: Feedback,
     pub changes: Vec<Change>,
@@ -97,6 +97,44 @@ pub(super) struct Row {
     pub error: Option<String>,
 }
 
+// Cache one generation of deterministic, metadata-independent transformations.
+// Rule order, which files participate, and manual edits affect match examples.
+#[derive(Default)]
+pub(super) struct TextCache {
+    key: super::Form,
+    overrides: std::sync::Arc<HashMap<usize, String>>,
+    checked: Vec<bool>,
+    order: Vec<usize>,
+    names: Vec<Option<String>>,
+    feedback: Option<Feedback>,
+}
+
+impl TextCache {
+    pub fn for_rules(
+        &mut self,
+        form: &super::Form,
+        overrides: &std::sync::Arc<HashMap<usize, String>>,
+    ) -> &mut Self {
+        let mut key = form.clone();
+        for section in [4, 5, 6] {
+            key.reset(section);
+        }
+        key.auto = Default::default();
+        if key != self.key || self.overrides != *overrides {
+            self.feedback = None;
+            self.key = key;
+            self.overrides = overrides.clone();
+        }
+        self
+    }
+}
+
+pub(super) struct PreviewRun<'a> {
+    pub snapshots: &'a mut Snapshots,
+    pub text: Option<&'a mut TextCache>,
+    pub progress: &'a dyn Fn(usize),
+}
+
 impl Preview {
     #[cfg(test)]
     pub fn build(items: &[Source], checked: &[bool], rules: &Rules, now: NaiveDateTime) -> Self {
@@ -112,6 +150,7 @@ impl Preview {
         .unwrap()
     }
 
+    #[cfg(test)]
     pub fn generate(
         items: &[Source],
         checked: &[bool],
@@ -121,16 +160,59 @@ impl Preview {
         snapshots: &mut Snapshots,
         cancelled: impl Fn() -> bool,
     ) -> Option<Self> {
+        Self::generate_cached(
+            items,
+            checked,
+            rules,
+            now,
+            overrides,
+            PreviewRun {
+                snapshots,
+                text: None,
+                progress: &|_| {},
+            },
+            cancelled,
+        )
+    }
+
+    pub fn generate_cached(
+        items: &[Source],
+        checked: &[bool],
+        rules: &Rules,
+        now: NaiveDateTime,
+        overrides: &HashMap<usize, String>,
+        run: PreviewRun<'_>,
+        cancelled: impl Fn() -> bool,
+    ) -> Option<Self> {
+        let PreviewRun {
+            snapshots,
+            text: mut cache,
+            progress,
+        } = run;
         let mut feedback = Feedback::default();
         feedback.regex.warning = rules.regex.as_ref().and_then(|r| r.warning());
         // Preserve hidden positions for "Use preview order", independent of
         // filtering, inclusion and the reservation of numbering gaps.
         let order = rules.sequence.indices(items, now, &cancelled)?;
+        if let Some(c) = cache.as_deref_mut() {
+            if order != c.order || c.checked != checked {
+                c.feedback = None;
+                c.order.clone_from(&order);
+                c.checked = checked.to_vec();
+            }
+            if let Some(previous) = c.feedback.take() {
+                feedback = previous;
+            } else {
+                c.names.clear();
+                c.names.resize(items.len(), None);
+            }
+        }
         let numbering = rules.number != Placement::Off;
         let only_duplicates = numbering && rules.sequence.duplicates;
         let mut duplicates = HashSet::new();
         let mut first = HashMap::new();
         let mut proposals = Vec::with_capacity(items.len());
+        let mut processed = 0;
         for (pos, index) in order
             .iter()
             .copied()
@@ -147,6 +229,7 @@ impl Preview {
             let proposal = if checked[index] {
                 rules.prepare(
                     &Tokens {
+                        cancelled: &cancelled,
                         source,
                         now,
                         index: pos + 1,
@@ -157,6 +240,7 @@ impl Preview {
                     } else {
                         &mut feedback
                     },
+                    cache.as_deref_mut().map(|c| &mut c.names[index]),
                 )
             } else {
                 Ok(None)
@@ -173,7 +257,28 @@ impl Preview {
                     duplicates.insert(index);
                 }
             }
+            if checked[index] {
+                processed += 1;
+                progress(processed);
+            }
             proposals.push((index, proposal, None));
+        }
+        if let Some(c) = cache {
+            // A cancelled pass cannot publish partial match counts. Keep only
+            // feedback from the cached stages, never metadata or counters.
+            if proposals.iter().all(|(_, result, _)| result.is_ok())
+                && c.names.iter().flatten().map(String::len).sum::<usize>() <= 8 * 1024 * 1024
+            {
+                c.feedback = Some(Feedback {
+                    regex: feedback.regex.clone(),
+                    literal: feedback.literal.clone(),
+                    regex_empty: feedback.regex_empty,
+                    case: feedback.case.clone(),
+                    ..Default::default()
+                });
+            } else {
+                c.names.clear();
+            }
         }
         // Reserve before formatting so padding accounts for skips and restarts.
         let mut counter = Counter::default();
@@ -320,7 +425,7 @@ impl Preview {
         });
         let errors = rows.iter().filter(|r| r.error.is_some()).count();
         Some(Self {
-            rows,
+            rows: std::sync::Arc::new(rows),
             order,
             feedback,
             changes,

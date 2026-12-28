@@ -110,6 +110,7 @@ impl PowerRename {
                 edit: std::mem::replace(&mut history.current, next),
                 inclusion,
             });
+            self.selection_changed |= inclusion.is_some();
             self.table.reset_range();
             self.sync_inputs(cx);
             for (is_redo, id, other) in [
