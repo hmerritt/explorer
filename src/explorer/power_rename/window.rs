@@ -1,11 +1,13 @@
 use super::*;
 use crate::explorer::{
-    RenameCancel, RenameCommit, icons::nav_icon_font, tooltip::explorer_tooltip,
+    RenameCancel, RenameCommit,
+    icons::nav_icon_font,
+    tooltip::{explorer_tooltip, middle_ellipsized_text},
 };
 use gpui::{
     AnyElement, ClickEvent, Div, FontWeight, KeyDownEvent, Stateful, div, rgb, uniform_list,
 };
-use std::{ops::Range, rc::Rc};
+use std::ops::Range;
 
 const TEXT: u32 = 0x1a1a1a;
 const MUTED: u32 = 0x616161;
@@ -13,6 +15,9 @@ const ACCENT: u32 = 0x0067c0;
 const BORDER: u32 = 0xe1e1e1;
 const ERROR: u32 = 0xb32628;
 const WHITE: u32 = 0xffffff;
+const STACKED_WIDTH: f32 = 800.;
+const SIDEBAR_WIDTH: f32 = 354.;
+const LIFT_DURATION: Duration = Duration::from_millis(150);
 const SECTIONS: [&str; 7] = [
     "Regex",
     "Replace",
@@ -39,6 +44,7 @@ fn group() -> Div {
 fn caption(label: impl Into<gpui::SharedString>) -> Div {
     div()
         .text_size(px(12.))
+        .line_height(px(16.))
         .text_color(rgb(MUTED))
         .child(label.into())
 }
@@ -49,26 +55,120 @@ fn heading(label: impl Into<gpui::SharedString>) -> Div {
         .child(label.into())
 }
 fn check(value: bool) -> Div {
+    checkbox(Some(value))
+}
+fn checkbox(value: Option<bool>) -> Div {
+    let filled = value != Some(false);
     div()
         .size(px(17.))
         .flex_none()
         .rounded(px(4.))
         .border_1()
-        .border_color(rgb(if value { ACCENT } else { 0x808080 }))
-        .bg(rgb(if value { ACCENT } else { WHITE }))
+        .border_color(rgb(if filled { ACCENT } else { 0x808080 }))
+        .bg(rgb(if filled { ACCENT } else { WHITE }))
         .flex()
         .items_center()
         .justify_center()
         .text_color(rgb(WHITE))
         .text_size(px(11.))
         .font(nav_icon_font())
-        .when(value, |d| d.child("\u{E73E}"))
+        .when(value == Some(true), |d| d.child("\u{E73E}"))
+        .when(value.is_none(), |d| {
+            d.child(div().w(px(9.)).h(px(2.)).bg(rgb(WHITE)))
+        })
+}
+
+// Store the actual tab stop bounds from the last layout. A rule can be taller
+// than the whole editor, so scrolling its enclosing section isn't sufficient.
+#[derive(Clone, Default)]
+pub(super) struct TabStops(
+    std::rc::Rc<std::cell::RefCell<Vec<(FocusHandle, gpui::Pixels, gpui::Pixels)>>>,
+);
+
+impl TabStops {
+    fn track(&self, element: Div, focus: FocusHandle) -> Div {
+        let stops = self.clone();
+        element.on_children_prepainted(move |children, _, _| {
+            if let (Some(first), Some(last)) = (children.first(), children.last()) {
+                stops
+                    .0
+                    .borrow_mut()
+                    .push((focus.clone(), first.top(), last.bottom()));
+            }
+        })
+    }
+
+    fn reveal(&self, window: &Window, body: &ScrollHandle) {
+        let stops = self.0.borrow();
+        if let Some((_, top, bottom)) = stops.iter().find(|(focus, _, _)| focus.is_focused(window))
+        {
+            let viewport = body.bounds();
+            let mut offset = body.offset();
+            offset.y += (viewport.top() + px(12.) - *top).max(px(0.))
+                + (viewport.bottom() - px(12.) - *bottom).min(px(0.));
+            body.set_offset(offset);
+        }
+    }
+}
+
+impl Form {
+    fn summary(&self, section: usize) -> Option<String> {
+        let text = |id: &str| self.text[id].as_str();
+        let parts = |fields: &[(&str, &str)]| {
+            let values = fields
+                .iter()
+                .filter(|(_, id)| !text(id).is_empty())
+                .map(|(label, id)| format!("{label} {}", text(id)))
+                .collect::<Vec<_>>();
+            (!values.is_empty()).then(|| values.join(", "))
+        };
+        match section {
+            0 | 1 => {
+                let (find, with) = if section == 0 {
+                    ("pattern", "replacement")
+                } else {
+                    ("find", "with")
+                };
+                (!text(find).is_empty()).then(|| {
+                    let replacement = if text(with).is_empty() {
+                        "∅"
+                    } else {
+                        text(with)
+                    };
+                    format!("{} → {replacement}", text(find))
+                })
+            }
+            2 if self.case != Case::Same => Some(format!("{:?}", self.case)),
+            3 => parts(&[
+                ("First", "first"),
+                ("Last", "last"),
+                ("From", "from"),
+                ("To", "to"),
+            ]),
+            4 => parts(&[
+                ("Prefix", "prefix"),
+                ("Insert", "insert"),
+                ("Suffix", "suffix"),
+            ]),
+            5 if self.date != Placement::Off => {
+                Some(format!("{:?} · {}", self.date, FORMATS[self.format].0))
+            }
+            6 if self.number != Placement::Off => Some(format!(
+                "{:?} · Start {}, step {}",
+                self.number,
+                text("start"),
+                text("step")
+            )),
+            _ => None,
+        }
+    }
 }
 
 impl PowerRename {
     fn control(
         &mut self,
         id: &'static str,
+        selected: bool,
         cx: &mut Context<Self>,
         action: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) -> Stateful<Div> {
@@ -76,9 +176,8 @@ impl PowerRename {
             .controls
             .entry(id)
             .or_insert_with(|| cx.focus_handle().tab_stop(true));
-        let action = Rc::new(action);
-        let key_action = action.clone();
-        div()
+        self.tab_stops
+            .track(div(), focus.clone())
             .id(id)
             .debug_selector(move || id.to_owned())
             .track_focus(focus)
@@ -90,6 +189,8 @@ impl PowerRename {
             .hover(move |s| {
                 s.bg(rgb(if id == "power-apply" {
                     0x1976c6
+                } else if selected {
+                    0xd6ebfc
                 } else {
                     0xf3f3f3
                 }))
@@ -97,22 +198,20 @@ impl PowerRename {
             .active(move |s| {
                 s.bg(rgb(if id == "power-apply" {
                     0x3184cd
+                } else if selected {
+                    0xc4e0f9
                 } else {
                     BORDER
                 }))
             })
-            .focus(|s| s.border_color(rgb(TEXT)))
+            .when(self.keyboard_focus, |d| {
+                d.focus(|s| s.border_color(rgb(TEXT)))
+            })
+            // GPUI sends a keyboard click on Enter/Space release.
             .on_click(cx.listener(move |this, _: &ClickEvent, w, cx| {
                 action(this, w, cx);
                 cx.stop_propagation();
                 cx.notify()
-            }))
-            .on_key_down(cx.listener(move |this, e: &KeyDownEvent, w, cx| {
-                if matches!(e.keystroke.key.as_str(), "space" | "enter") {
-                    key_action(this, w, cx);
-                    cx.stop_propagation();
-                    cx.notify();
-                }
             }))
     }
 
@@ -126,12 +225,12 @@ impl PowerRename {
         for &(id, label, value) in options {
             let active = *get(&mut self.form) == value;
             row = row.child(
-                self.control(id, cx, move |this, _, cx| {
+                self.control(id, active, cx, move |this, _, cx| {
                     *get(&mut this.form) = value;
-                    if id.starts_with("date-") {
+                    if !this.keyboard_focus && id.starts_with("date-") {
+                        this.body.scroll_to_item(5);
+                    } else if !this.keyboard_focus && id.starts_with("num-") {
                         this.body.scroll_to_item(6);
-                    } else if id.starts_with("num-") {
-                        this.body.scroll_to_item(7);
                     }
                     this.update_preview(cx);
                 })
@@ -154,7 +253,8 @@ impl PowerRename {
         let input = self.inputs[id].clone();
         let focus = input.read(cx).focus_handle(cx);
         let focused = focus.is_focused(w);
-        column()
+        self.tab_stops
+            .track(column(), focus.clone())
             .flex_1()
             .gap(px(3.))
             .when(!label.is_empty(), |d| d.child(caption(label)))
@@ -175,7 +275,8 @@ impl PowerRename {
                     .child(
                         div()
                             .w_full()
-                            .h(px(if focused { 2. } else { 1. }))
+                            .h(px(2.))
+                            .when(!focused, |d| d.border_t_1().border_color(rgb(WHITE)))
                             .bg(rgb(if focused { ACCENT } else { 0x888888 })),
                     ),
             )
@@ -183,21 +284,12 @@ impl PowerRename {
 
     fn section(&mut self, i: usize, w: &Window, cx: &mut Context<Self>) -> Div {
         let open = self.sections[i];
-        let text = |id: &str| !self.form.text[id].is_empty();
-        let active = match i {
-            0 => text("pattern"),
-            1 => text("find"),
-            2 => self.form.case != Case::Same,
-            3 => ["first", "last", "from", "to"].into_iter().any(text),
-            4 => ["prefix", "insert", "suffix"].into_iter().any(text),
-            5 => self.form.date != Placement::Off,
-            _ => self.form.number != Placement::Off,
-        };
+        let summary = self.form.summary(i);
         let top = self
-            .control(SECTIONS[i], cx, move |this, _, cx| {
+            .control(SECTIONS[i], false, cx, move |this, _, cx| {
                 this.sections[i] = !this.sections[i];
-                if this.sections[i] {
-                    this.body.scroll_to_item(i + 1)
+                if this.sections[i] && !this.keyboard_focus {
+                    this.body.scroll_to_item(i)
                 }
                 cx.notify();
             })
@@ -206,8 +298,22 @@ impl PowerRename {
             .h(px(36.))
             .px(px(11.))
             .gap(px(8.))
-            .child(heading(SECTIONS[i]).flex_1())
-            .when(active, |d| d.child(caption("On").text_color(rgb(ACCENT))))
+            .child(heading(SECTIONS[i]).flex_none())
+            .child(div().flex_1())
+            .when_some(summary, |d, summary| {
+                let label = if open {
+                    "On".to_owned()
+                } else {
+                    summary.clone()
+                };
+                d.child(
+                    caption(label)
+                        .min_w(px(0.))
+                        .truncate()
+                        .text_color(rgb(ACCENT)),
+                )
+                .tooltip(explorer_tooltip(summary))
+            })
             .child(
                 div()
                     .font(nav_icon_font())
@@ -218,7 +324,7 @@ impl PowerRename {
         if !open {
             return card;
         }
-        let content = column().px(px(12.)).pb(px(12.)).gap(px(8.));
+        let content = column().p(px(12.)).gap(px(8.));
         let body = match i {
             0 => content
                 .child(self.field("pattern", "Match", w, cx))
@@ -349,12 +455,17 @@ impl PowerRename {
             .child(caption("Break restarts numbering when the character at that position changes. Leave blank to continue."))
     }
 
-    fn editor(&mut self, w: &Window, cx: &mut Context<Self>) -> Div {
+    fn options(&mut self, cx: &mut Context<Self>) -> Div {
         let match_case = self.form.match_case;
         let all = self.form.all;
-        let options = column()
+        line()
             .flex_none()
-            .gap(px(8.))
+            .flex_wrap()
+            .gap(px(12.))
+            .px(px(20.))
+            .py(px(10.))
+            .border_b_1()
+            .border_color(rgb(BORDER))
             .child(heading("Apply to"))
             .child(self.choices(
                 &[
@@ -368,7 +479,7 @@ impl PowerRename {
             .child(
                 line()
                     .child(
-                        self.control("match-case", cx, |this, _, cx| {
+                        self.control("match-case", match_case, cx, |this, _, cx| {
                             this.form.match_case = !this.form.match_case;
                             this.update_preview(cx)
                         })
@@ -378,7 +489,7 @@ impl PowerRename {
                         .child("Match case"),
                     )
                     .child(
-                        self.control("all-matches", cx, |this, _, cx| {
+                        self.control("all-matches", all, cx, |this, _, cx| {
                             this.form.all = !this.form.all;
                             this.update_preview(cx)
                         })
@@ -387,27 +498,40 @@ impl PowerRename {
                         .child(check(all))
                         .child("All occurrences"),
                     ),
-            );
-        column()
-            .gap(px(8.))
-            .child(options)
-            .children((0..7).map(|i| self.section(i, w, cx)))
+            )
     }
 
-    fn preview_row(&self, i: usize, cx: &Context<Self>) -> AnyElement {
+    fn preview_row(&self, i: usize, w: &Window, cx: &Context<Self>) -> AnyElement {
         let item = &self.items[i].entry;
-        let row = self.preview.as_ref().map(|p| &p.rows[i]);
+        let row = self.displayed_rows().get(i);
         let checked = self.checked[i];
         let error = row.and_then(|row| row.error.clone());
-        let after = row.map(|r| r.name.clone()).unwrap_or_default();
+        let after = row.map_or(item.name.as_str(), |r| r.name.as_str());
         let changed = checked && !after.is_empty() && after != item.name;
-        let before = item.name.clone();
-        let path = batch::display(item.path.parent().unwrap());
+        let before = &item.name;
+        let path = folder_address(&item.path, cx);
         let tip = if let Some(e) = &error {
             format!("{path}\n{before} → {after}\n{e}")
         } else {
             format!("{path}\n{before} → {after}")
         };
+        // Subtract the pane padding, border, row padding, checkbox and gaps.
+        let width = f32::from(w.viewport_size().width);
+        let pane = if width < STACKED_WIDTH {
+            width
+        } else {
+            width - SIDEBAR_WIDTH - 1.
+        };
+        let row_width = pane - 40. - 2. - 24. - 17. - 8.;
+        let cell_width = (row_width - 8.) / 2.;
+        let font = crate::settings::current_app_font(cx);
+        let before = middle_ellipsized_text(before, cell_width, &font, 13., w);
+        let mut after_font = font.clone();
+        if changed {
+            after_font.weight = FontWeight::SEMIBOLD;
+        }
+        let after = middle_ellipsized_text(after, cell_width, &after_font, 13., w);
+        let has_error = error.is_some();
         column()
             .id(("power-row", i))
             .debug_selector(move || format!("power-row-{i}"))
@@ -417,8 +541,8 @@ impl PowerRename {
             .px(px(12.))
             .border_t_1()
             .border_color(rgb(BORDER))
-            .when(error.is_some(), |d| d.bg(rgb(0xfff3f2)))
-            .hover(|s| s.bg(rgb(0xe5f1fb)))
+            .when(has_error, |d| d.bg(rgb(0xfff3f2)))
+            .hover(move |s| s.bg(rgb(if has_error { 0xffe5e3 } else { 0xe5f1fb })))
             .tooltip(explorer_tooltip(tip))
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 this.checked[i] = !this.checked[i];
@@ -448,11 +572,31 @@ impl PowerRename {
                                 MUTED
                             }))
                             .when(changed, |d| d.font_weight(FontWeight::SEMIBOLD))
+                            .when_some(self.transition.as_ref(), |d, (start, updates)| {
+                                if !updates[i] {
+                                    return d;
+                                }
+                                let elapsed = cx.background_executor().now().duration_since(*start);
+                                if elapsed >= LIFT_DURATION {
+                                    return d;
+                                }
+                                let remaining = (1.
+                                    - elapsed.as_secs_f32() / LIFT_DURATION.as_secs_f32())
+                                .powi(2);
+                                w.request_animation_frame();
+                                d.relative()
+                                    .top(px(2. * remaining))
+                                    .opacity(1. - 0.27 * remaining)
+                            })
                             .child(after),
                     ),
             )
             .when(self.multiple_folders, |d| {
-                d.child(caption(path).pl(px(25.)).truncate())
+                d.child(
+                    caption(middle_ellipsized_text(&path, row_width, &font, 12., w))
+                        .pl(px(25.))
+                        .truncate(),
+                )
             })
             .when_some(error, |d, e| {
                 d.child(caption(e).pl(px(25.)).text_color(rgb(ERROR)).truncate())
@@ -464,11 +608,11 @@ impl PowerRename {
         let count = self.checked.iter().filter(|b| **b).count();
         let all = count == self.items.len();
         let toggle = self
-            .control("power-toggle-all", cx, move |this, _, cx| {
+            .control("power-toggle-all", false, cx, move |this, _, cx| {
                 this.checked.fill(!all);
                 this.update_preview(cx);
             })
-            .child(check(all))
+            .child(checkbox((all || count == 0).then_some(all)))
             .tooltip(explorer_tooltip(if all {
                 "Clear all"
             } else {
@@ -489,10 +633,11 @@ impl PowerRename {
                     .overflow_hidden()
                     .child(
                         line()
-                            .px(px(11.))
+                            .pl(px(11.))
+                            .pr(px(12.))
                             .h(px(38.))
                             .flex_none()
-                            .child(toggle)
+                            .child(toggle.mr(px(-1.)))
                             .child(caption("Before").flex_1())
                             .child(caption("After").flex_1()),
                     )
@@ -500,8 +645,8 @@ impl PowerRename {
                         uniform_list(
                             "power-rename-preview",
                             self.items.len(),
-                            cx.processor(|this, range: Range<usize>, _, cx| {
-                                range.map(|i| this.preview_row(i, cx)).collect()
+                            cx.processor(|this, range: Range<usize>, w, cx| {
+                                range.map(|i| this.preview_row(i, w, cx)).collect()
                             }),
                         )
                         .flex_1()
@@ -527,42 +672,10 @@ impl PowerRename {
                 } else {
                     w.focus_next()
                 }
-                let field = self
-                    .inputs
-                    .iter()
-                    .find(|(_, v)| v.read(cx).focus_handle(cx).is_focused(w));
-                let control = self
-                    .controls
-                    .iter()
-                    .find_map(|(id, h)| h.is_focused(w).then_some(*id));
-                let index = match field.map(|(id, _)| *id) {
-                    Some("pattern" | "replacement") => 1,
-                    Some("find" | "with") => 2,
-                    Some("first" | "last" | "from" | "to") => 4,
-                    Some("prefix" | "insert" | "at" | "suffix") => 5,
-                    Some("date_sep" | "date_at") => 6,
-                    Some(_) => 7,
-                    None => match control {
-                        Some(id) if id.starts_with("power-") => {
-                            cx.stop_propagation();
-                            return;
-                        }
-                        Some(id) if id.starts_with("num-") => 7,
-                        Some(
-                            "now" | "created" | "modified" | "taken" | "iso" | "compact" | "dmy"
-                            | "datetime",
-                        ) => 6,
-                        Some(id) if id.starts_with("date-") => 6,
-                        Some(
-                            "same" | "lower" | "upper" | "title" | "sentence" | "snake" | "camel",
-                        ) => 3,
-                        _ => SECTIONS
-                            .iter()
-                            .position(|id| Some(*id) == control)
-                            .map_or(0, |n| n + 1),
-                    },
-                };
-                self.body.scroll_to_item(index);
+                self.keyboard_focus = true;
+                if self.editor_focus.contains_focused(w, cx) {
+                    self.tab_stops.reveal(w, &self.body);
+                }
                 cx.notify();
             }
             _ => return,
@@ -581,7 +694,7 @@ impl Render for PowerRename {
                 weak.upgrade().is_none_or(|v| !v.read(cx).busy)
             });
         }
-        let stacked = w.viewport_size().width < px(800.);
+        let stacked = w.viewport_size().width < px(STACKED_WIDTH);
         let root = column()
             .size_full()
             .bg(rgb(0xf3f3f3))
@@ -591,6 +704,12 @@ impl Render for PowerRename {
             .text_color(rgb(TEXT))
             .track_focus(&self.focus)
             .tab_group()
+            .capture_any_mouse_down(cx.listener(|this, _, _, cx| {
+                if this.keyboard_focus {
+                    this.keyboard_focus = false;
+                    cx.notify();
+                }
+            }))
             .on_key_down(cx.listener(Self::key_down))
             .on_action(cx.listener(Self::cancel))
             .on_action(cx.listener(|this, _: &RenameCommit, w, cx| {
@@ -631,23 +750,29 @@ impl Render for PowerRename {
             ("Updating preview…".into(), false)
         };
         let ready = self.ready();
-        let editor = self
-            .editor(w, cx)
+        self.tab_stops.0.borrow_mut().clear();
+        let editor = column()
+            .gap(px(8.))
+            .children((0..SECTIONS.len()).map(|i| self.section(i, w, cx)))
             .id("power-rename-rules")
+            .track_focus(&self.editor_focus)
+            .debug_selector(|| "power-rename-rules".into())
             .track_scroll(&self.body)
             .overflow_y_scroll()
             .min_h(px(0.))
             .p(px(20.))
+            .py(px(12.))
             .flex_none()
             .when(stacked, |d| d.flex_1().w_full())
-            .when(!stacked, |d| d.w(px(354.)).h_full());
+            .when(!stacked, |d| d.w(px(SIDEBAR_WIDTH)).h_full());
+        let options = self.options(cx);
         let list = self
             .preview_list(cx)
             .flex_1()
             .p(px(20.))
             .when(stacked, |d| d.pt(px(10.)));
         let cancel = self
-            .control("power-cancel", cx, |_, w, _| w.remove_window())
+            .control("power-cancel", false, cx, |_, w, _| w.remove_window())
             .justify_center()
             .min_w(px(84.))
             .h(px(32.))
@@ -655,7 +780,7 @@ impl Render for PowerRename {
             .border_color(rgb(BORDER))
             .child("Cancel");
         let rename = if ready {
-            self.control("power-apply", cx, Self::submit)
+            self.control("power-apply", false, cx, Self::submit)
                 .bg(rgb(ACCENT))
         } else {
             div()
@@ -665,6 +790,18 @@ impl Render for PowerRename {
                 .bg(rgb(0xa1a1a1))
                 .rounded(px(4.))
         };
+        let path = if self.multiple_folders {
+            "Multiple folders".into()
+        } else {
+            folder_address(&self.items[0].entry.path, cx)
+        };
+        let label = middle_ellipsized_text(
+            &path,
+            f32::from(w.viewport_size().width) - 206.,
+            &crate::settings::current_app_font(cx),
+            12.,
+            w,
+        );
         root.child(
             line()
                 .flex_none()
@@ -680,15 +817,14 @@ impl Render for PowerRename {
                         .child("Power Rename"),
                 )
                 .child(
-                    caption(if self.multiple_folders {
-                        "Multiple folders".into()
-                    } else {
-                        batch::display(self.items[0].entry.path.parent().unwrap())
-                    })
-                    .ml(px(6.))
-                    .truncate(),
+                    caption(label)
+                        .id("power-folder")
+                        .tooltip(explorer_tooltip(path))
+                        .ml(px(6.))
+                        .truncate(),
                 ),
         )
+        .child(options)
         .child(
             div()
                 .flex()

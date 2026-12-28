@@ -20,8 +20,17 @@ use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
+
+fn folder_address(path: &Path, cx: &App) -> String {
+    let slash = cx
+        .global::<crate::settings::SettingsState>()
+        .value
+        .view
+        .address_slash;
+    super::address_bar::format_address_path(path.parent().unwrap(), slash)
+}
 
 fn eligible(path: &Path) -> bool {
     if portable_devices::is_portable_path(path) {
@@ -230,9 +239,16 @@ struct PowerRename {
     inputs: HashMap<&'static str, Entity<DialogTextInput>>,
     focus: FocusHandle,
     controls: HashMap<&'static str, FocusHandle>,
+    keyboard_focus: bool,
+    editor_focus: FocusHandle,
+    tab_stops: window::TabStops,
     body: ScrollHandle,
     sections: [bool; 7],
+    // Only a current preview may supply changes to submit(). While recalculating
+    // or correcting a rule, retain the previous display rows without its plan.
     preview: Option<Preview>,
+    previous_rows: Vec<batch::Row>,
+    transition: Option<(Instant, Vec<bool>)>,
     error: Option<String>,
     busy: bool,
     job: Option<Task<()>>,
@@ -286,10 +302,15 @@ impl PowerRename {
             inputs,
             focus: cx.focus_handle(),
             controls: HashMap::new(),
+            keyboard_focus: false,
+            editor_focus: cx.focus_handle(),
+            tab_stops: window::TabStops::default(),
             body: ScrollHandle::new(),
             // Keep all seven rule headings in view at the default size.
             sections: [false, true, false, false, false, false, false],
             preview: None,
+            previous_rows: Vec::new(),
+            transition: None,
             error: None,
             busy: false,
             job: None,
@@ -300,7 +321,9 @@ impl PowerRename {
     }
 
     fn update_preview(&mut self, cx: &mut Context<Self>) {
-        self.preview = None;
+        if let Some(previous) = self.preview.take() {
+            self.previous_rows = previous.rows;
+        }
         self.error = None;
         let items = self.items.clone();
         let checked = self.checked.clone();
@@ -327,13 +350,33 @@ impl PowerRename {
             drop(active);
             let _ = this.update(cx, |this, cx| {
                 match result {
-                    Ok(p) => this.preview = p,
+                    Ok(Some(preview)) => {
+                        let changed: Vec<_> = this
+                            .previous_rows
+                            .iter()
+                            .zip(&preview.rows)
+                            .map(|(old, new)| old.name != new.name)
+                            .collect();
+                        this.transition = changed
+                            .iter()
+                            .any(|&c| c)
+                            .then(|| (cx.background_executor().now(), changed));
+                        this.previous_rows = Vec::new();
+                        this.preview = Some(preview);
+                    }
+                    Ok(None) => return,
                     Err(e) => this.error = Some(e),
                 }
                 cx.notify();
             });
         }));
         cx.notify();
+    }
+
+    fn displayed_rows(&self) -> &[batch::Row] {
+        self.preview
+            .as_ref()
+            .map_or(&self.previous_rows, |p| &p.rows)
     }
 
     fn ready(&self) -> bool {
@@ -450,7 +493,7 @@ pub(super) fn test_provider_rename(paths: &[PathBuf; 2], names: [&str; 2]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::explorer::{RenameSelected, test_support::test_view_entity};
+    use crate::explorer::{RenameCommit, RenameSelected, test_support::test_view_entity};
     use gpui::{Modifiers, MouseButton, VisualTestContext};
 
     fn settle(cx: &mut VisualTestContext) {
@@ -469,10 +512,11 @@ mod tests {
         settle(cx);
     }
 
-    #[gpui::test]
-    fn multi_selection_f2_opens_preview_and_undo_restores_the_batch(cx: &mut gpui::TestAppContext) {
-        let (temp, owner, host) = test_view_entity(cx, &["old-a.txt", "old-b.txt"]);
-        host.update_entity(&owner, |view, cx| {
+    fn open_dialog(
+        owner: &Entity<ExplorerView>,
+        host: &mut VisualTestContext,
+    ) -> VisualTestContext {
+        host.update_entity(owner, |view, cx| {
             view.replace_selection_with_indices([0, 1].into());
             cx.notify();
         });
@@ -486,6 +530,138 @@ mod tests {
             .unwrap();
         let mut cx = VisualTestContext::from_window(dialog, host);
         settle(&mut cx);
+        cx
+    }
+
+    fn press(cx: &mut VisualTestContext, key: &str) {
+        cx.simulate_keystrokes(key);
+        cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse(key).unwrap(),
+        });
+    }
+
+    #[gpui::test]
+    #[cfg(target_os = "windows")]
+    fn folder_labels_match_the_explorer_separator_setting(cx: &mut gpui::TestAppContext) {
+        use crate::settings::{AddressSlash, ExplorerSettings, SettingsState};
+        let path = Path::new(r"C:/Users/test/Downloads\archives\a");
+        for (setting, expected) in [
+            (AddressSlash::Forward, "C:/Users/test/Downloads/archives"),
+            (AddressSlash::Back, r"C:\Users\test\Downloads\archives"),
+        ] {
+            let mut settings = ExplorerSettings::default();
+            settings.view.address_slash = setting;
+            cx.set_global(SettingsState::for_test(settings));
+            cx.update(|cx| assert_eq!(folder_address(path, cx), expected));
+        }
+    }
+
+    #[gpui::test]
+    fn tab_and_pointer_switch_focus_cues_and_keys_toggle_once(cx: &mut gpui::TestAppContext) {
+        let (_temp, owner, host) = test_view_entity(cx, &["a", "b"]);
+        let mut cx = open_dialog(&owner, host);
+        let dialog = cx.update(|w, _| w.root::<PowerRename>().unwrap().unwrap());
+        cx.read_entity(&dialog, |v, _| assert!(!v.keyboard_focus));
+        cx.simulate_keystrokes("shift-tab");
+        cx.update(|w, cx| {
+            let v = dialog.read(cx);
+            assert!(v.keyboard_focus && v.controls["Replace"].is_focused(w));
+        });
+        press(&mut cx, "enter");
+        assert!(cx.debug_bounds("power-rename-find").is_none());
+        press(&mut cx, "space");
+        assert!(cx.debug_bounds("power-rename-find").is_some());
+        click(&mut cx, "Regex");
+        cx.read_entity(&dialog, |v, _| assert!(!v.keyboard_focus));
+        cx.simulate_keystrokes("tab");
+        cx.read_entity(&dialog, |v, _| assert!(v.keyboard_focus));
+        click(&mut cx, "power-rename-pattern");
+        cx.simulate_input("a");
+        cx.read_entity(&dialog, |v, _| assert!(!v.keyboard_focus));
+    }
+
+    #[gpui::test]
+    fn pending_and_invalid_rules_preserve_names_but_cannot_submit(cx: &mut gpui::TestAppContext) {
+        let (temp, owner, host) = test_view_entity(cx, &["a.txt", "b.txt"]);
+        let mut cx = open_dialog(&owner, host);
+        let dialog = cx.update(|w, _| w.root::<PowerRename>().unwrap().unwrap());
+        cx.simulate_input("a");
+        cx.simulate_keystrokes("tab");
+        cx.simulate_input("first");
+        settle(&mut cx);
+        cx.read_entity(&dialog, |v, _| {
+            assert!(v.ready());
+            assert_eq!(v.displayed_rows()[0].name, "first.txt");
+            assert_eq!(v.transition.as_ref().unwrap().1, [true, false]);
+        });
+        cx.simulate_input("2");
+        cx.executor().advance_clock(Duration::from_millis(60));
+        cx.simulate_input("3");
+        cx.executor().advance_clock(Duration::from_millis(60));
+        cx.dispatch_action(RenameCommit);
+        cx.read_entity(&dialog, |v, _| {
+            assert_eq!(v.displayed_rows()[0].name, "first.txt");
+            assert!(!v.ready() && !v.busy);
+        });
+        settle(&mut cx);
+        cx.read_entity(&dialog, |v, _| {
+            assert_eq!(v.displayed_rows()[0].name, "first23.txt")
+        });
+        click(&mut cx, "Regex");
+        click(&mut cx, "power-rename-pattern");
+        cx.simulate_input("(");
+        settle(&mut cx);
+        cx.dispatch_action(RenameCommit);
+        cx.read_entity(&dialog, |v, _| {
+            assert!(v.error.is_some() && !v.ready() && !v.busy);
+            assert_eq!(v.displayed_rows()[0].name, "first23.txt");
+        });
+        assert!(cx.debug_bounds("power-apply").is_none());
+        cx.simulate_input("x)");
+        settle(&mut cx);
+        cx.read_entity(&dialog, |v, _| {
+            assert!(v.error.is_none() && v.ready());
+            assert!(v.transition.is_none());
+        });
+        assert!(temp.path().join("a.txt").is_file());
+    }
+
+    #[gpui::test]
+    fn tab_reveals_fields_inside_tall_sections(cx: &mut gpui::TestAppContext) {
+        let (_temp, owner, host) = test_view_entity(cx, &["a", "b"]);
+        let mut cx = open_dialog(&owner, host);
+        let dialog = cx.update(|w, _| w.root::<PowerRename>().unwrap().unwrap());
+        cx.simulate_resize(size(px(560.), px(445.)));
+        cx.update_entity(&dialog, |v, cx| {
+            v.sections[4] = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        for _ in 0..12 {
+            cx.simulate_keystrokes("tab");
+            if cx.update(|w, cx| {
+                dialog.read(cx).inputs["suffix"]
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(w)
+            }) {
+                break;
+            }
+        }
+        let field = cx.debug_bounds("power-rename-suffix").unwrap();
+        let body = cx.debug_bounds("power-rename-rules").unwrap();
+        assert!(
+            field.top() >= body.top() && field.bottom() <= body.bottom(),
+            "{field:?} {body:?}"
+        );
+        cx.simulate_input("end");
+        cx.read_entity(&dialog, |v, _| assert_eq!(v.form.text["suffix"], "end"));
+    }
+
+    #[gpui::test]
+    fn multi_selection_f2_opens_preview_and_undo_restores_the_batch(cx: &mut gpui::TestAppContext) {
+        let (temp, owner, host) = test_view_entity(cx, &["old-a.txt", "old-b.txt"]);
+        let mut cx = open_dialog(&owner, host);
         assert!(cx.debug_bounds("power-apply").is_none());
         cx.simulate_input("old-");
         cx.simulate_keystrokes("tab");
