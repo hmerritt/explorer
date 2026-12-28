@@ -1035,7 +1035,7 @@ pub(super) fn rename_siblings(parent: &Path) -> Result<Vec<String>, String> {
 pub(super) fn rename_info(
     path: &Path,
     expected: &str,
-) -> Result<(String, Option<SystemTime>, Option<SystemTime>), String> {
+) -> Result<(String, Option<SystemTime>, Option<SystemTime>, u64), String> {
     let current = node(path).ok_or("Portable item no longer available.")?;
     let (session, _turn) = device_request(&current, Priority::Interactive)?;
     let storage = block_on(
@@ -1064,6 +1064,7 @@ pub(super) fn rename_info(
         id,
         info.created.and_then(mtp_datetime_to_system_time),
         info.modified.and_then(mtp_datetime_to_system_time),
+        info.size,
     ))
 }
 

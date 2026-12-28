@@ -21,7 +21,22 @@ use super::{
     dialog_placement::DialogPlacement, explorer_fs::ExplorerFs, file_commands::FileOperationUndo,
     portable_devices, remote_dialog::DialogTextInput, remote_fs, view::ExplorerView,
 };
+use crate::settings::{PowerRenameLayout, SettingsState};
 use batch::Preview;
+
+fn layout(cx: &App) -> PowerRenameLayout {
+    cx.global::<SettingsState>()
+        .value
+        .view
+        .power_rename_layout
+        .unwrap_or(PowerRenameLayout {
+            width: 1010,
+            height: 690,
+            sidebar: window::SIDEBAR_WIDTH as u32,
+            before_per_mille: 500,
+        })
+}
+
 use chrono::{Local, NaiveDateTime};
 use gpui::{
     App, Context, Entity, FocusHandle, Focusable, ScrollHandle, Task, TitlebarOptions, WeakEntity,
@@ -83,8 +98,17 @@ impl ExplorerView {
             .collect();
         let owner = cx.weak_entity();
         let origin = self.path.clone();
+        let saved = layout(cx);
+        let mut dimensions = size(px(saved.width as f32), px(saved.height as f32));
+        let screen = parent.display(cx).map(|d| d.bounds());
+        if let Some(bounds) = screen {
+            dimensions.width = dimensions.width.min(bounds.size.width);
+            dimensions.height = dimensions.height.min(bounds.size.height - px(48.));
+        }
+        dimensions.width = dimensions.width.max(px(560.));
+        dimensions.height = dimensions.height.max(px(445.));
         let mut options = WindowOptions {
-            window_bounds: Some(WindowBounds::centered(size(px(1010.), px(690.)), cx)),
+            window_bounds: Some(WindowBounds::centered(dimensions, cx)),
             window_min_size: Some(size(px(560.), px(445.))),
             titlebar: Some(TitlebarOptions {
                 title: Some("Power Rename".into()),
@@ -94,6 +118,20 @@ impl ExplorerView {
             ..Default::default()
         };
         DialogPlacement::from_window(parent, cx).apply(&mut options);
+        if let (Some(screen), Some(WindowBounds::Windowed(b))) =
+            (screen, &mut options.window_bounds)
+        {
+            b.origin.x = b
+                .origin
+                .x
+                .min(screen.right() - b.size.width)
+                .max(screen.left());
+            b.origin.y = b
+                .origin
+                .y
+                .min(screen.bottom() - b.size.height - px(48.))
+                .max(screen.top());
+        }
         if let Err(e) = cx.open_window(options, move |_, cx| {
             cx.new(|cx| PowerRename::new(owner, origin, items, cx))
         }) {
@@ -448,17 +486,17 @@ struct PowerRename {
     checked: Vec<bool>,
     overrides: Arc<HashMap<usize, String>>,
     history: history::History,
-    extras: [bool; 8],
+    extras: [bool; 12],
     token_target: &'static str,
     table: Table,
     issue: Option<FieldIssue>,
     failure: Option<batch::Report>,
     show_report: bool,
     partial_failure: bool,
-    last_summary: String,
     last_change_count: usize,
     slow: bool,
-    reveal_field: bool,
+    // Request focus reveal after layout. An expanding group also reveals its first fields.
+    reveal_field: Option<bool>,
     now: NaiveDateTime,
     form: Form,
     inputs: HashMap<&'static str, Entity<DialogTextInput>>,
@@ -468,6 +506,7 @@ struct PowerRename {
     editor_focus: FocusHandle,
     tab_stops: window::TabStops,
     body: ScrollHandle,
+    scroll_drag: Option<(window::scroll::Pane, f32)>,
     sections: [bool; 8],
     // Only a current preview may supply changes to submit(). While recalculating
     // or correcting a rule, retain the previous display rows without its plan.
@@ -525,24 +564,37 @@ impl PowerRename {
         let multiple_folders = items
             .windows(2)
             .any(|pair| pair[0].entry.path.parent() != pair[1].entry.path.parent());
+        // Start pinning local identities immediately, independently of rule
+        // validity and the preview debounce. Provider requests remain lazy.
+        let items = Arc::new(items);
+        let selected = items.clone();
+        cx.background_executor()
+            .spawn(async move {
+                for source in selected.iter() {
+                    if Arc::strong_count(&selected) == 1 {
+                        break;
+                    }
+                    source.pin_local();
+                }
+            })
+            .detach();
         let mut view = Self {
             owner,
             origin,
             table: Table::new(items.len(), cx),
             overrides: Arc::default(),
             history: history::History::new(&form),
-            extras: [false; 8],
+            extras: [false; 12],
             token_target: "prefix",
             checked: vec![true; items.len()],
             issue: None,
             failure: None,
             show_report: false,
             partial_failure: false,
-            last_summary: String::new(),
             last_change_count: 0,
             slow: false,
-            reveal_field: false,
-            items: Arc::new(items),
+            reveal_field: None,
+            items,
             worker: Arc::default(),
             multiple_folders,
             now: Local::now().naive_local(),
@@ -554,6 +606,7 @@ impl PowerRename {
             editor_focus: cx.focus_handle(),
             tab_stops: window::TabStops::default(),
             body: ScrollHandle::new(),
+            scroll_drag: None,
             sections: [false, true, false, false, false, false, false, false],
             preview: None,
             previous_rows: Vec::new(),
@@ -568,11 +621,31 @@ impl PowerRename {
         view
     }
 
+    fn save_layout(&self, w: &Window, cx: &mut App) {
+        let mut saved = layout(cx);
+        if !w.is_maximized() && !w.is_fullscreen() {
+            let size = w.viewport_size();
+            saved.width = f32::from(size.width).round() as u32;
+            saved.height = f32::from(size.height).round() as u32;
+        }
+        saved.sidebar = self.table.sidebar.round() as u32;
+        saved.before_per_mille = (self.table.ratio * 1000.).round() as u32;
+        if saved != layout(cx) {
+            crate::settings::set_power_rename_layout(saved, cx);
+        }
+    }
+
+    fn close(&self, w: &mut Window, cx: &mut App) {
+        self.save_layout(w, cx);
+        w.remove_window();
+    }
+
     fn refresh_preview(&mut self, cx: &mut Context<Self>) {
         if self.operation.is_some() || self.partial_failure {
             return;
         }
         self.items = Arc::new(self.items.iter().map(Source::refreshed).collect());
+        self.now = Local::now().naive_local();
         self.update_preview(cx);
     }
 
@@ -670,7 +743,6 @@ impl PowerRename {
                         this.transition =
                             changed.then(|| (cx.background_executor().now(), previous));
                         this.last_change_count = preview.changes.len();
-                        this.last_summary = preview.summary(this.table.checked_count);
                         this.preview = Some(preview);
                         this.table.diffs.clear();
                         this.refilter();
@@ -679,6 +751,7 @@ impl PowerRename {
                     Err(e) => {
                         this.error = Some(e.message.clone());
                         this.issue = Some(e);
+                        this.refilter();
                     }
                 }
                 cx.notify();
@@ -812,7 +885,7 @@ impl PowerRename {
                     }
                     cx.notify();
                 } else {
-                    window.remove_window();
+                    this.close(window, cx);
                 }
             });
         })
@@ -865,10 +938,10 @@ pub(super) fn test_provider_rename(paths: &[PathBuf; 2], names: [&str; 2]) {
     rules.first = 0;
     let preview = Preview::build(&items, &[true, true], &rules, now);
     assert_eq!(preview.errors, 0, "{:?}", preview.rows[0].error);
-    let outcome = batch::apply(&preview.changes);
+    let mut outcome = batch::apply(&preview.changes);
     assert_eq!(outcome.failure, None);
     assert_eq!(outcome.undo.len(), 2);
-    assert_eq!(undo(&outcome.undo).unwrap(), *paths);
+    assert_eq!(undo(&mut outcome.undo).unwrap(), *paths);
 }
 
 #[cfg(test)]
@@ -897,9 +970,17 @@ mod tests {
         owner: &Entity<ExplorerView>,
         host: &mut VisualTestContext,
     ) -> VisualTestContext {
+        open_count(owner, host, 2)
+    }
+
+    fn open_count(
+        owner: &Entity<ExplorerView>,
+        host: &mut VisualTestContext,
+        count: usize,
+    ) -> VisualTestContext {
         host.update(|_, cx| cx.bind_keys(crate::app::platform_key_bindings()));
         host.update_entity(owner, |view, cx| {
-            view.replace_selection_with_indices([0, 1].into());
+            view.replace_selection_with_indices((0..count).collect());
             cx.notify();
         });
         host.run_until_parked();
@@ -1235,6 +1316,211 @@ mod tests {
     }
 
     #[gpui::test]
+    fn manual_history_restores_auto_inclusion_and_history_focus(cx: &mut gpui::TestAppContext) {
+        let (_tmp, owner, host) = test_view_entity(cx, &["a.txt", "b.txt"]);
+        let mut cx = open_dialog(&owner, host);
+        let dialog = cx.update(|w, _| w.root::<PowerRename>().unwrap().unwrap());
+        click(&mut cx, "power-row-0");
+        press(&mut cx, "f2");
+        cx.simulate_input("new.txt");
+        press(&mut cx, "enter");
+        settle(&mut cx);
+        cx.read_entity(&dialog, |v, _| {
+            assert_eq!(v.after(0), "new.txt");
+            assert_eq!(v.checked, [true, true]);
+        });
+        click(&mut cx, "power-row-1");
+        click(&mut cx, "undo-rule");
+        cx.update(|w, cx| {
+            let v = dialog.read(cx);
+            assert_eq!(v.checked, [false, false]);
+            assert!(v.overrides.is_empty());
+            assert!(v.controls["redo-rule"].is_focused(w));
+        });
+        press(&mut cx, "enter");
+        settle(&mut cx);
+        cx.update(|w, cx| {
+            let v = dialog.read(cx);
+            assert_eq!(v.checked, [true, false]);
+            assert!(v.controls["undo-rule"].is_focused(w));
+            assert_eq!(v.table.counts[table::Filter::Edited as usize], 1);
+        });
+        click(&mut cx, "summary-edited");
+        cx.read_entity(&dialog, |v, _| assert_eq!(v.table.visible, [0]));
+        click(&mut cx, "manual-name-0");
+        cx.read_entity(&dialog, |v, _| assert_eq!(v.table.editing, Some(0)));
+        click(&mut cx, "edit-reset");
+        cx.read_entity(&dialog, |v, _| {
+            assert!(v.overrides.is_empty());
+            assert_eq!(v.after(0), "a.txt");
+            assert!(v.checked[0]);
+        });
+    }
+
+    #[gpui::test]
+    fn shift_ranges_shrink_reverse_and_restore_mixed_states(cx: &mut gpui::TestAppContext) {
+        let (_tmp, owner, host) = test_view_entity(cx, &["a", "b", "c", "d", "e"]);
+        let mut cx = open_count(&owner, host, 5);
+        let dialog = cx.update(|w, _| w.root::<PowerRename>().unwrap().unwrap());
+        click(&mut cx, "power-row-3");
+        click(&mut cx, "power-row-1");
+        press(&mut cx, "shift-end");
+        settle(&mut cx);
+        cx.read_entity(&dialog, |v, _| {
+            assert_eq!(v.checked, [true, false, false, false, false])
+        });
+        press(&mut cx, "shift-up");
+        settle(&mut cx);
+        cx.read_entity(&dialog, |v, _| {
+            assert_eq!(v.checked, [true, false, false, false, true])
+        });
+        press(&mut cx, "shift-home");
+        settle(&mut cx);
+        cx.read_entity(&dialog, |v, _| {
+            assert_eq!(v.checked, [false, false, true, false, true])
+        });
+        press(&mut cx, "end");
+        press(&mut cx, "shift-home");
+        settle(&mut cx);
+        cx.read_entity(&dialog, |v, _| assert_eq!(v.checked, [true; 5]));
+    }
+
+    #[gpui::test]
+    fn natural_sort_filtered_order_and_manual_drop_preserve_hidden_slots(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (_tmp, owner, host) = test_view_entity(cx, &["a2.png", "a10.png", "b.txt", "c.png"]);
+        let mut cx = open_count(&owner, host, 4);
+        let dialog = cx.update(|w, _| w.root::<PowerRename>().unwrap().unwrap());
+        cx.update_entity(&dialog, |v, cx| {
+            v.form.number = Placement::Suffix;
+            v.form.sequence.order = Order::Name;
+            v.form.sequence.reverse = true;
+            v.update_preview(cx);
+        });
+        settle(&mut cx);
+        click(&mut cx, "Before");
+        press(&mut cx, "ctrl-f");
+        cx.simulate_input("*.png");
+        settle(&mut cx);
+        cx.update_entity(&dialog, |v, cx| {
+            assert_eq!(v.table.visible, [0, 1, 3]);
+            assert_eq!(v.table.counts[table::Filter::Changed as usize], 3);
+            assert_eq!(v.table.totals[table::Filter::Changed as usize], 4);
+            assert_eq!(v.preview.as_ref().unwrap().order, [3, 2, 1, 0]);
+            v.use_preview_order(cx);
+        });
+        settle(&mut cx);
+        cx.update_entity(&dialog, |v, cx| {
+            assert_eq!(*v.form.sequence.manual, [0, 2, 1, 3]);
+            v.drop_number(0, 3, cx);
+        });
+        settle(&mut cx);
+        cx.read_entity(&dialog, |v, _| {
+            assert_eq!(*v.form.sequence.manual, [1, 2, 3, 0])
+        });
+        click(&mut cx, "show-all");
+        cx.read_entity(&dialog, |v, _| assert_eq!(v.table.visible, [1, 2, 3, 0]));
+        let grip = cx.debug_bounds("number-grip-0").unwrap().center();
+        let first = cx.debug_bounds("power-row-1").unwrap();
+        let dest = gpui::point(grip.x, first.top() + px(5.));
+        cx.simulate_mouse_move(grip, None, Modifiers::default());
+        cx.simulate_mouse_down(grip, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(
+            grip - gpui::point(px(0.), px(10.)),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        cx.simulate_mouse_move(dest, MouseButton::Left, Modifiers::default());
+        cx.run_until_parked();
+        cx.simulate_mouse_up(dest, MouseButton::Left, Modifiers::default());
+        settle(&mut cx);
+        cx.read_entity(&dialog, |v, _| {
+            assert_eq!(v.table.visible, [0, 1, 2, 3]);
+            assert_eq!(v.checked, [true; 4]);
+        });
+        press(&mut cx, "alt-down");
+        settle(&mut cx);
+        cx.read_entity(&dialog, |v, _| assert_eq!(v.table.visible, [1, 0, 2, 3]));
+    }
+
+    #[gpui::test]
+    fn opening_pins_sources_before_the_first_rule_and_f5_keeps_the_original(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (tmp, owner, host) = test_view_entity(cx, &["a.txt", "b.txt"]);
+        let mut cx = open_dialog(&owner, host);
+        let dialog = cx.update(|w, _| w.root::<PowerRename>().unwrap().unwrap());
+        let a = tmp.path().join("a.txt");
+        std::fs::rename(&a, tmp.path().join("old.txt")).unwrap();
+        std::fs::write(&a, "file").unwrap();
+        cx.update_entity(&dialog, |v, cx| {
+            v.form.text.insert("prefix", "copy-".into());
+            v.sync_inputs(cx);
+        });
+        settle(&mut cx);
+        cx.read_entity(&dialog, |v, _| {
+            let p = v.preview.as_ref().unwrap();
+            if p.errors == 0 {
+                assert!(batch::apply(&p.changes).failure.is_some());
+            }
+        });
+        press(&mut cx, "f5");
+        settle(&mut cx);
+        cx.read_entity(&dialog, |v, _| {
+            assert!(!v.ready());
+            assert!(v.has_issue(0));
+        });
+        assert!(a.is_file() && tmp.path().join("b.txt").is_file());
+    }
+
+    #[gpui::test]
+    fn scrollbars_appear_for_overflow_and_layout_survives_close(cx: &mut gpui::TestAppContext) {
+        let names = (0..32).map(|i| format!("file{i}.txt")).collect::<Vec<_>>();
+        let (_tmp, owner, host) =
+            test_view_entity(cx, &names.iter().map(String::as_str).collect::<Vec<_>>());
+        let mut cx = open_count(&owner, host, names.len());
+        cx.simulate_resize(size(px(970.), px(550.)));
+        settle(&mut cx);
+        let dialog = cx.update(|w, _| w.root::<PowerRename>().unwrap().unwrap());
+        cx.update_entity(&dialog, |v, cx| {
+            v.sections.fill(true);
+            v.table.sidebar = 340.;
+            v.table.ratio = 0.4;
+            cx.notify();
+        });
+        settle(&mut cx);
+        assert!(cx.debug_bounds("rules-scrollbar").is_some());
+        assert!(cx.debug_bounds("preview-scrollbar").is_some());
+        let bar = cx.debug_bounds("rules-scrollbar").unwrap();
+        let start = gpui::point(bar.center().x, bar.top() + px(24.));
+        let end = bar.center();
+        cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(end, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
+        settle(&mut cx);
+        cx.read_entity(&dialog, |v, _| {
+            assert!(v.body.offset().y < px(-30.));
+            assert!(v.scroll_drag.is_none());
+        });
+        click(&mut cx, "preview-scrollbar");
+        cx.read_entity(&dialog, |v, _| {
+            assert!(v.table.scroll.0.borrow().base_handle.offset().y < px(0.))
+        });
+        click(&mut cx, "power-cancel");
+        let mut reopened = open_dialog(&owner, host);
+        reopened.update(|w, cx| {
+            let v = w.root::<PowerRename>().unwrap().unwrap();
+            let table = &v.read(cx).table;
+            assert_eq!(table.sidebar, 340.);
+            assert_eq!(table.ratio, 0.4);
+            assert_eq!(layout(cx).width, 970);
+            assert_eq!(layout(cx).height, 550);
+        });
+        assert!(reopened.debug_bounds("preview-scrollbar").is_none());
+    }
+
+    #[gpui::test]
     fn manual_edits_are_validated_and_numbering_suggestions_are_preview_only(
         cx: &mut gpui::TestAppContext,
     ) {
@@ -1469,6 +1755,7 @@ mod tests {
         assert!(cx.debug_bounds("number-example").unwrap().size.width > px(180.));
         click(&mut cx, "Before");
         click(&mut cx, "Before");
+        click(&mut cx, "Numbering order");
         click(&mut cx, "use-preview");
         cx.read_entity(&dialog, |v, _| {
             assert_eq!(v.table.visible, [1, 0]);

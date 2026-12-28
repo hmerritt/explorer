@@ -1054,6 +1054,14 @@ pub struct TabSettings {
     pub highlight_focused: bool,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct PowerRenameLayout {
+    pub width: u32,
+    pub height: u32,
+    pub sidebar: u32,
+    pub before_per_mille: u32,
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default)]
 pub struct ViewSettings {
@@ -1064,6 +1072,8 @@ pub struct ViewSettings {
     pub date_format: String,
     pub details_pane: bool,
     pub details_pane_width: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub power_rename_layout: Option<PowerRenameLayout>,
     #[serde(default = "default_file_columns")]
     pub file_columns: FileColumnSettings,
     #[cfg(target_os = "windows")]
@@ -1254,6 +1264,7 @@ impl Default for ViewSettings {
             show_folder_sizes: false,
             details_pane: false,
             details_pane_width: 360,
+            power_rename_layout: None,
             show_dotfiles: true,
             show_hidden: false,
             sort: default_file_sort(),
@@ -1538,6 +1549,12 @@ pub(crate) fn set_show_dotfiles(value: bool, cx: &mut App) {
 
 pub(crate) fn set_details_pane(visible: bool, cx: &mut App) {
     update_settings(cx, |settings| settings.view.details_pane = visible);
+}
+
+pub(crate) fn set_power_rename_layout(layout: PowerRenameLayout, cx: &mut App) {
+    update_settings(cx, |settings| {
+        settings.view.power_rename_layout = Some(layout)
+    });
 }
 
 pub(crate) fn set_details_pane_width(width: u32, cx: &mut App) {

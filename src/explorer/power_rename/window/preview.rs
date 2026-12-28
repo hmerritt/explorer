@@ -14,6 +14,7 @@ impl Render for DragName {
 
 const GUTTER: f32 = 7.;
 const PADDING: f32 = 16.;
+const GRIP: f32 = 20.;
 
 impl PowerRename {
     pub(super) fn sidebar(&self, w: &Window) -> f32 {
@@ -29,12 +30,21 @@ impl PowerRename {
         let side = self.sidebar(w);
         let left = if side > 0. { side + GUTTER } else { 0. };
         // Pane padding, border, row padding, checkbox, gap and column divider.
-        let available =
-            f32::from(w.viewport_size().width) - left - PADDING * 2. - 2. - 24. - 17. - 8. - GUTTER;
-        (left + PADDING + 1. + 12. + 17. + 8., available)
+        let grip = if self.manual() { GRIP } else { 0. };
+        let available = f32::from(w.viewport_size().width)
+            - grip
+            - left
+            - PADDING * 2.
+            - 2.
+            - 24.
+            - 17.
+            - 8.
+            - GUTTER;
+        (left + PADDING + 1. + 12. + 17. + 8. + grip, available)
     }
 
     pub(super) fn resize(&mut self, e: &MouseMoveEvent, w: &mut Window, cx: &mut Context<Self>) {
+        self.scroll_drag(e, cx);
         let Some(divider) = self.table.drag else {
             return;
         };
@@ -198,17 +208,6 @@ impl PowerRename {
             })
             .hover(move |s| s.bg(rgb(if has_error { 0xffe5e3 } else { 0xe5f1fb })))
             .tooltip(explorer_tooltip(tip))
-            .when(manual, |d| {
-                let label = before.clone();
-                d.on_drag(ManualRow(i), move |_, _, _, cx| {
-                    cx.new(|_| DragName(label.clone()))
-                })
-                .drag_over::<ManualRow>(|s, _, _, _| s.bg(rgb(0xd6ebfc)).border_color(rgb(ACCENT)))
-                .on_drop(cx.listener(move |this, source: &ManualRow, _, cx| {
-                    this.reorder(source.0, i, cx);
-                    cx.stop_propagation();
-                }))
-            })
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, e: &MouseDownEvent, w, cx| {
@@ -225,6 +224,36 @@ impl PowerRename {
             .child(
                 line()
                     .gap(px(0.))
+                    .when(manual, |d| {
+                        let label = before.clone();
+                        d.child(
+                            column()
+                                .justify_center()
+                                .gap(px(2.))
+                                .children((0..3).map(|_| {
+                                    let dot = || div().size(px(2.)).rounded_full().bg(rgb(MUTED));
+                                    line().gap(px(2.)).child(dot()).child(dot())
+                                }))
+                                .id(("number-grip", i))
+                                .debug_selector(move || format!("number-grip-{i}"))
+                                .w(px(GRIP))
+                                .h(px(22.))
+                                .flex()
+                                .items_center()
+                                .text_color(rgb(MUTED))
+                                .cursor(CursorStyle::OpenHand)
+                                .tooltip(explorer_tooltip("Drag to reorder · Alt + Up / Down"))
+                                .on_click(cx.listener(move |this, _: &ClickEvent, w, cx| {
+                                    this.table.cursor = i;
+                                    this.table.reset_range();
+                                    this.table.focus.focus(w);
+                                    cx.stop_propagation();
+                                }))
+                                .on_drag(ManualRow(i), move |_, _, _, cx| {
+                                    cx.new(|_| DragName(label.clone()))
+                                }),
+                        )
+                    })
                     .child(check(checked).mr(px(8.)))
                     .child(
                         div()
@@ -255,20 +284,36 @@ impl PowerRename {
                             .when(!after.is_empty(), |d| d.child(proposed)),
                     )
                     .when(edited, |d| {
-                        d.child(glyph("\u{E70F}").ml(px(6.)).text_color(rgb(MUTED)))
+                        d.child(
+                            glyph("\u{E70F}")
+                                .id(("manual-name", i))
+                                .debug_selector(move || format!("manual-name-{i}"))
+                                .ml(px(3.))
+                                .w(px(18.))
+                                .text_color(rgb(ACCENT))
+                                .rounded(px(3.))
+                                .hover(|s| s.bg(rgb(0xcce4fa)))
+                                .tooltip(explorer_tooltip(
+                                    "Manual name · Click to edit · Right-click the row to reset",
+                                ))
+                                .on_click(cx.listener(move |this, _: &ClickEvent, w, cx| {
+                                    this.command(Command::Edit(i), w, cx);
+                                    cx.stop_propagation();
+                                })),
+                        )
                     }),
             )
             .when(self.multiple_folders, |d| {
                 d.child(
                     caption(middle_ellipsized_text(&path, available, &font, 12., w))
-                        .pl(px(25.))
+                        .pl(px(25. + if manual { GRIP } else { 0. }))
                         .truncate(),
                 )
             })
             .when_some(error, |d, e| {
                 d.child(
                     caption(e.clone())
-                        .pl(px(25.))
+                        .pl(px(25. + if manual { GRIP } else { 0. }))
                         .text_color(rgb(ERROR))
                         .truncate(),
                 )
@@ -303,7 +348,58 @@ impl PowerRename {
         ))
     }
 
-    pub(super) fn preview_list(&mut self, w: &Window, cx: &mut Context<Self>) -> Div {
+    fn insertion(&self, w: &Window) -> Option<(usize, f32, f32)> {
+        let handle = &self.table.scroll.0.borrow().base_handle;
+        let bounds = handle.bounds();
+        let mouse = w.mouse_position();
+        if !bounds.contains(&mouse) {
+            return None;
+        }
+        let y = f32::from(mouse.y - bounds.top());
+        let height = f32::from(bounds.size.height);
+        let offset = f32::from(handle.offset().y);
+        let row = self.table.row_height(self.multiple_folders);
+        let slot = (((y - offset) / row).round() as usize).min(self.table.visible.len());
+        let line = (offset + row * slot as f32).clamp(0., (height - 2.).max(0.));
+        let step = ((y - height + 28.).max(0.) - (28. - y).max(0.)) * 0.35;
+        Some((slot, line, step))
+    }
+
+    fn reorder_overlay(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Option<Div> {
+        if !self.table.dragging_row {
+            return None;
+        }
+        if !self.manual() || !cx.has_active_drag() {
+            self.table.dragging_row = false;
+            return None;
+        }
+        let (_, y, delta) = self.insertion(w)?;
+        if delta != 0. {
+            cx.on_next_frame(w, move |this, _, cx| {
+                if this.table.dragging_row && cx.has_active_drag() {
+                    let handle = &this.table.scroll.0.borrow().base_handle;
+                    let mut offset = handle.offset();
+                    offset.y = (offset.y - px(delta)).clamp(-handle.max_offset().height, px(0.));
+                    if offset != handle.offset() {
+                        handle.set_offset(offset);
+                        cx.notify();
+                    }
+                }
+            });
+        }
+        Some(
+            div()
+                .absolute()
+                .left(px(4.))
+                .right(px(12.))
+                .top(px(y))
+                .h(px(2.))
+                .bg(rgb(ACCENT)),
+        )
+    }
+
+    pub(super) fn preview_list(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Div {
+        let insertion = self.reorder_overlay(w, cx);
         let count = self.table.checked_count;
         let visible = self.table.visible.len();
         let selected = self.table.visible_checked;
@@ -314,9 +410,9 @@ impl PowerRename {
             })
             .child(checkbox((all || selected == 0).then_some(all)))
             .tooltip(explorer_tooltip(if all {
-                "Clear visible items"
+                "Exclude all shown"
             } else {
-                "Select visible items"
+                "Include all shown"
             }));
         let filter = self.table.filter;
         let differences = self.table.differences;
@@ -326,7 +422,11 @@ impl PowerRename {
             .h(px(28.))
             .flex_none()
             .child(heading("Preview"))
-            .child(caption(format!("{count} selected")).truncate().flex_1())
+            .child(
+                caption(format!("{visible} shown · {count} included"))
+                    .truncate()
+                    .flex_1(),
+            )
             .child(
                 self.control("differences", differences, cx, |this, _, _| {
                     this.table.differences = !this.table.differences
@@ -358,7 +458,12 @@ impl PowerRename {
                     |this, w, cx| {
                         let entries = Filter::ALL
                             .into_iter()
-                            .map(|f| (f.label().to_string(), Command::Filter(f)))
+                            .map(|f| {
+                                (
+                                    format!("{}  ({})", f.label(), this.table.counts[f as usize]),
+                                    Command::Filter(f),
+                                )
+                            })
                             .collect();
                         let pos = if this.keyboard_focus {
                             let bounds = this.table.scroll.0.borrow().base_handle.bounds();
@@ -425,7 +530,7 @@ impl PowerRename {
                 .bg(rgb(WHITE))
                 .border_color(rgb(BORDER))
                 .child(glyph("\u{E712}"))
-                .tooltip(explorer_tooltip("Selection and preview options")),
+                .tooltip(explorer_tooltip("Inclusion and preview options")),
             );
         let header = line()
             .gap(px(0.))
@@ -433,6 +538,7 @@ impl PowerRename {
             .pr(px(12.))
             .h(px(36.))
             .flex_none()
+            .when(self.manual(), |d| d.child(div().w(px(GRIP)).flex_none()))
             .child(toggle.mr(px(7.)))
             .child(
                 self.sort_header(Sort::Before, "Before", cx)
@@ -478,8 +584,29 @@ impl PowerRename {
                         column()
                             .flex_1()
                             .min_h(px(0.))
+                            .relative()
                             .track_focus(&self.table.focus)
-                            .when(visible > 0, |d| d.child(list))
+                            .when(self.manual(), |d| {
+                                d.on_drag_move::<ManualRow>(cx.listener(|this, _, _, cx| {
+                                    this.table.dragging_row = true;
+                                    cx.notify();
+                                }))
+                                .on_drop(cx.listener(
+                                    |this, source: &ManualRow, w, cx| {
+                                        this.table.dragging_row = false;
+                                        if let Some((slot, _, _)) = this.insertion(w) {
+                                            this.drop_number(source.0, slot, cx);
+                                            this.table.focus.focus(w);
+                                        }
+                                        cx.stop_propagation();
+                                        cx.notify();
+                                    },
+                                ))
+                            })
+                            .when(visible > 0, |d| {
+                                d.child(self.scroll_pane(Pane::Preview, list, cx))
+                            })
+                            .children(insertion)
                             .when(visible == 0, |d| {
                                 d.items_center()
                                     .justify_center()
@@ -492,11 +619,11 @@ impl PowerRename {
     fn action_menu(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         use Command::*;
         let mut entries = vec![
-            ("Select all visible".into(), Select(true)),
-            ("Clear visible selection".into(), Select(false)),
-            ("Invert visible selection".into(), Invert),
-            ("Keep changed items selected".into(), Changed),
-            ("Exclude visible issues".into(), ExcludeIssues),
+            ("Include all shown".into(), Select(true)),
+            ("Exclude all shown".into(), Select(false)),
+            ("Invert shown items".into(), Invert),
+            ("Include only shown changes".into(), Changed),
+            ("Exclude shown issues".into(), ExcludeIssues),
         ];
         if let Some(p) = &self.preview
             && !p.suggestions.is_empty()
@@ -507,7 +634,19 @@ impl PowerRename {
             ));
         }
         if !self.overrides.is_empty() {
-            entries.push(("Reset all manual edits".into(), ClearEdits));
+            let shown = self
+                .table
+                .visible
+                .iter()
+                .filter(|i| self.overrides.contains_key(i))
+                .count();
+            if shown > 0 && shown < self.overrides.len() {
+                entries.push((format!("Reset shown edits ({shown})"), ClearShown));
+            }
+            entries.push((
+                format!("Reset all edits ({})", self.overrides.len()),
+                ClearEdits,
+            ));
         }
         if self.multiple_folders {
             entries.push((
@@ -529,6 +668,7 @@ impl PowerRename {
             .into(),
             Motion,
         ));
+        entries.push(("Reset dividers".into(), ResetDividers));
         if !self.partial_failure {
             entries.push(("Refresh preview    F5".into(), Refresh));
         }
@@ -560,6 +700,21 @@ impl PowerRename {
                 .bg(rgb(ACCENT))
                 .text_color(rgb(WHITE))
                 .child("Use name");
+            let mut buttons = line().justify_end();
+            if self.overrides.contains_key(&i) {
+                buttons = buttons
+                    .child(
+                        self.control("edit-reset", false, cx, move |this, w, cx| {
+                            this.table.editing = None;
+                            this.command(Command::Reset(i), w, cx);
+                        })
+                        .px(px(8.))
+                        .h(px(32.))
+                        .text_color(rgb(ACCENT))
+                        .child("Reset to rules"),
+                    )
+                    .child(div().flex_1());
+            }
             let entry = &self.items[i].entry;
             let hint = if let Some(suffix) =
                 super::super::super::rename::hidden_rename_suffix(entry, true)
@@ -599,7 +754,7 @@ impl PowerRename {
                                     .child(self.table.edit.clone()),
                             )
                             .child(caption(hint))
-                            .child(line().justify_end().child(cancel).child(save)),
+                            .child(buttons.child(cancel).child(save)),
                     ),
             );
         }
@@ -724,6 +879,7 @@ impl PowerRename {
             self.select_row(dest, true, cx);
         } else {
             t.cursor = dest;
+            t.baseline = None;
             t.anchor = Some(dest);
         }
         self.table.reveal();

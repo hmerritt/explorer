@@ -1587,7 +1587,7 @@ impl ExplorerView {
             _ => {}
         }
         // Transfer ownership, including the backups, until the worker finishes.
-        let undo = self.file_operation_undo_stack.pop().unwrap();
+        let mut undo = self.file_operation_undo_stack.pop().unwrap();
         let verify = self.copy_verify.unwrap_or(true);
         let origin = self.path.clone();
         self.undo_pending = true;
@@ -1609,7 +1609,7 @@ impl ExplorerView {
         self.enqueue_transfer("Undoing", &paths, None, cx, move |job, _, cx| {
             cx.spawn(async move |this, cx| {
                 let work = cx.background_executor().spawn(async move {
-                    let result = execute_undo(&undo, verify);
+                    let result = execute_undo(&mut undo, verify);
                     (result, undo)
                 });
                 let (result, undo) = job.with_progress(cx, work).await;
@@ -1661,9 +1661,9 @@ impl ExplorerView {
     #[cfg(test)]
     fn apply_file_operation_undo(
         &mut self,
-        undo: FileOperationUndo,
+        mut undo: FileOperationUndo,
     ) -> Result<UndoSelection, String> {
-        let selection = execute_undo(&undo, self.copy_verify.unwrap_or(true))?;
+        let selection = execute_undo(&mut undo, self.copy_verify.unwrap_or(true))?;
         if let UndoSelection::Paths(paths) = &selection {
             self.remove_cut_paths(paths);
         }
@@ -1671,7 +1671,7 @@ impl ExplorerView {
     }
 }
 
-fn execute_undo(undo: &FileOperationUndo, verify: bool) -> Result<UndoSelection, String> {
+fn execute_undo(undo: &mut FileOperationUndo, verify: bool) -> Result<UndoSelection, String> {
     match undo {
         FileOperationUndo::Rename(changes) => {
             super::power_rename::undo(changes).map(UndoSelection::Paths)

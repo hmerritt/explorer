@@ -1,5 +1,25 @@
 use super::*;
 
+pub(super) const CASES: &[(&str, &str, Case)] = &[
+    ("same", "Original", Case::Same),
+    ("lower", "lowercase", Case::Lower),
+    ("upper", "UPPERCASE", Case::Upper),
+    ("title", "Title Case", Case::Title),
+    ("sentence", "Sentence case", Case::Sentence),
+    ("snake", "snake_case", Case::Snake),
+    ("camel", "camelCase", Case::Camel),
+    ("pascal", "PascalCase", Case::Pascal),
+    ("kebab", "kebab-case", Case::Kebab),
+    ("constant", "CONSTANT_CASE", Case::Constant),
+    ("dot", "dot.case", Case::Dot),
+    ("invert", "iNVERT", Case::Invert),
+];
+
+pub(super) const DELIMITERS: usize = 8;
+const WHITESPACE: usize = 9;
+pub(super) const RESTART: usize = 10;
+const NUMBER_OPTIONS: usize = 11;
+
 pub(in crate::explorer::power_rename) fn pattern_runs(
     text: &str,
     base: gpui::TextRun,
@@ -51,6 +71,10 @@ fn example(id: &'static str, text: String) -> Stateful<Div> {
 impl PowerRename {
     pub(super) fn history_button(&mut self, redo: bool, cx: &mut Context<Self>) -> AnyElement {
         let icon = glyph(if redo { "\u{E7A6}" } else { "\u{E7A7}" });
+        let id = if redo { "redo-rule" } else { "undo-rule" };
+        self.controls
+            .entry(id)
+            .or_insert_with(|| cx.focus_handle().tab_stop(true));
         if !self.history.can_restore(redo) {
             return line()
                 .size(px(30.))
@@ -59,15 +83,10 @@ impl PowerRename {
                 .child(icon)
                 .into_any_element();
         }
-        self.control(
-            if redo { "redo-rule" } else { "undo-rule" },
-            false,
-            cx,
-            move |this, w, cx| {
-                this.controls["fold-rules"].focus(w);
-                this.restore(redo, cx)
-            },
-        )
+        self.control(id, false, cx, move |this, w, cx| {
+            this.controls[id].focus(w);
+            this.restore(redo, w, cx)
+        })
         .size(px(30.))
         .justify_center()
         .child(icon)
@@ -100,13 +119,17 @@ impl PowerRename {
 
     fn more(&mut self, i: usize, label: &'static str, cx: &mut Context<Self>) -> Stateful<Div> {
         let open = self.extras[i];
-        self.control(label, false, cx, move |this, _, _| this.extras[i] = !open)
-            .h(px(26.))
-            .gap(px(6.))
-            .px(px(3.))
-            .text_color(rgb(ACCENT))
-            .child(glyph(if open { "\u{E70D}" } else { "\u{E76C}" }).text_size(px(10.)))
-            .child(label)
+        self.control(label, false, cx, move |this, w, _| {
+            this.extras[i] = !open;
+            this.controls[label].focus(w);
+            this.reveal_field = Some(!open);
+        })
+        .h(px(26.))
+        .gap(px(6.))
+        .px(px(3.))
+        .text_color(rgb(ACCENT))
+        .child(glyph(if open { "\u{E70D}" } else { "\u{E76C}" }).text_size(px(10.)))
+        .child(label)
     }
 
     pub(super) fn rule_fields(
@@ -119,24 +142,7 @@ impl PowerRename {
         match i {
             0 | 1 => self.replace_fields(i, panel, w, cx),
             2 => {
-                let mut panel = panel.child(self.choices(
-                    &[
-                        ("same", "Original", Case::Same),
-                        ("lower", "lowercase", Case::Lower),
-                        ("upper", "UPPERCASE", Case::Upper),
-                        ("title", "Title Case", Case::Title),
-                        ("sentence", "Sentence case", Case::Sentence),
-                        ("snake", "snake_case", Case::Snake),
-                        ("camel", "camelCase", Case::Camel),
-                        ("pascal", "PascalCase", Case::Pascal),
-                        ("kebab", "kebab-case", Case::Kebab),
-                        ("constant", "CONSTANT_CASE", Case::Constant),
-                        ("dot", "dot.case", Case::Dot),
-                        ("invert", "iNVERT", Case::Invert),
-                    ],
-                    |f| &mut f.case,
-                    cx,
-                ));
+                let mut panel = panel.child(self.choices(CASES, |f| &mut f.case, cx));
                 if matches!(self.form.case, Case::Title | Case::Sentence) {
                     panel = panel.child(self.flag(
                         "acronyms",
@@ -363,17 +369,13 @@ impl PowerRename {
                 |f| &mut f.removal.reverse,
                 cx,
             ))
-            .child(self.more(3, "More removal options", cx));
-        if !self.extras[3] {
-            return panel;
-        }
-        panel = panel
-            .child(
+            .child(self.more(3, "Character types", cx));
+        if self.extras[3] {
+            panel = panel.child(
                 column()
                     .gap(px(3.))
                     .child(self.flag("rm-digits", "Digits", |f| &mut f.removal.digits, cx))
                     .child(self.flag("rm-letters", "Letters", |f| &mut f.removal.letters, cx))
-                    .child(self.flag("rm-spaces", "Whitespace", |f| &mut f.removal.spaces, cx))
                     .child(self.flag(
                         "rm-punctuation",
                         "Punctuation",
@@ -386,7 +388,15 @@ impl PowerRename {
                         "Repeated characters",
                         |f| &mut f.removal.repeated,
                         cx,
-                    ))
+                    )),
+            );
+        }
+        panel = panel.child(self.more(WHITESPACE, "Whitespace", cx));
+        if self.extras[WHITESPACE] {
+            panel = panel.child(
+                column()
+                    .gap(px(3.))
+                    .child(self.flag("rm-spaces", "All whitespace", |f| &mut f.removal.spaces, cx))
                     .child(self.flag(
                         "rm-start",
                         "Leading whitespace",
@@ -399,18 +409,22 @@ impl PowerRename {
                         |f| &mut f.removal.trim_end,
                         cx,
                     )),
-            )
-            .child(caption("Remove text around a delimiter"))
-            .child(self.choices(
-                &[
-                    ("cut-none", "Off", Cut::Off),
-                    ("cut-before", "Before", Cut::Before),
-                    ("cut-after", "After", Cut::After),
-                    ("cut-between", "Between", Cut::Between),
-                ],
-                |f| &mut f.removal.cut,
-                cx,
-            ));
+            );
+        }
+        panel = panel.child(self.more(DELIMITERS, "Delimiters", cx));
+        if !self.extras[DELIMITERS] {
+            return panel;
+        }
+        panel = panel.child(self.choices(
+            &[
+                ("cut-none", "Off", Cut::Off),
+                ("cut-before", "Before", Cut::Before),
+                ("cut-after", "After", Cut::After),
+                ("cut-between", "Between", Cut::Between),
+            ],
+            |f| &mut f.removal.cut,
+            cx,
+        ));
         if self.form.removal.cut != Cut::Off {
             panel = panel
                 .child(
@@ -680,48 +694,69 @@ impl PowerRename {
             .child(
                 line()
                     .when(pad, |d| d.child(self.field("pad", "Minimum digits", w, cx)))
-                    .when(self.form.number == Placement::Insert, |d| {
-                        d.child(self.field("num_at", "At position", w, cx))
-                    })
                     .child(self.field("num_sep", "Separator", w, cx)),
             )
-            .child(caption("Numbering order"))
-            .child(self.choices(
-                &[
-                    ("order-original", "Explorer", Order::Explorer),
-                    ("order-name", "Name", Order::Name),
-                    ("order-created", "Created", Order::Created),
-                    ("order-modified", "Modified", Order::Modified),
-                    ("order-taken", "Taken", Order::Taken),
-                    ("order-size", "Size", Order::Size),
-                    ("order-manual", "Manual", Order::Manual),
-                ],
-                |f| &mut f.sequence.order,
-                cx,
-            ))
-            .child(self.flag(
-                "reverse-order",
-                "Reverse order",
-                |f| &mut f.sequence.reverse,
-                cx,
-            ))
-            .child(
-                self.control("use-preview", false, cx, |this, _, cx| {
-                    this.use_preview_order(cx)
-                })
-                .h(px(28.))
-                .px(px(6.))
-                .border_color(rgb(BORDER))
-                .child("Use current preview order"),
-            );
-        if self.form.sequence.order == Order::Manual {
-            panel = panel.child(caption(
-                "Drag preview rows or use Alt + Up / Down to reorder.",
-            ));
+            .when(self.form.number == Placement::Insert, |d| {
+                d.child(self.field("num_at", "At position", w, cx))
+            })
+            .child(self.more(6, "Numbering order", cx));
+        if self.extras[6] {
+            panel = panel
+                .child(self.choices(
+                    &[
+                        ("order-original", "Explorer", Order::Explorer),
+                        ("order-name", "Name", Order::Name),
+                        ("order-created", "Created", Order::Created),
+                        ("order-modified", "Modified", Order::Modified),
+                        ("order-taken", "Taken", Order::Taken),
+                        ("order-size", "Size", Order::Size),
+                        ("order-manual", "Manual", Order::Manual),
+                    ],
+                    |f| &mut f.sequence.order,
+                    cx,
+                ))
+                .child(self.flag(
+                    "reverse-order",
+                    "Reverse order",
+                    |f| &mut f.sequence.reverse,
+                    cx,
+                ));
+            if self.preview.is_some() || self.manual() {
+                panel = panel.child(
+                    self.control("use-preview", false, cx, |this, _, cx| {
+                        this.use_preview_order(cx)
+                    })
+                    .h(px(28.))
+                    .px(px(6.))
+                    .border_color(rgb(BORDER))
+                    .child("Use current preview order"),
+                );
+            } else {
+                panel = panel.child(caption("Use current preview order").h(px(28.)).px(px(6.)));
+            }
+            if self.form.sequence.order == Order::Manual {
+                panel = panel
+                    .child(caption("Drag the grips or use Alt + Up / Down to reorder."))
+                    .child(
+                        self.control("restore-order", false, cx, |this, w, cx| {
+                            this.form.sequence.order = Order::Explorer;
+                            this.form.sequence.reverse = false;
+                            this.form.sequence.manual = Arc::default();
+                            this.table.sort = None;
+                            this.table.grouped = false;
+                            this.controls["Numbering order"].focus(w);
+                            this.update_preview(cx);
+                        })
+                        .h(px(28.))
+                        .px(px(6.))
+                        .text_color(rgb(ACCENT))
+                        .child("Restore Explorer order"),
+                    );
+            }
         }
-        panel = panel
-            .child(caption("Restart numbering"))
-            .child(self.choices(
+        panel = panel.child(self.more(RESTART, "Restart numbering", cx));
+        if self.extras[RESTART] {
+            panel = panel.child(self.choices(
                 &[
                     ("restart-none", "Never", Restart::Continuous),
                     ("restart-folder", "Per folder", Restart::Folder),
@@ -732,8 +767,13 @@ impl PowerRename {
                 |f| &mut f.sequence.restart,
                 cx,
             ));
-        if self.form.sequence.restart == Restart::Character {
-            panel = panel.child(self.field("break", "Character position", w, cx));
+            if self.form.sequence.restart == Restart::Character {
+                panel = panel.child(self.field("break", "Character position", w, cx));
+            }
+        }
+        panel = panel.child(self.more(NUMBER_OPTIONS, "Numbering options", cx));
+        if !self.extras[NUMBER_OPTIONS] {
+            return panel;
         }
         panel
             .child(self.flag(

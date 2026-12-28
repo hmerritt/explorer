@@ -168,20 +168,21 @@ impl Cleanup {
         name
     }
 
-    pub fn count(&self) -> usize {
-        [
-            self.trim,
-            self.collapse,
-            self.underscores,
-            self.hyphens,
-            self.separators,
-            self.brackets,
-            self.zeroes,
-            self.normalize,
+    pub fn summary(&self) -> Option<String> {
+        let labels = [
+            (self.trim, "Trim"),
+            (self.collapse, "Collapse spaces"),
+            (self.underscores, "_ → space"),
+            (self.hyphens, "- → space"),
+            (self.separators, "Separators"),
+            (self.brackets, "Bracketed text"),
+            (self.zeroes, "Leading zeroes"),
+            (self.normalize, "Unicode NFC"),
         ]
         .into_iter()
-        .filter(|b| *b)
-        .count()
+        .filter_map(|(on, label)| on.then_some(label))
+        .collect::<Vec<_>>();
+        (!labels.is_empty()).then(|| labels.join(", "))
     }
 }
 

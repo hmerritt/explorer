@@ -8,10 +8,16 @@ struct Edit {
     overrides: Arc<HashMap<usize, String>>,
 }
 
+struct Step {
+    edit: Edit,
+    // Only inclusion caused by saving a manual name belongs to rule undo.
+    inclusion: Option<(usize, bool)>,
+}
+
 pub(super) struct History {
     current: Edit,
-    undo: Vec<Edit>,
-    redo: Vec<Edit>,
+    undo: Vec<Step>,
+    redo: Vec<Step>,
     typing: Option<(&'static str, Instant)>,
 }
 
@@ -43,7 +49,19 @@ impl History {
         field: Option<&'static str>,
         now: Instant,
     ) {
-        if self.current.form == *form && self.current.overrides == *overrides {
+        self.record_edit(form, overrides, field, now, None);
+    }
+
+    pub fn record_edit(
+        &mut self,
+        form: &Form,
+        overrides: &Arc<HashMap<usize, String>>,
+        field: Option<&'static str>,
+        now: Instant,
+        included: Option<usize>,
+    ) {
+        if included.is_none() && self.current.form == *form && self.current.overrides == *overrides
+        {
             return;
         }
         let coalesce = self.typing.is_some_and(|(id, when)| {
@@ -61,26 +79,50 @@ impl History {
             if self.undo.len() == 64 {
                 self.undo.remove(0);
             }
-            self.undo.push(previous);
+            self.undo.push(Step {
+                edit: previous,
+                inclusion: included.map(|i| (i, false)),
+            });
         }
         self.redo.clear();
     }
 }
 
 impl PowerRename {
-    pub fn restore(&mut self, redo: bool, cx: &mut Context<Self>) {
+    pub fn restore(&mut self, redo: bool, w: &mut Window, cx: &mut Context<Self>) {
         let history = &mut self.history;
         let (from, to) = if redo {
             (&mut history.redo, &mut history.undo)
         } else {
             (&mut history.undo, &mut history.redo)
         };
-        if let Some(next) = from.pop() {
+        if let Some(Step {
+            edit: next,
+            inclusion,
+        }) = from.pop()
+        {
             history.typing = None;
             self.form = next.form.clone();
             self.overrides = next.overrides.clone();
-            to.push(std::mem::replace(&mut history.current, next));
+            let inclusion =
+                inclusion.map(|(i, value)| (i, std::mem::replace(&mut self.checked[i], value)));
+            to.push(Step {
+                edit: std::mem::replace(&mut history.current, next),
+                inclusion,
+            });
+            self.table.reset_range();
             self.sync_inputs(cx);
+            for (is_redo, id, other) in [
+                (false, "undo-rule", "redo-rule"),
+                (true, "redo-rule", "undo-rule"),
+            ] {
+                if self.controls.get(id).is_some_and(|f| f.is_focused(w))
+                    && !self.history.can_restore(is_redo)
+                {
+                    self.controls[other].focus(w);
+                    break;
+                }
+            }
         }
     }
 }

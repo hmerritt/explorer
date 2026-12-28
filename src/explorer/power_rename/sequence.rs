@@ -53,13 +53,10 @@ impl Sequence {
     pub fn indices(
         &self,
         items: &[Source],
-        checked: &[bool],
         now: NaiveDateTime,
         cancelled: &impl Fn() -> bool,
     ) -> Option<Vec<usize>> {
-        let mut indices: Vec<_> = (0..items.len())
-            .filter(|&i| checked[i] || self.gaps)
-            .collect();
+        let mut indices: Vec<_> = (0..items.len()).collect();
         match self.order {
             Order::Explorer => {}
             Order::Manual => {
@@ -71,7 +68,16 @@ impl Sequence {
             }
             Order::Name => indices
                 .sort_by(|&a, &b| compare_file_names(&items[a].entry.name, &items[b].entry.name)),
-            Order::Size => indices.sort_by_key(|&i| items[i].entry.size),
+            Order::Size => {
+                let mut sizes = Vec::with_capacity(items.len());
+                for item in items {
+                    if cancelled() {
+                        return None;
+                    }
+                    sizes.push(item.size());
+                }
+                indices.sort_by_key(|&i| sizes[i]);
+            }
             order => {
                 let source = match order {
                     Order::Taken => DateSource::Taken,
@@ -98,6 +104,7 @@ impl Sequence {
 impl Style {
     pub fn format(self, value: i64, width: usize) -> Result<String, String> {
         match self {
+            Self::Digits if value < 0 => Ok(format!("-{:0width$}", value.unsigned_abs())),
             Self::Digits => Ok(format!("{value:0width$}")),
             Self::Letters | Self::LowerLetters => {
                 if value < 1 {
@@ -157,17 +164,17 @@ enum Group {
 pub(super) struct Counter {
     previous: Option<String>,
     values: HashMap<Group, i64>,
-    pub count: usize,
+    pub width: usize,
 }
 
 impl Counter {
-    pub fn next(
+    pub fn reserve(
         &mut self,
         rules: &Rules,
         item: &Source,
         name: &str,
         now: NaiveDateTime,
-    ) -> Result<String, String> {
+    ) -> Result<i64, String> {
         let seq = &rules.sequence;
         let key = match seq.restart {
             Restart::Folder => Group::Folder(
@@ -208,13 +215,9 @@ impl Counter {
             None => rules.start,
         };
         self.values.insert(key, value);
-        let width = if seq.auto_pad {
-            let last = rules.start as i128
-                + rules.increment as i128 * self.count.saturating_sub(1) as i128;
-            last.to_string().len().max(rules.start.to_string().len())
-        } else {
-            rules.pad
-        };
-        seq.style.format(value, width)
+        // Track actual values, including reserved slots, across restart groups.
+        let digits = value.unsigned_abs().checked_ilog10().unwrap_or(0) as usize + 1;
+        self.width = self.width.max(digits);
+        Ok(value)
     }
 }

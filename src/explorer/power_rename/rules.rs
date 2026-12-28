@@ -3,9 +3,9 @@ use super::super::{
     url_shortcut::is_reserved_shortcut_name,
 };
 #[cfg(test)]
-use super::{super::entry::FileEntry, Source};
+use super::{super::entry::FileEntry, Source, sequence::Counter};
 use super::{
-    sequence::{Counter, Sequence},
+    sequence::Sequence,
     text_rules::*,
     tokens::{Fallback, Tokens},
 };
@@ -326,6 +326,36 @@ pub(super) fn validate(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+pub(super) struct Proposal<'a> {
+    before: &'a str,
+    pub name: String,
+    after: &'a str,
+}
+
+impl Proposal<'_> {
+    pub fn finish(mut self, rules: &Rules, number: Option<&str>) -> String {
+        if let Some(value) = number {
+            place(
+                &mut self.name,
+                rules.number,
+                rules.number_position,
+                value,
+                &rules.number_separator,
+            );
+        }
+        self.assembled(rules)
+    }
+
+    pub fn assembled(&self, rules: &Rules) -> String {
+        let dot = if rules.scope == Scope::Extension && !self.name.is_empty() {
+            "."
+        } else {
+            ""
+        };
+        format!("{}{dot}{}{}", self.before, self.name, self.after)
+    }
+}
+
 impl Rules {
     #[cfg(test)]
     fn transform(
@@ -351,6 +381,7 @@ impl Rules {
         )
     }
 
+    #[cfg(test)]
     pub fn process(
         &self,
         tokens: &Tokens<'_>,
@@ -358,13 +389,30 @@ impl Rules {
         feedback: &mut Feedback,
         number: bool,
     ) -> Result<String, String> {
+        let Some(proposal) = self.prepare(tokens, feedback)? else {
+            return Ok(tokens.source.entry.name.clone());
+        };
+        let value = if number && self.number != Placement::Off {
+            let n = counter.reserve(self, tokens.source, &proposal.name, tokens.now)?;
+            Some(self.sequence.style.format(n, self.pad)?)
+        } else {
+            None
+        };
+        Ok(proposal.finish(self, value.as_deref()))
+    }
+
+    pub fn prepare<'a>(
+        &self,
+        tokens: &Tokens<'a>,
+        feedback: &mut Feedback,
+    ) -> Result<Option<Proposal<'a>>, String> {
         let item = &tokens.source.entry;
         let protected = hidden_rename_suffix(item, true);
         let suffix = hidden_rename_suffix(item, false);
         let split = item.name.len() - suffix.as_deref().map_or(0, str::len);
         let (before, input, after) = match self.scope {
             Scope::Extension if protected.is_some() || suffix.is_none() => {
-                return Ok(item.name.clone());
+                return Ok(None);
             }
             Scope::Extension => (&item.name[..split], &item.name[split + 1..], ""),
             Scope::Both if protected.is_none() => ("", item.name.as_str(), ""),
@@ -448,12 +496,12 @@ impl Rules {
                 None => match self.fallback {
                     Fallback::Error => {
                         return Err(
-                            "Date unavailable. Choose a fallback or uncheck this item.".into()
+                            "Date unavailable. Choose a fallback or exclude this item.".into()
                         );
                     }
                     Fallback::Skip => {
                         feedback.skipped += 1;
-                        return Ok(item.name.clone());
+                        return Ok(None);
                     }
                     Fallback::Use(alt) => {
                         let date = read(alt).ok_or("Both dates unavailable.")?;
@@ -472,25 +520,11 @@ impl Rules {
                 &self.date_separator,
             );
         }
-        if number && self.number != Placement::Off {
-            let value = counter.next(self, tokens.source, &name, tokens.now)?;
-            if feedback.numbers.len() < 5 {
-                feedback.numbers.push(value.clone());
-            }
-            place(
-                &mut name,
-                self.number,
-                self.number_position,
-                &value,
-                &self.number_separator,
-            );
-        }
-        if self.scope == Scope::Extension && !name.is_empty() {
-            name.insert(0, '.')
-        }
-        // Removing the whole stem can still leave a valid name such as ".jpg".
-        // The preview handles a completely empty result as an unfinished edit.
-        Ok(format!("{before}{name}{after}"))
+        Ok(Some(Proposal {
+            before,
+            name,
+            after,
+        }))
     }
 }
 

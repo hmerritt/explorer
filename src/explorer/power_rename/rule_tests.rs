@@ -218,3 +218,97 @@ fn numbering_can_sort_restart_reserve_excluded_slots_and_target_duplicates() {
     f.text.insert("prefix", "X".to_owned());
     assert_eq!(run(f, &[true; 3]), ["X-10.png", "X-09.png", "X.txt"]);
 }
+
+#[test]
+fn automatic_width_uses_real_groups_and_digits_exclude_the_sign() {
+    let dir = tempfile::tempdir().unwrap();
+    let items = ["a.png", "b.txt", "c.log", "d"].map(|name| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, "").unwrap();
+        Source::new(FileEntry::from_path(path).unwrap())
+    });
+    let mut f = form();
+    f.number = Placement::Suffix;
+    f.sequence.auto_pad = true;
+    f.sequence.restart = Restart::Extension;
+    f.text.insert("start", "9".into());
+    let p = Preview::build(&items, &[true; 4], &f.clone().rules().unwrap(), now());
+    assert_eq!(p.feedback.numbers, ["9"; 4]);
+    f.text.insert("start", "-9".into());
+    f.text.insert("step", "-1".into());
+    f.sequence.restart = Restart::Continuous;
+    let p = Preview::build(&items, &[true; 4], &f.rules().unwrap(), now());
+    assert_eq!(p.feedback.numbers, ["-09", "-10", "-11", "-12"]);
+    assert_eq!(
+        Style::Digits.format(i64::MIN, 0).unwrap(),
+        i64::MIN.to_string()
+    );
+}
+
+#[test]
+fn gaps_bypass_skipped_scopes_and_manual_names_bypass_rule_feedback() {
+    let dir = tempfile::tempdir().unwrap();
+    let items = ["no_extension", "a.jpg", "b.jpg"].map(|name| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, "").unwrap();
+        Source::new(FileEntry::from_path(path).unwrap())
+    });
+    let mut f = form();
+    f.number = Placement::Suffix;
+    f.scope = Scope::Extension;
+    f.sequence.gaps = true;
+    f.text.insert("pattern", "jpg".into());
+    f.text.insert("replacement", "png".into());
+    f.case = Case::Upper;
+    let run = |f: Form| {
+        Preview::generate(
+            &items,
+            &[false, true, true],
+            &f.rules().unwrap(),
+            now(),
+            &HashMap::from([(1, "custom.jpg".to_owned())]),
+            &mut batch::Snapshots::default(),
+            || false,
+        )
+        .unwrap()
+    };
+    let p = run(f.clone());
+    assert_eq!(p.rows[2].name, "b.PNG-3");
+    assert_eq!(p.feedback.regex.count, 1);
+    assert_eq!(p.feedback.numbers, ["3"]);
+    assert_eq!(p.rows[1].name, "custom.jpg");
+    f.date = Placement::Prefix;
+    f.source = DateSource::Taken;
+    f.fallback = Fallback::Skip;
+    let p = run(f);
+    assert_eq!(p.feedback.skipped, 1);
+    assert!(p.feedback.numbers.is_empty());
+}
+
+#[test]
+fn refresh_updates_size_order_but_preserves_pinned_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let items = ["a", "bb"].map(|name| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, name).unwrap();
+        let item = Source::new(FileEntry::from_path(path).unwrap());
+        item.pin_local();
+        item
+    });
+    let mut f = form();
+    f.number = Placement::Suffix;
+    f.sequence.order = Order::Size;
+    let rules = f.rules().unwrap();
+    let run = |items: &[Source]| Preview::build(items, &[true; 2], &rules, now());
+    assert_eq!(run(&items).order, [0, 1]);
+    let a = dir.path().join("a");
+    std::fs::write(&a, "larger").unwrap();
+    let refreshed = items.each_ref().map(Source::refreshed);
+    assert_eq!(run(&refreshed).order, [1, 0]);
+    std::fs::rename(&a, dir.path().join("aside")).unwrap();
+    std::fs::write(&a, "larger").unwrap();
+    assert!(refreshed[0].refreshed().info().is_err());
+    let outcome = batch::apply(&run(&refreshed).changes);
+    assert!(outcome.failure.is_some());
+    assert!(a.is_file());
+}

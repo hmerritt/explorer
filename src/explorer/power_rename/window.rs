@@ -5,15 +5,18 @@ use crate::explorer::{
     tooltip::{explorer_tooltip, middle_ellipsized_text},
 };
 use gpui::{
-    AnyElement, ClickEvent, ClipboardItem, CursorStyle, Div, FontWeight, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, Stateful, div, px, rgb, uniform_list,
+    Animation, AnimationExt, AnyElement, ClickEvent, ClipboardItem, CursorStyle, Div, FontWeight,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, Stateful, div, px, rgb,
+    uniform_list,
 };
 
 use super::table::{Command, Divider, Filter, Sort};
 mod editor;
 mod preview;
+pub(super) mod scroll;
 mod status;
 pub(super) use editor::pattern_runs;
+use scroll::Pane;
 
 const TEXT: u32 = 0x1a1a1a;
 const MUTED: u32 = 0x616161;
@@ -36,10 +39,6 @@ const SECTIONS: [&str; 8] = [
     "Clean up",
 ];
 const CARD_ORDER: [usize; 8] = [0, 1, 2, 3, 7, 4, 5, 6];
-fn card_position(i: usize) -> usize {
-    CARD_ORDER.iter().position(|&x| x == i).unwrap()
-}
-
 fn column() -> Div {
     div().flex().flex_col().min_w(px(0.))
 }
@@ -114,14 +113,22 @@ impl TabStops {
         })
     }
 
-    fn reveal(&self, window: &Window, body: &ScrollHandle) {
+    fn reveal(&self, window: &Window, body: &ScrollHandle, expanding: bool) {
         let stops = self.0.borrow();
         if let Some((_, top, bottom)) = stops.iter().find(|(focus, _, _)| focus.is_focused(window))
         {
             let viewport = body.bounds();
             let mut offset = body.offset();
+            // Reveal enough of a newly opened group to start editing. Keep
+            // the header in place when the first controls already fit.
+            let room = (viewport.size.height - (*bottom - *top) - px(24.)).max(px(0.));
+            let extra = if expanding {
+                room.min(px(112.))
+            } else {
+                px(0.)
+            };
             offset.y += (viewport.top() + px(12.) - *top).max(px(0.))
-                + (viewport.bottom() - px(12.) - *bottom).min(px(0.));
+                + (viewport.bottom() - px(12.) - *bottom - extra).min(px(0.));
             body.set_offset(offset);
         }
     }
@@ -155,30 +162,79 @@ impl Form {
                     } else {
                         text(with)
                     };
-                    format!("{} → {replacement}", text(find))
+                    let mut summary = format!("{} → {replacement}", text(find));
+                    if section == 1 {
+                        match self.occurrence {
+                            Occurrence::Nth => summary.push_str(&format!(" · #{}", text("nth"))),
+                            Occurrence::Global => (),
+                            other => summary.push_str(&format!(" · {other:?}")),
+                        }
+                    }
+                    summary
                 })
             }
-            2 if self.case != Case::Same => Some(format!("{:?}", self.case)),
+            2 if self.case != Case::Same => editor::CASES
+                .iter()
+                .find(|c| c.2 == self.case)
+                .map(|c| c.1.to_owned()),
             3 if self.removal.all => Some("All text".into()),
-            3 => parts(&[
-                ("First", "first"),
-                ("Last", "last"),
-                ("From", "from"),
-                ("To", "to"),
-            ])
-            .or_else(|| (self.removal != Removal::default()).then(|| "Custom".into())),
-            7 if self.cleanup.count() > 0 => Some(format!("{} selected", self.cleanup.count())),
+            3 => {
+                let r = self.removal;
+                let mut labels = Vec::new();
+                if let Some(counts) = parts(&[("First", "first"), ("Last", "last")]) {
+                    labels.push(counts);
+                }
+                if !text("from").trim().is_empty() && !text("to").trim().is_empty() {
+                    labels.push(format!(
+                        "{}–{}{}",
+                        text("from"),
+                        text("to"),
+                        if r.reverse { " from end" } else { "" }
+                    ));
+                }
+                for (on, label) in [
+                    (r.digits, "Digits"),
+                    (r.letters, "Letters"),
+                    (r.punctuation, "Punctuation"),
+                    (r.symbols, "Symbols"),
+                    (r.repeated, "Repeats"),
+                    (r.spaces, "Whitespace"),
+                    (r.trim_start, "Trim start"),
+                    (r.trim_end, "Trim end"),
+                ] {
+                    if on {
+                        labels.push(label.into());
+                    }
+                }
+                match r.cut {
+                    Cut::Off => (),
+                    Cut::Between => {
+                        labels.push(format!("Between {} and {}", text("left"), text("right")))
+                    }
+                    cut => labels.push(format!("{cut:?} {}", text("left"))),
+                }
+                (!labels.is_empty()).then(|| labels.join(", "))
+            }
+            7 => self.cleanup.summary(),
             4 => parts(&[
                 ("Prefix", "prefix"),
                 ("Insert", "insert"),
                 ("Suffix", "suffix"),
             ]),
-            5 if self.date != Placement::Off => {
-                Some(format!("{:?} · {}", self.date, FORMATS[self.format].0))
-            }
+            5 if self.date != Placement::Off => Some(format!(
+                "{:?} · {}",
+                self.date,
+                if self.format == FORMATS.len() - 1 {
+                    text("custom_format")
+                } else {
+                    FORMATS[self.format].0
+                }
+            )),
             6 if self.number != Placement::Off => Some(format!(
-                "{:?} · Start {}, step {}",
+                "{:?} · {:?}{} · Start {}, step {}",
                 self.number,
+                self.sequence.order,
+                if self.sequence.reverse { " ↓" } else { "" },
                 text("start"),
                 text("step")
             )),
@@ -310,6 +366,7 @@ impl PowerRename {
                     };
                     this.keyboard_focus = true;
                     this.controls[target.0].focus(w);
+                    this.reveal_field = Some(false);
                     *get(&mut this.form) = target.2;
                     this.update_preview(cx);
                     cx.stop_propagation();
@@ -401,6 +458,7 @@ impl PowerRename {
         self.tab_stops
             .track(column(), focus)
             .flex_1()
+            .when(numeric_field(id), |d| d.min_w(px(98.)))
             .gap(px(4.))
             .when(!label.is_empty(), |d| d.child(caption(label)))
             .child(field)
@@ -411,7 +469,25 @@ impl PowerRename {
 
     fn section(&mut self, i: usize, w: &Window, cx: &mut Context<Self>) -> Div {
         let open = self.sections[i];
-        let summary = self.form.summary(i);
+        let mut summary = self.form.summary(i);
+        if i == 6
+            && summary.is_some()
+            && !self.form.disabled[6]
+            && !self.feedback().numbers.is_empty()
+            && self.preview.is_some()
+        {
+            let samples = &self.feedback().numbers;
+            summary = Some(format!(
+                "{:?}{} · {}",
+                self.form.sequence.order,
+                if self.form.sequence.reverse {
+                    " ↓"
+                } else {
+                    ""
+                },
+                samples[..samples.len().min(3)].join(", ")
+            ));
+        }
         const TOGGLES: [&str; 8] = [
             "enable-regex",
             "enable-replace",
@@ -438,6 +514,7 @@ impl PowerRename {
                 && (self.form.boundary != Boundary::Anywhere
                     || self.form.occurrence != Occurrence::Global))
             || (i == 2 && self.form.acronyms)
+            || (i == 3 && self.form.removal != Removal::default())
             || (i == 4 && self.form.anchor != Anchor::Position)
             || (i == 5
                 && (self.form.format != 0
@@ -450,17 +527,18 @@ impl PowerRename {
             || FIELDS.iter().any(|&(id, value, _)| {
                 SECTION_FIELDS[i].contains(&id) && self.form.text[id] != value
             });
-        let invalid = self
+        let issue = self
             .issue
             .as_ref()
-            .is_some_and(|e| SECTION_FIELDS[i].contains(&e.field) && !e.incomplete);
+            .filter(|e| SECTION_FIELDS[i].contains(&e.field));
+        let invalid = issue.is_some_and(|e| !e.incomplete);
+        let active = summary.is_some() && !disabled && issue.is_none();
+        let has_issue = issue.is_some();
         let mut top = self
             .control(SECTIONS[i], false, cx, move |this, w, cx| {
                 this.sections[i] = !this.sections[i];
                 this.controls[SECTIONS[i]].focus(w);
-                if this.sections[i] && !this.keyboard_focus {
-                    this.body.scroll_to_item(card_position(i));
-                }
+                this.reveal_field = Some(this.sections[i]);
                 cx.notify();
             })
             .flex_1()
@@ -478,21 +556,35 @@ impl PowerRename {
                     .flex_none()
                     .when(disabled, |d| d.text_color(rgb(MUTED))),
             )
+            .when(active, |d| {
+                d.child(
+                    div()
+                        .size(px(5.))
+                        .flex_none()
+                        .rounded_full()
+                        .bg(rgb(ACCENT)),
+                )
+            })
             .child(div().flex_1());
         if let Some(info) = summary {
             top = top
                 .tooltip(explorer_tooltip(info.clone()))
-                .when(!open && !invalid, |d| {
+                .when(!open && active, |d| {
                     d.child(
                         caption(info)
                             .min_w(px(0.))
                             .truncate()
-                            .text_color(rgb(if disabled { MUTED } else { ACCENT })),
+                            .text_color(rgb(ACCENT)),
                     )
                 });
         }
+        if disabled {
+            top = top.child(caption("Paused"));
+        }
         if invalid {
             top = top.child(caption("Check rule").text_color(rgb(ERROR)));
+        } else if has_issue {
+            top = top.child(caption("Incomplete"));
         }
         let mut header = line()
             .gap(px(2.))
@@ -501,36 +593,38 @@ impl PowerRename {
             .h(px(36.))
             .child(top);
         if configured {
-            header = header
-                .child(
-                    self.control(RESETS[i], false, cx, move |this, w, cx| {
-                        this.form.reset(i);
-                        this.controls[SECTIONS[i]].focus(w);
-                        this.sync_inputs(cx);
-                    })
-                    .size(px(28.))
-                    .justify_center()
-                    .child(glyph("\u{E72C}").text_color(rgb(MUTED)))
-                    .tooltip(explorer_tooltip(format!("Reset {}", SECTIONS[i]))),
-                )
-                .child(
-                    self.control(TOGGLES[i], false, cx, move |this, _, cx| {
-                        this.form.disabled[i] = !this.form.disabled[i];
-                        this.update_preview(cx);
-                    })
-                    .size(px(28.))
-                    .justify_center()
-                    .child(check(!disabled))
-                    .tooltip(explorer_tooltip(format!(
-                        "{} {}",
-                        if disabled { "Enable" } else { "Disable" },
-                        SECTIONS[i]
-                    ))),
-                );
+            header = header.child(
+                self.control(RESETS[i], false, cx, move |this, w, cx| {
+                    this.form.reset(i);
+                    this.controls[SECTIONS[i]].focus(w);
+                    this.sync_inputs(cx);
+                })
+                .size(px(28.))
+                .justify_center()
+                .child(glyph("\u{E72C}").text_color(rgb(MUTED)))
+                .tooltip(explorer_tooltip(format!("Reset {}", SECTIONS[i]))),
+            );
+        }
+        if active || disabled || has_issue {
+            header = header.child(
+                self.control(TOGGLES[i], false, cx, move |this, _, cx| {
+                    this.form.disabled[i] = !this.form.disabled[i];
+                    this.update_preview(cx);
+                })
+                .size(px(28.))
+                .justify_center()
+                .child(check(!disabled))
+                .tooltip(explorer_tooltip(format!(
+                    "{} {}",
+                    if disabled { "Enable" } else { "Disable" },
+                    SECTIONS[i]
+                ))),
+            );
         }
         let card = group()
             .flex_none()
             .when(invalid, |d| d.border_color(rgb(ERROR)))
+            .when(disabled, |d| d.bg(rgb(0xfafafa)))
             .child(header);
         if !open {
             return card;
@@ -543,7 +637,16 @@ impl PowerRename {
             .when(disabled, |d| {
                 d.child(caption("Paused · Enable to apply these edits."))
             });
-        card.child(self.rule_fields(i, content, w, cx))
+        let fields = self.rule_fields(i, content, w, cx);
+        if self.table.motion {
+            card.child(fields.with_animation(
+                ("rule-open", i),
+                Animation::new(Duration::from_millis(135)),
+                |d, t| d.opacity(0.72 + 0.28 * t),
+            ))
+        } else {
+            card.child(fields)
+        }
     }
 
     fn options(&mut self, cx: &mut Context<Self>) -> Div {
@@ -608,7 +711,7 @@ impl PowerRename {
         {
             self.clear_search(cx);
         } else {
-            window.remove_window()
+            self.close(window, cx)
         }
         cx.stop_propagation();
     }
@@ -636,13 +739,21 @@ impl PowerRename {
             match key {
                 "escape" => self.finish_edit(false, w, cx),
                 "tab" => {
-                    let handles = [
-                        self.table.edit.read(cx).focus_handle(cx),
+                    let mut handles = vec![self.table.edit.read(cx).focus_handle(cx)];
+                    if self
+                        .table
+                        .editing
+                        .is_some_and(|i| self.overrides.contains_key(&i))
+                    {
+                        handles.push(self.controls["edit-reset"].clone());
+                    }
+                    handles.extend([
                         self.controls["edit-cancel"].clone(),
                         self.controls["edit-save"].clone(),
-                    ];
+                    ]);
                     let i = handles.iter().position(|h| h.is_focused(w)).unwrap_or(0);
-                    handles[(i + if m.shift { 2 } else { 1 }) % 3].focus(w);
+                    handles[(i + if m.shift { handles.len() - 1 } else { 1 }) % handles.len()]
+                        .focus(w);
                 }
                 _ => return,
             }
@@ -651,8 +762,8 @@ impl PowerRename {
                 "escape" => self.cancel(&RenameCancel, w, cx),
                 "f" if primary => self.table.search.read(cx).focus_handle(cx).focus(w),
                 "enter" if primary => self.submit(w, cx),
-                "z" if primary => self.restore(m.shift, cx),
-                "y" if primary => self.restore(true, cx),
+                "z" if primary => self.restore(m.shift, w, cx),
+                "y" if primary => self.restore(true, w, cx),
                 "f5" => self.refresh_preview(cx),
                 "up" | "down" => {
                     let Some((&id, _)) = self.inputs.iter().find(|(id, input)| {
@@ -671,6 +782,7 @@ impl PowerRename {
                         return;
                     };
                     self.sections[i] = key == "right";
+                    self.reveal_field = Some(self.sections[i]);
                 }
                 "tab" => {
                     if m.shift {
@@ -679,7 +791,7 @@ impl PowerRename {
                         w.focus_next()
                     }
                     if self.editor_focus.contains_focused(w, cx) {
-                        self.tab_stops.reveal(w, &self.body);
+                        self.tab_stops.reveal(w, &self.body, false);
                     }
                     if self.table.focus.is_focused(w) {
                         self.table.reveal();
@@ -713,18 +825,14 @@ impl PowerRename {
                 .position(|fields| fields.contains(&issue.field))
                 .unwrap();
             self.sections[i] = true;
-            self.extras[i] = true;
+            match issue.field {
+                "left" | "right" => self.extras[editor::DELIMITERS] = true,
+                "break" => self.extras[editor::RESTART] = true,
+                "nth" => self.extras[1] = true,
+                _ => (),
+            }
             self.inputs[issue.field].read(cx).focus_handle(cx).focus(w);
-            self.body.scroll_to_item(card_position(i));
-            self.reveal_field = true;
-        } else if self
-            .preview
-            .as_ref()
-            .is_some_and(|p| p.errors > 0 || p.has_empty_names)
-        {
-            self.clear_search(cx);
-            self.set_filter(Filter::Issues);
-            self.table.focus.focus(w);
+            self.reveal_field = Some(false);
         }
         cx.notify();
     }
@@ -736,9 +844,16 @@ impl Render for PowerRename {
             self.initialized = true;
             self.inputs["find"].read(cx).focus_handle(cx).focus(w);
             let weak = cx.weak_entity();
-            w.on_window_should_close(cx, move |_, cx| {
-                weak.upgrade()
-                    .is_none_or(|v| v.read(cx).operation.is_none())
+            w.on_window_should_close(cx, move |w, cx| {
+                weak.upgrade().is_none_or(|v| {
+                    v.update(cx, |this, cx| {
+                        if this.operation.is_some() {
+                            return false;
+                        }
+                        this.save_layout(w, cx);
+                        true
+                    })
+                })
             });
         }
         let stacked = w.viewport_size().width < px(STACKED_WIDTH);
@@ -761,7 +876,8 @@ impl Render for PowerRename {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
-                    if this.table.drag.take().is_some() {
+                    let scrolling = this.scroll_drag.take().is_some();
+                    if this.table.drag.take().is_some() || scrolling {
                         cx.notify();
                     }
                 }),
@@ -769,7 +885,8 @@ impl Render for PowerRename {
             .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
-                    if this.table.drag.take().is_some() {
+                    let scrolling = this.scroll_drag.take().is_some();
+                    if this.table.drag.take().is_some() || scrolling {
                         cx.notify();
                     }
                 }),
@@ -780,23 +897,6 @@ impl Render for PowerRename {
                 this.commit_input(w, cx);
                 cx.stop_propagation()
             }));
-        let (message, error) = if let Some(e) = &self.error {
-            (
-                if self.issue.is_some() {
-                    format!("{e} · Showing previous preview")
-                } else {
-                    e.clone()
-                },
-                self.issue.as_ref().is_none_or(|i| !i.incomplete),
-            )
-        } else if self.preview.is_none() && (self.slow || self.last_summary.is_empty()) {
-            ("Updating preview…".into(), false)
-        } else {
-            (
-                self.last_summary.clone(),
-                self.preview.as_ref().is_some_and(|p| p.errors > 0),
-            )
-        };
         if let Some((start, _)) = &self.transition {
             if self.table.motion
                 && cx.background_executor().now().duration_since(*start) < TINT_DURATION
@@ -809,7 +909,14 @@ impl Render for PowerRename {
         let ready = self.ready();
         self.tab_stops.0.borrow_mut().clear();
         let active = (0..SECTIONS.len())
-            .filter(|&i| !self.form.disabled[i] && self.form.summary(i).is_some())
+            .filter(|&i| {
+                !self.form.disabled[i]
+                    && self.form.summary(i).is_some()
+                    && !self
+                        .issue
+                        .as_ref()
+                        .is_some_and(|e| SECTION_FIELDS[i].contains(&e.field))
+            })
             .count();
         let rules = column()
             .gap(px(6.))
@@ -823,11 +930,11 @@ impl Render for PowerRename {
             .flex_1()
             .px(px(16.))
             .pb(px(12.));
-        if std::mem::take(&mut self.reveal_field) {
+        if let Some(expanding) = self.reveal_field.take() {
             let stops = self.tab_stops.clone();
             let body = self.body.clone();
             w.on_next_frame(move |w, _| {
-                stops.reveal(w, &body);
+                stops.reveal(w, &body, expanding);
                 w.refresh();
             });
         }
@@ -861,14 +968,14 @@ impl Render for PowerRename {
                         }),
                     ),
             )
-            .child(rules);
+            .child(self.scroll_pane(Pane::Rules, rules, cx));
         let options = self.options(cx);
         let list = self
             .preview_list(w, cx)
             .flex_1()
             .py(px(if short { 4. } else { 10. }));
         let cancel = self
-            .control("power-cancel", false, cx, |_, w, _| w.remove_window())
+            .control("power-cancel", false, cx, |this, w, cx| this.close(w, cx))
             .justify_center()
             .min_w(px(84.))
             .h(px(32.))
@@ -948,61 +1055,57 @@ impl Render for PowerRename {
             .bg(rgb(0xf9f9f9))
             .border_t_1()
             .border_color(rgb(BORDER));
-        let actionable = self.issue.is_some()
-            || self
-                .preview
-                .as_ref()
-                .is_some_and(|p| p.errors > 0 || p.has_empty_names);
-        let hidden = if ready && self.table.visible.len() != self.items.len() {
-            let shown = self.table.visible_changed;
-            self.preview
-                .as_ref()
-                .unwrap()
-                .changes
-                .len()
-                .saturating_sub(shown)
-        } else {
-            0
-        };
-        let message = if hidden > 0 {
-            format!(
+        let hidden = self
+            .last_change_count
+            .saturating_sub(self.table.visible_changed);
+        footer = if let Some(e) = &self.error {
+            let error = self.issue.as_ref().is_none_or(|i| !i.incomplete);
+            let message = if self.issue.is_some() && !self.previous_rows.is_empty() {
+                format!("{e} · Showing previous preview")
+            } else {
+                e.clone()
+            };
+            let text = caption(message.clone())
+                .min_w(px(0.))
+                .truncate()
+                .when(error, |d| d.text_color(rgb(ERROR)));
+            if self.issue.is_some() {
+                footer.child(
+                    self.control("power-message", false, cx, Self::show_issue)
+                        .flex_1()
+                        .min_w(px(0.))
+                        .h(px(30.))
+                        .child(text)
+                        .tooltip(explorer_tooltip(message)),
+                )
+            } else {
+                footer.child(
+                    text.flex_1()
+                        .id("power-message")
+                        .tooltip(explorer_tooltip(message)),
+                )
+            }
+        } else if self.preview.is_none() && (self.slow || self.previous_rows.is_empty()) {
+            footer.child(caption("Updating preview…").flex_1())
+        } else if hidden > 0 && (ready || self.preview.is_none()) {
+            let message = format!(
                 "{hidden} {} hidden by filters · Show all",
                 if hidden == 1 { "change" } else { "changes" }
-            )
-        } else {
-            message
-        };
-        let text = caption(message.clone())
-            .min_w(px(0.))
-            .truncate()
-            .when(error, |d| d.text_color(rgb(ERROR)));
-        footer = if hidden > 0 {
+            );
             footer.child(
-                self.control("show-all", false, cx, |this, _, cx| {
+                self.control("show-all", false, cx, |this, w, cx| {
                     this.clear_search(cx);
                     this.set_filter(Filter::All);
+                    this.table.focus.focus(w);
                 })
                 .flex_1()
                 .min_w(px(0.))
                 .h(px(30.))
-                .child(text.text_color(rgb(ACCENT)))
+                .child(caption(message.clone()).truncate().text_color(rgb(ACCENT)))
                 .tooltip(explorer_tooltip(message)),
             )
-        } else if actionable {
-            footer.child(
-                self.control("power-message", false, cx, Self::show_issue)
-                    .flex_1()
-                    .min_w(px(0.))
-                    .h(px(30.))
-                    .child(text)
-                    .tooltip(explorer_tooltip(message)),
-            )
         } else {
-            footer.child(
-                text.flex_1()
-                    .id("power-message")
-                    .tooltip(explorer_tooltip(message)),
-            )
+            footer.child(self.summary_links(w, cx))
         };
         if self
             .preview
@@ -1072,6 +1175,31 @@ impl Render for PowerRename {
 #[cfg(test)]
 mod contrast_tests {
     use super::*;
+
+    #[test]
+    fn summaries_ignore_dormant_modifiers_and_describe_effective_rules() {
+        let mut f = Form {
+            text: FIELDS
+                .iter()
+                .map(|&(id, val, _)| (id, val.into()))
+                .collect(),
+            ..Default::default()
+        };
+        f.removal.reverse = true;
+        f.removal.include = true;
+        f.text.insert("first", "0".into());
+        assert_eq!(f.summary(3), None);
+        f.removal.digits = true;
+        assert_eq!(f.summary(3).as_deref(), Some("Digits"));
+        f.case = Case::Constant;
+        assert_eq!(f.summary(2).as_deref(), Some("CONSTANT_CASE"));
+        f.cleanup.trim = true;
+        assert_eq!(f.summary(7).as_deref(), Some("Trim"));
+        f.date = Placement::Suffix;
+        f.format = FORMATS.len() - 1;
+        f.text.insert("custom_format", "%Y-%m".into());
+        assert!(f.summary(5).unwrap().contains("%Y-%m"));
+    }
 
     fn luminance(rgb: u32) -> f64 {
         let channel = |n: u32| {

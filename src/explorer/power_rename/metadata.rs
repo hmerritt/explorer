@@ -23,6 +23,7 @@ pub(super) struct Source {
 
 pub(super) struct Info {
     pub identity: String,
+    pub size: Option<u64>,
     pub created: Option<SystemTime>,
     pub modified: Option<SystemTime>,
 }
@@ -46,6 +47,23 @@ impl Source {
         }
     }
 
+    fn is_local(&self) -> bool {
+        !remote::is_remote(&self.entry.path) && !portable::is_portable_path(&self.entry.path)
+    }
+
+    pub fn pin_local(&self) {
+        if self.is_local() {
+            let _ = self.info();
+        }
+    }
+
+    pub fn size(&self) -> Option<u64> {
+        if self.entry.is_directory_like() {
+            return self.entry.size;
+        }
+        self.info().ok()?.size
+    }
+
     pub fn info(&self) -> Result<&Info, String> {
         if let Some(info) = self.info.get() {
             return Ok(info);
@@ -59,6 +77,19 @@ impl Source {
         let info = inspect(&self.entry.path, &self.entry.name).inspect_err(|e| {
             *error = Some((Instant::now(), e.clone()));
         })?;
+        // Bridge the time between Explorer listing a file and the worker
+        // pinning its identity. Later edits to the same file are fine on F5.
+        if self.identity.get().is_none()
+            && self.entry.regular_file
+            && self.is_local()
+            && (self.entry.size.is_some_and(|n| Some(n) != info.size)
+                || self
+                    .entry
+                    .modified
+                    .is_some_and(|t| Some(t) != info.modified))
+        {
+            return Err("Item changed since selection. Reopen the selection.".into());
+        }
         if *self.identity.get_or_init(|| info.identity.clone()) != info.identity {
             return Err("Item replaced since preview. Reopen the selection.".into());
         }
@@ -74,7 +105,7 @@ impl Source {
             return None;
         }
         Some(self.provider_photo.get_or_init(|| {
-            let Some(bytes) = provider_header(&self.entry) else {
+            let Some(bytes) = provider_header(self) else {
                 return Photo::default();
             };
             let taken = read_date(&mut Cursor::new(&bytes));
@@ -155,14 +186,16 @@ pub(super) fn inspect(path: &Path, name: &str) -> Result<Info, String> {
         );
         return Ok(Info {
             identity,
+            size: attrs.size,
             created: None,
             modified,
         });
     }
     if portable::is_portable_path(path) {
-        let (identity, created, modified) = portable::rename_info(path, name)?;
+        let (identity, created, modified, size) = portable::rename_info(path, name)?;
         return Ok(Info {
             identity,
+            size: Some(size),
             created,
             modified,
         });
@@ -182,6 +215,7 @@ pub(super) fn inspect(path: &Path, name: &str) -> Result<Info, String> {
     };
     Ok(Info {
         identity,
+        size: Some(m.len()),
         created,
         modified,
     })
@@ -191,13 +225,13 @@ pub(super) fn inspect(path: &Path, name: &str) -> Result<Info, String> {
 // the rule can use its configured fallback for missing metadata.
 const HEADER_LIMIT: u32 = 2 * 1024 * 1024;
 
-fn provider_header(entry: &FileEntry) -> Option<Vec<u8>> {
-    let path = &entry.path;
+fn provider_header(source: &Source) -> Option<Vec<u8>> {
+    let path = &source.entry.path;
     if portable::is_portable_path(path) {
         return portable::photo_header(path, HEADER_LIMIT).ok();
     }
     let location = remote::RemoteLocation::from_provider(path)?;
-    let length = entry.size?.min(HEADER_LIMIT as u64) as usize;
+    let length = source.size()?.min(HEADER_LIMIT as u64) as usize;
     remote::runtime()
         .block_on(remote_header(location, length))
         .ok()

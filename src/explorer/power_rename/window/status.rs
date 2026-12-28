@@ -215,3 +215,63 @@ impl PowerRename {
         panel
     }
 }
+
+impl PowerRename {
+    pub(super) fn summary_links(&mut self, w: &Window, cx: &mut Context<Self>) -> Div {
+        use Filter::*;
+        let totals = self.table.totals;
+        let issues = totals[Issues as usize] > 0;
+        let small = w.viewport_size().width < px(800.);
+        let mut row = line().gap(px(2.)).flex_1().overflow_hidden();
+        for (id, filter, label) in [
+            ("power-message", Issues, "issues"),
+            ("summary-empty", Empty, "empty"),
+            ("summary-changed", Changed, "changed"),
+            ("summary-unchanged", Unchanged, "unchanged"),
+            ("summary-excluded", Excluded, "excluded"),
+            ("summary-edited", Edited, "manual"),
+        ] {
+            let n = totals[filter as usize];
+            if (n == 0 && (issues || small || matches!(filter, Issues | Empty | Edited)))
+                || (small && issues && !matches!(filter, Issues | Empty))
+            {
+                continue;
+            }
+            let label = if filter == Issues && n == 1 {
+                "issue"
+            } else {
+                label
+            };
+            let active = self.table.filter == filter && self.table.query.is_empty();
+            let tip = if active {
+                "Show all items".to_string()
+            } else if filter == Empty {
+                "Show empty names · Add text or exclude these items".to_string()
+            } else {
+                format!("Show {} ({n})", filter.label().to_lowercase())
+            };
+            row = row.child(
+                self.control(id, active, cx, move |this, w, cx| {
+                    this.clear_search(cx);
+                    this.set_filter(if active { All } else { filter });
+                    this.table.focus.focus(w);
+                })
+                .h(px(30.))
+                .min_w(px(0.))
+                .px(px(4.))
+                .when(active, |d| d.bg(rgb(0xe5f1fb)))
+                .child(caption(format!("{n} {label}")).truncate().text_color(rgb(
+                    if issues && matches!(filter, Issues | Empty) {
+                        ERROR
+                    } else if active {
+                        ACCENT
+                    } else {
+                        TEXT
+                    },
+                )))
+                .tooltip(explorer_tooltip(tip)),
+            );
+        }
+        row
+    }
+}

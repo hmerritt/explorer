@@ -32,6 +32,7 @@ pub(in crate::explorer) struct Change {
 
 pub(super) struct Preview {
     pub rows: Vec<Row>,
+    pub order: Vec<usize>,
     pub feedback: Feedback,
     pub changes: Vec<Change>,
     pub errors: usize,
@@ -70,50 +71,81 @@ impl Preview {
     ) -> Option<Self> {
         let mut feedback = Feedback::default();
         feedback.regex.warning = rules.regex.as_ref().and_then(|r| r.warning());
-        let order = rules.sequence.indices(items, checked, now, &cancelled)?;
-        let input = |pos: usize, index: usize| Tokens {
-            source: &items[index],
-            now,
-            index: pos + 1,
-            utc: rules.utc,
-        };
-        let only_duplicates = rules.number != Placement::Off && rules.sequence.duplicates;
+        // Preserve hidden positions for "Use preview order", independent of
+        // filtering, inclusion and the reservation of numbering gaps.
+        let order = rules.sequence.indices(items, now, &cancelled)?;
+        let numbering = rules.number != Placement::Off;
+        let only_duplicates = numbering && rules.sequence.duplicates;
         let mut duplicates = HashSet::new();
-        if only_duplicates {
-            // Collisions are per directory, using the same name comparison as check().
-            let mut first = HashMap::new();
-            for (pos, &index) in order.iter().enumerate() {
-                if cancelled() {
-                    return None;
-                }
-                if !checked[index] {
-                    continue;
-                }
-                let name = if let Some(name) = overrides.get(&index) {
-                    name.clone()
-                } else {
-                    let Ok(name) = rules.process(
-                        &input(pos, index),
-                        &mut Counter::default(),
-                        &mut Feedback::default(),
-                        false,
-                    ) else {
-                        continue;
-                    };
-                    name
+        let mut first = HashMap::new();
+        let mut proposals = Vec::with_capacity(items.len());
+        for (pos, index) in order
+            .iter()
+            .copied()
+            .filter(|&i| checked[i] || rules.sequence.gaps)
+            .enumerate()
+        {
+            if cancelled() {
+                return None;
+            }
+            let source = &items[index];
+            let manual = overrides.get(&index);
+            // Manual names bypass the rules, including their sample and match counts.
+            let proposal = if checked[index] && manual.is_none() {
+                rules.prepare(
+                    &Tokens {
+                        source,
+                        now,
+                        index: pos + 1,
+                        utc: rules.utc,
+                    },
+                    &mut feedback,
+                )
+            } else {
+                Ok(None)
+            };
+            if only_duplicates
+                && checked[index]
+                && let Ok(value) = &proposal
+            {
+                let name = match (manual, value) {
+                    (Some(name), _) => name.clone(),
+                    (_, Some(p)) => p.assembled(rules),
+                    _ => source.entry.name.clone(),
                 };
-                let parent = items[index].entry.path.parent()?;
+                let parent = source.entry.path.parent()?;
                 if let Some(other) = first.insert((parent, key(parent, &name)), index) {
                     duplicates.insert(other);
                     duplicates.insert(index);
                 }
             }
+            proposals.push((index, proposal, None));
         }
+        // Reserve before formatting so padding accounts for skips and restarts.
         let mut counter = Counter::default();
-        counter.count = if only_duplicates {
-            duplicates.len()
+        if numbering {
+            for (index, proposal, value) in &mut proposals {
+                if cancelled() {
+                    return None;
+                }
+                let i = *index;
+                let source = &items[i];
+                if !checked[i] {
+                    // Explicit gaps do not require a matching rule, date or extension.
+                    let _ = counter.reserve(rules, source, &source.entry.name, now);
+                } else if !only_duplicates || duplicates.contains(&i) {
+                    if overrides.contains_key(&i) {
+                        let _ = counter.reserve(rules, source, &source.entry.name, now);
+                    } else if let Ok(Some(p)) = proposal {
+                        *value = Some(counter.reserve(rules, source, &p.name, now));
+                    }
+                }
+            }
+        }
+        let width = if rules.sequence.auto_pad {
+            counter.width
         } else {
-            order.len()
+            rules.pad
         };
         let mut rows: Vec<_> = items
             .iter()
@@ -125,18 +157,15 @@ impl Preview {
         let mut changes = Vec::new();
         let mut has_empty_names = false;
         let mut indices = Vec::new();
-        for (pos, &index) in order.iter().enumerate() {
+        for (index, proposal, value) in proposals {
             if cancelled() {
                 return None;
             }
             let source = &items[index];
             let entry = &source.entry;
             let row = &mut rows[index];
-            let numbered = !only_duplicates || duplicates.contains(&index);
             if checked[index] {
                 let result = (|| -> Result<(), String> {
-                    let generated =
-                        rules.process(&input(pos, index), &mut counter, &mut feedback, numbered);
                     if let Some(name) = overrides.get(&index) {
                         row.name.clone_from(name);
                         if let Some(suffix) =
@@ -145,8 +174,17 @@ impl Preview {
                         {
                             return Err(format!("Keep the protected {suffix} extension."));
                         }
-                    } else {
-                        row.name = generated?;
+                    } else if let Some(proposal) = proposal? {
+                        let number = value
+                            .transpose()?
+                            .map(|n| rules.sequence.style.format(n, width))
+                            .transpose()?;
+                        if feedback.numbers.len() < 5
+                            && let Some(n) = &number
+                        {
+                            feedback.numbers.push(n.clone());
+                        }
+                        row.name = proposal.finish(rules, number.as_deref());
                     }
                     if row.name.is_empty() {
                         // Leave the row editable, but never plan a move to an empty path.
@@ -176,14 +214,6 @@ impl Preview {
                     Ok(())
                 })();
                 row.error = result.err();
-            } else if numbered && rules.number != Placement::Off {
-                // Keep a gap in the sequence without evaluating unchecked rows as rename targets.
-                let _ = rules.process(
-                    &input(pos, index),
-                    &mut counter,
-                    &mut Feedback::default(),
-                    true,
-                );
             }
         }
         let plan = check(&changes, snapshots, cancelled)?;
@@ -198,6 +228,7 @@ impl Preview {
         let errors = rows.iter().filter(|r| r.error.is_some()).count();
         Some(Self {
             rows,
+            order,
             feedback,
             changes,
             errors,
@@ -469,6 +500,7 @@ impl Journal {
             .collect();
         Outcome {
             undo: self.current,
+            remaining: None,
             failure,
             restored,
             cancelled: operation.cancelled(),
@@ -479,6 +511,7 @@ impl Journal {
 pub(super) struct Outcome {
     pub undo: Vec<Change>,
     pub failure: Option<String>,
+    remaining: Option<Vec<Change>>,
     restored: Vec<usize>,
     pub cancelled: bool,
 }
@@ -603,7 +636,6 @@ pub(super) fn apply_monitored(
     for (original, current) in changes.iter().zip(&result.undo) {
         moved.insert(original.path.as_path(), current.path.clone());
     }
-    result.undo.retain(|c| c.old != c.new);
     for c in &mut result.undo {
         let mut path = c.path.clone();
         for parent in c.path.ancestors().skip(1) {
@@ -613,13 +645,44 @@ pub(super) fn apply_monitored(
         }
         c.path = path;
     }
+    // An interrupted Undo can itself fail to roll back. Retry from the
+    // journal's actual paths, even for staged files and moved descendants.
+    if result.failure.is_some() && result.undo.iter().any(|c| c.old != c.new) {
+        result.remaining = Some(
+            result
+                .undo
+                .iter()
+                .zip(changes)
+                .filter(|(current, target)| current.old != target.new)
+                .map(|(current, target)| Change {
+                    new: target.new.clone(),
+                    ..current.clone()
+                })
+                .collect(),
+        );
+    }
+    result.undo.retain(|c| c.old != c.new);
     let _invalidate = DirectoryMutation::new(result.undo.iter().map(|c| c.path.clone()));
     result
 }
 
-pub(in crate::explorer) fn undo(changes: &[Change]) -> Result<Vec<PathBuf>, String> {
+pub(in crate::explorer) fn undo(changes: &mut Vec<Change>) -> Result<Vec<PathBuf>, String> {
     let result = apply(changes);
+    finish_undo(changes, result)
+}
+
+fn finish_undo(changes: &mut Vec<Change>, result: Outcome) -> Result<Vec<PathBuf>, String> {
     if let Some(error) = result.failure {
+        if let Some(remaining) = result.remaining {
+            *changes = remaining;
+            if changes.is_empty() {
+                return Ok(result.undo.into_iter().map(|c| c.path).collect());
+            }
+            return Err(format!(
+                "Undo partially completed. {} remaining. Retry Undo after resolving the error.\n{error}",
+                changes.len()
+            ));
+        }
         return Err(error);
     }
     Ok(result.undo.into_iter().map(|c| c.path).collect())
@@ -654,13 +717,13 @@ mod tests {
             change(&folder.join("b"), "a"),
             change(&folder.join("c"), "C"),
         ];
-        let result = apply(&changes);
+        let mut result = apply(&changes);
         assert_eq!(result.failure, None);
         assert_eq!(result.undo.len(), 4);
         assert_eq!(fs::read(temp.path().join("new/b")).unwrap(), b"a");
         assert_eq!(fs::read(temp.path().join("new/a")).unwrap(), b"b");
         assert!(temp.path().join("new/C").exists());
-        let paths = undo(&result.undo).unwrap();
+        let paths = undo(&mut result.undo).unwrap();
         assert!(paths.contains(&folder.join("c")));
         for name in ["a", "b", "c"] {
             assert_eq!(fs::read_to_string(folder.join(name)).unwrap(), name)
@@ -676,12 +739,12 @@ mod tests {
             fs::write(path(n), [n]).unwrap();
             change(&path(n), &format!("{}.txt", n + 1))
         });
-        let result = apply(&changes);
+        let mut result = apply(&changes);
         assert_eq!(result.failure, None);
         for n in 1..=3 {
             assert_eq!(fs::read(path(n + 1)).unwrap(), [n]);
         }
-        undo(&result.undo).unwrap();
+        undo(&mut result.undo).unwrap();
         for n in 1..=3 {
             assert_eq!(fs::read(path(n)).unwrap(), [n]);
         }
@@ -755,7 +818,7 @@ mod tests {
             change(&path, &format!("new-{name}"))
         });
         let op = Operation::new(3);
-        let outcome = apply_monitored(&changes, &op, |i| {
+        let mut outcome = apply_monitored(&changes, &op, |i| {
             if i == 2 {
                 fs::write(dir.path().join("a"), "external").unwrap();
                 return Err("Injected failure".into());
@@ -775,8 +838,34 @@ mod tests {
         assert_eq!(fs::read(dir.path().join("b")).unwrap(), b"b");
         assert_eq!(fs::read(dir.path().join("new-a")).unwrap(), b"a");
         fs::remove_file(dir.path().join("a")).unwrap();
-        undo(&outcome.undo).unwrap();
+        undo(&mut outcome.undo).unwrap();
         assert_eq!(fs::read(dir.path().join("a")).unwrap(), b"a");
+    }
+
+    #[test]
+    fn interrupted_undo_retries_only_moves_still_needed() {
+        let dir = tempfile::tempdir().unwrap();
+        let changes = ["a", "b", "c"].map(|name| {
+            let path = dir.path().join(name);
+            fs::write(&path, name).unwrap();
+            change(&path, &format!("new-{name}"))
+        });
+        let mut pending = apply(&changes).undo;
+        let blocker = dir.path().join("new-a");
+        let outcome = apply_monitored(&pending, &Operation::new(3), |i| {
+            if i == 2 {
+                fs::write(&blocker, "external").unwrap();
+                return Err("Injected failure".into());
+            }
+            Ok(())
+        });
+        assert!(finish_undo(&mut pending, outcome).is_err());
+        assert_eq!(pending.len(), 2);
+        assert_eq!(undo(&mut pending).unwrap().len(), 2);
+        for name in ["a", "b", "c"] {
+            assert_eq!(fs::read_to_string(dir.path().join(name)).unwrap(), name);
+        }
+        assert_eq!(fs::read(blocker).unwrap(), b"external");
     }
 
     #[test]
@@ -909,10 +998,10 @@ mod tests {
         assert_eq!(fs::read(&a).unwrap(), b"A");
         assert_eq!(fs::read(&b).unwrap(), b"external");
         fs::remove_file(&b).unwrap();
-        let result = apply(&changes);
+        let mut result = apply(&changes);
         assert_eq!(result.failure, None);
         fs::write(&a, "external").unwrap();
-        assert!(undo(&result.undo).is_err());
+        assert!(undo(&mut result.undo).is_err());
         assert_eq!(fs::read(&a).unwrap(), b"external");
         assert_eq!(fs::read(&b).unwrap(), b"A");
     }

@@ -1,30 +1,6 @@
+use super::super::sorting::compare_file_names;
 use super::*;
 use gpui::{ClipboardItem, Pixels, Point, ScrollStrategy, UniformListScrollHandle};
-
-impl Preview {
-    pub fn summary(&self, checked: usize) -> String {
-        let empty = self.rows.iter().filter(|r| r.name.is_empty()).count();
-        if self.errors > 0 || empty > 0 {
-            let mut parts = Vec::new();
-            if self.errors > 0 {
-                parts.push(format!("{} with errors", self.errors));
-            }
-            if empty > 0 {
-                parts.push(format!("{} empty", empty));
-            }
-            if self.errors == 0 {
-                return format!("{empty} empty · Add text or uncheck · Show issues");
-            }
-            return format!("{} · Show issues", parts.join(" · "));
-        }
-        let changed = self.changes.len();
-        format!(
-            "{changed} changed  ·  {} unchanged  ·  {} excluded",
-            checked - changed,
-            self.rows.len() - checked
-        )
-    }
-}
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub(super) enum Filter {
@@ -34,7 +10,7 @@ pub(super) enum Filter {
     Unchanged,
     Issues,
     Empty,
-    Selected,
+    Included,
     Excluded,
     Files,
     Folders,
@@ -48,7 +24,7 @@ impl Filter {
         Self::Unchanged,
         Self::Issues,
         Self::Empty,
-        Self::Selected,
+        Self::Included,
         Self::Excluded,
         Self::Files,
         Self::Folders,
@@ -61,11 +37,11 @@ impl Filter {
             Self::Unchanged => "Unchanged",
             Self::Issues => "Issues",
             Self::Empty => "Empty",
-            Self::Selected => "Selected",
+            Self::Included => "Included",
             Self::Excluded => "Excluded",
             Self::Files => "Files",
             Self::Folders => "Folders",
-            Self::Edited => "Edited",
+            Self::Edited => "Manual edits",
         }
     }
 }
@@ -85,6 +61,8 @@ pub(super) enum Command {
     ExcludeIssues,
     Resolve,
     ClearEdits,
+    ClearShown,
+    ResetDividers,
     Toggle(usize),
     Edit(usize),
     Reset(usize),
@@ -126,6 +104,9 @@ pub(super) struct Table {
     pub visible_changed: usize,
     pub cursor: usize,
     pub anchor: Option<usize>,
+    pub baseline: Option<Vec<bool>>,
+    pub counts: [usize; 10],
+    pub totals: [usize; 10],
     pub scroll: UniformListScrollHandle,
     pub menu: Option<Menu>,
     pub compact: bool,
@@ -135,6 +116,7 @@ pub(super) struct Table {
     pub sidebar: f32,
     pub ratio: f32,
     pub drag: Option<Divider>,
+    pub dragging_row: bool,
 }
 
 impl Table {
@@ -179,21 +161,30 @@ impl Table {
             visible_changed: 0,
             cursor: 0,
             anchor: None,
+            baseline: None,
+            counts: [0; 10],
+            totals: [0; 10],
             scroll: UniformListScrollHandle::new(),
             menu: None,
             compact: false,
             differences: false,
             motion: true,
             diffs: HashMap::new(),
-            sidebar: window::SIDEBAR_WIDTH,
-            ratio: 0.5,
+            sidebar: (layout(cx).sidebar as f32).max(300.),
+            ratio: (layout(cx).before_per_mille as f32 / 1000.).clamp(0.22, 0.78),
             drag: None,
+            dragging_row: false,
         }
     }
 
     pub fn row_height(&self, multiple_folders: bool) -> f32 {
         let base = if self.compact { 36. } else { 44. };
         base + if multiple_folders { 16. } else { 0. }
+    }
+
+    pub fn reset_range(&mut self) {
+        self.anchor = None;
+        self.baseline = None;
     }
 
     pub fn reveal(&self) {
@@ -251,7 +242,14 @@ impl PowerRename {
 
     pub fn use_preview_order(&mut self, cx: &mut Context<Self>) {
         // Only replace the visible slots so a search never drops hidden files.
-        let mut order = self.manual_order();
+        let mut order = if self.manual() {
+            self.manual_order()
+        } else if let Some(p) = &self.preview {
+            p.order.clone()
+        } else {
+            // A pending sort has no trustworthy hidden slots yet.
+            return;
+        };
         let mut visible = vec![false; order.len()];
         for &i in &self.table.visible {
             visible[i] = true;
@@ -263,6 +261,7 @@ impl PowerRename {
         {
             *slot = *i;
         }
+        self.table.reset_range();
         self.form.sequence.manual = Arc::new(order);
         self.form.sequence.order = Order::Manual;
         self.form.sequence.reverse = false;
@@ -280,6 +279,16 @@ impl PowerRename {
             return;
         }
         self.reorder(i, self.table.visible[dest], cx);
+    }
+
+    pub fn drop_number(&mut self, i: usize, slot: usize, cx: &mut Context<Self>) {
+        let Some(src) = self.table.visible.iter().position(|&j| j == i) else {
+            return;
+        };
+        let dest = slot.saturating_sub(usize::from(src < slot));
+        if let Some(&target) = self.table.visible.get(dest) {
+            self.reorder(i, target, cx);
+        }
     }
 
     pub fn reorder(&mut self, i: usize, target: usize, cx: &mut Context<Self>) {
@@ -302,34 +311,48 @@ impl PowerRename {
         let t = &self.table;
         let matcher = super::super::search::SearchMatcher::new(&t.query);
         let mut visible = self.manual_order();
-        if t.filter != All || !t.query.is_empty() {
-            visible.retain(|&i| {
-                let item = &self.items[i].entry;
-                let matches = match t.filter {
+        let mut counts = [0; 10];
+        let mut totals = [0; 10];
+        visible.retain(|&i| {
+            let item = &self.items[i].entry;
+            let found =
+                t.query.is_empty() || matcher.matches(&item.name) || matcher.matches(self.after(i));
+            let included = self.checked[i];
+            let issue = self.has_issue(i);
+            let changed = self.after(i) != item.name;
+            let mut show = false;
+            for filter in Filter::ALL {
+                let matches = match filter {
                     All => true,
-                    Changed => self.changed(i),
-                    Unchanged => {
-                        self.checked[i] && !self.has_issue(i) && self.after(i) == item.name
-                    }
-                    Issues => self.has_issue(i),
-                    Empty => self.checked[i] && self.after(i).is_empty(),
-                    Selected => self.checked[i],
-                    Excluded => !self.checked[i],
+                    Changed => included && !issue && changed,
+                    Unchanged => included && !issue && !changed,
+                    Issues => issue,
+                    Empty => included && self.after(i).is_empty(),
+                    Included => included,
+                    Excluded => !included,
                     Files => !item.is_directory_like(),
                     Folders => item.is_directory_like(),
                     Edited => self.overrides.contains_key(&i),
                 };
-                matches && (matcher.matches(&item.name) || matcher.matches(self.after(i)))
-            });
-        }
-        if let Some((column, desc)) = t.sort {
-            visible.sort_by_cached_key(|&i| match column {
-                Sort::Before => self.items[i].entry.name.to_lowercase(),
-                Sort::After => self.after(i).to_lowercase(),
-            });
-            if desc {
-                visible.reverse();
+                if matches {
+                    totals[filter as usize] += 1;
+                }
+                if found && matches {
+                    counts[filter as usize] += 1;
+                    show |= t.filter == filter;
+                }
             }
+            show
+        });
+        if let Some((column, desc)) = t.sort {
+            let name = |i: usize| match column {
+                Sort::Before => self.items[i].entry.name.as_str(),
+                Sort::After => self.after(i),
+            };
+            visible.sort_by(|&a, &b| {
+                let order = compare_file_names(name(a), name(b));
+                if desc { order.reverse() } else { order }
+            });
         }
         if t.grouped {
             visible.sort_by_key(|&i| self.items[i].entry.path.parent());
@@ -337,8 +360,12 @@ impl PowerRename {
         if !visible.contains(&t.cursor) {
             let old = t.visible.iter().position(|&i| i == t.cursor).unwrap_or(0);
             self.table.cursor = visible.get(old).or(visible.last()).copied().unwrap_or(0);
-            self.table.anchor = None;
         }
+        if visible != self.table.visible {
+            self.table.reset_range();
+        }
+        self.table.counts = counts;
+        self.table.totals = totals;
         self.table.visible_checked = visible.iter().filter(|&&i| self.checked[i]).count();
         self.table.visible_changed = visible.iter().filter(|&&i| self.changed(i)).count();
         self.table.visible = visible;
@@ -347,7 +374,7 @@ impl PowerRename {
     pub fn set_filter(&mut self, filter: Filter) {
         self.table.filter = filter;
         self.refilter();
-        self.table.anchor = None;
+        self.table.reset_range();
         self.table.cursor = self.table.visible.first().copied().unwrap_or(0);
         self.table
             .scroll
@@ -358,12 +385,16 @@ impl PowerRename {
         let t = &mut self.table;
         let pos = |index| t.visible.iter().position(|&j| j == index);
         if extend && let (Some(anchor), Some(end)) = (pos(t.anchor.unwrap_or(t.cursor)), pos(i)) {
+            t.anchor = Some(t.visible[anchor]);
+            let baseline = t.baseline.get_or_insert_with(|| self.checked.clone());
+            self.checked.clone_from(baseline);
             let value = self.checked[t.visible[anchor]];
             for &j in &t.visible[anchor.min(end)..=anchor.max(end)] {
                 self.checked[j] = value;
             }
         } else {
             self.checked[i] = !self.checked[i];
+            t.baseline = None;
             t.anchor = Some(i);
         }
         t.cursor = i;
@@ -394,6 +425,7 @@ impl PowerRename {
         cx: &mut Context<Self>,
     ) {
         use Command::*;
+        self.table.reset_range();
         self.table.cursor = i;
         let mut entries = vec![
             (
@@ -426,6 +458,7 @@ impl PowerRename {
     pub fn command(&mut self, action: Command, w: &mut Window, cx: &mut Context<Self>) {
         use Command::*;
         self.table.menu = None;
+        self.table.reset_range();
         self.table.focus.focus(w);
         cx.notify();
         match action {
@@ -494,6 +527,17 @@ impl PowerRename {
             Reset(i) => {
                 Arc::make_mut(&mut self.overrides).remove(&i);
             }
+            ClearShown => {
+                let edits = Arc::make_mut(&mut self.overrides);
+                for i in &self.table.visible {
+                    edits.remove(i);
+                }
+            }
+            ResetDividers => {
+                self.table.sidebar = window::SIDEBAR_WIDTH;
+                self.table.ratio = 0.5;
+                return;
+            }
             ClearEdits => Arc::make_mut(&mut self.overrides).clear(),
             Toggle(i) => {
                 self.select_row(i, false, cx);
@@ -537,7 +581,17 @@ impl PowerRename {
             if save {
                 let name = self.table.edit.read(cx).content().to_owned();
                 Arc::make_mut(&mut self.overrides).insert(i, name);
-                self.checked[i] = true;
+                if !self.checked[i] {
+                    self.history.record_edit(
+                        &self.form,
+                        &self.overrides,
+                        None,
+                        cx.background_executor().now(),
+                        Some(i),
+                    );
+                    self.checked[i] = true;
+                }
+                self.table.reset_range();
                 self.update_preview(cx);
             }
             self.table.focus.focus(w);
