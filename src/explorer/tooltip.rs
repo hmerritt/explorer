@@ -771,7 +771,7 @@ fn popup_text_width(text: &str, popup_font: &gpui::Font, window: &Window) -> f32
     popup_text_width_at_size(text, popup_font, CLIPBOARD_DETAIL_TEXT_SIZE, window)
 }
 
-fn popup_text_width_at_size(
+pub(super) fn popup_text_width_at_size(
     text: &str,
     popup_font: &gpui::Font,
     text_size: f32,

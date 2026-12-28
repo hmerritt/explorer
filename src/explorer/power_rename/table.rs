@@ -1,0 +1,465 @@
+use super::*;
+use gpui::{ClipboardItem, Pixels, Point, ScrollStrategy, UniformListScrollHandle};
+
+impl Preview {
+    pub fn summary(&self, checked: usize) -> String {
+        let empty = self.rows.iter().filter(|r| r.name.is_empty()).count();
+        if self.errors > 0 || empty > 0 {
+            let mut parts = Vec::new();
+            if self.errors > 0 {
+                parts.push(format!("{} with errors", self.errors));
+            }
+            if empty > 0 {
+                parts.push(format!("{} empty", empty));
+            }
+            if self.errors == 0 {
+                return format!("{empty} empty · Add text or uncheck · Show issues");
+            }
+            return format!("{} · Show issues", parts.join(" · "));
+        }
+        let changed = self.changes.len();
+        format!(
+            "{changed} changed  ·  {} unchanged  ·  {} excluded",
+            checked - changed,
+            self.rows.len() - checked
+        )
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum Filter {
+    #[default]
+    All,
+    Changed,
+    Unchanged,
+    Issues,
+    Empty,
+    Selected,
+    Excluded,
+    Files,
+    Folders,
+    Edited,
+}
+
+impl Filter {
+    pub const ALL: [Filter; 10] = [
+        Self::All,
+        Self::Changed,
+        Self::Unchanged,
+        Self::Issues,
+        Self::Empty,
+        Self::Selected,
+        Self::Excluded,
+        Self::Files,
+        Self::Folders,
+        Self::Edited,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Changed => "Changed",
+            Self::Unchanged => "Unchanged",
+            Self::Issues => "Issues",
+            Self::Empty => "Empty",
+            Self::Selected => "Selected",
+            Self::Excluded => "Excluded",
+            Self::Files => "Files",
+            Self::Folders => "Folders",
+            Self::Edited => "Edited",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Sort {
+    Before,
+    After,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Command {
+    Filter(Filter),
+    Select(bool),
+    Invert,
+    Changed,
+    ExcludeIssues,
+    Resolve,
+    ClearEdits,
+    Toggle(usize),
+    Edit(usize),
+    Reset(usize),
+    CopyBefore(usize),
+    CopyAfter(usize),
+    CopyPath(usize),
+    Location(usize),
+    Motion,
+    Group,
+}
+
+pub(super) struct Menu {
+    pub entries: Vec<(String, Command)>,
+    pub position: Point<Pixels>,
+    pub index: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Divider {
+    Sidebar,
+    Names,
+}
+
+pub(super) struct Table {
+    pub focus: FocusHandle,
+    pub search: Entity<DialogTextInput>,
+    pub edit: Entity<DialogTextInput>,
+    pub editing: Option<usize>,
+    pub query: String,
+    pub filter: Filter,
+    pub sort: Option<(Sort, bool)>,
+    pub grouped: bool,
+    // Only the view is reordered. Numbering, overrides, and batch changes
+    // always use the original Explorer selection indices.
+    pub visible: Vec<usize>,
+    pub cursor: usize,
+    pub anchor: Option<usize>,
+    pub scroll: UniformListScrollHandle,
+    pub menu: Option<Menu>,
+    pub compact: bool,
+    pub differences: bool,
+    pub motion: bool,
+    pub diffs: HashMap<usize, diff::Difference>,
+    pub sidebar: f32,
+    pub ratio: f32,
+    pub drag: Option<Divider>,
+}
+
+impl Table {
+    pub fn new(count: usize, cx: &mut Context<PowerRename>) -> Self {
+        let mut input = |placeholder| {
+            cx.new(|cx| {
+                DialogTextInput::new(
+                    String::new(),
+                    placeholder,
+                    false,
+                    cx.focus_handle().tab_stop(true),
+                )
+                .without_border()
+            })
+        };
+        let search = input("Search names or patterns");
+        let edit = input("Proposed name");
+        cx.observe(&search, |this, input, cx| {
+            let query = input.read(cx).content().to_lowercase();
+            if this.table.query != query {
+                this.table.query = query;
+                this.refilter();
+                this.table
+                    .scroll
+                    .scroll_to_item_strict(0, ScrollStrategy::Top);
+                cx.notify();
+            }
+        })
+        .detach();
+        Self {
+            focus: cx.focus_handle().tab_stop(true),
+            search,
+            edit,
+            editing: None,
+            query: String::new(),
+            filter: Filter::All,
+            sort: None,
+            grouped: false,
+            visible: (0..count).collect(),
+            cursor: 0,
+            anchor: None,
+            scroll: UniformListScrollHandle::new(),
+            menu: None,
+            compact: false,
+            differences: false,
+            motion: true,
+            diffs: HashMap::new(),
+            sidebar: window::SIDEBAR_WIDTH,
+            ratio: 0.5,
+            drag: None,
+        }
+    }
+
+    pub fn row_height(&self, multiple_folders: bool) -> f32 {
+        let base = if self.compact { 36. } else { 44. };
+        base + if multiple_folders { 16. } else { 0. }
+    }
+
+    pub fn reveal(&self) {
+        if let Some(i) = self.visible.iter().position(|i| *i == self.cursor) {
+            self.scroll.scroll_to_item(i, ScrollStrategy::Top);
+        }
+    }
+}
+
+impl PowerRename {
+    pub fn clear_search(&mut self, cx: &mut Context<Self>) {
+        self.table.query.clear();
+        self.refilter();
+        self.table.search.update(cx, |input, cx| {
+            input.set_content(String::new(), false);
+            cx.notify();
+        });
+    }
+
+    pub fn after(&self, i: usize) -> &str {
+        self.displayed_rows()
+            .get(i)
+            .map_or(&self.items[i].entry.name, |r| &r.name)
+    }
+
+    pub fn has_issue(&self, i: usize) -> bool {
+        self.checked[i]
+            && self
+                .displayed_rows()
+                .get(i)
+                .is_some_and(|r| r.error.is_some() || r.name.is_empty())
+    }
+
+    pub fn changed(&self, i: usize) -> bool {
+        self.checked[i] && !self.has_issue(i) && self.after(i) != self.items[i].entry.name
+    }
+
+    pub fn refilter(&mut self) {
+        use Filter::*;
+        let t = &self.table;
+        let matcher = super::super::search::SearchMatcher::new(&t.query);
+        let mut visible: Vec<_> = (0..self.items.len())
+            .filter(|&i| {
+                let item = &self.items[i].entry;
+                let matches = match t.filter {
+                    All => true,
+                    Changed => self.changed(i),
+                    Unchanged => {
+                        self.checked[i] && !self.has_issue(i) && self.after(i) == item.name
+                    }
+                    Issues => self.has_issue(i),
+                    Empty => self.checked[i] && self.after(i).is_empty(),
+                    Selected => self.checked[i],
+                    Excluded => !self.checked[i],
+                    Files => !item.is_directory_like(),
+                    Folders => item.is_directory_like(),
+                    Edited => self.overrides.contains_key(&i),
+                };
+                matches && (matcher.matches(&item.name) || matcher.matches(self.after(i)))
+            })
+            .collect();
+        if let Some((column, desc)) = t.sort {
+            visible.sort_by_cached_key(|&i| match column {
+                Sort::Before => self.items[i].entry.name.to_lowercase(),
+                Sort::After => self.after(i).to_lowercase(),
+            });
+            if desc {
+                visible.reverse();
+            }
+        }
+        if t.grouped {
+            visible.sort_by_key(|&i| self.items[i].entry.path.parent());
+        }
+        if !visible.contains(&t.cursor) {
+            let old = t.visible.iter().position(|&i| i == t.cursor).unwrap_or(0);
+            self.table.cursor = visible.get(old).or(visible.last()).copied().unwrap_or(0);
+            self.table.anchor = None;
+        }
+        self.table.visible = visible;
+    }
+
+    pub fn set_filter(&mut self, filter: Filter) {
+        self.table.filter = filter;
+        self.refilter();
+        self.table.anchor = None;
+        self.table.cursor = self.table.visible.first().copied().unwrap_or(0);
+        self.table
+            .scroll
+            .scroll_to_item_strict(0, ScrollStrategy::Top);
+    }
+
+    pub fn select_row(&mut self, i: usize, extend: bool, cx: &mut Context<Self>) {
+        let t = &mut self.table;
+        let pos = |index| t.visible.iter().position(|&j| j == index);
+        if extend && let (Some(anchor), Some(end)) = (pos(t.anchor.unwrap_or(t.cursor)), pos(i)) {
+            let value = self.checked[t.visible[anchor]];
+            for &j in &t.visible[anchor.min(end)..=anchor.max(end)] {
+                self.checked[j] = value;
+            }
+        } else {
+            self.checked[i] = !self.checked[i];
+            t.anchor = Some(i);
+        }
+        t.cursor = i;
+        self.update_preview(cx);
+    }
+
+    pub fn menu(
+        &mut self,
+        entries: Vec<(String, Command)>,
+        position: Point<Pixels>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.table.menu = Some(Menu {
+            entries,
+            position,
+            index: 0,
+        });
+        self.table.focus.focus(w);
+        cx.notify();
+    }
+
+    pub fn row_menu(
+        &mut self,
+        i: usize,
+        point: Point<Pixels>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use Command::*;
+        self.table.cursor = i;
+        let mut entries = vec![
+            (
+                if self.checked[i] {
+                    "Exclude from rename"
+                } else {
+                    "Include in rename"
+                }
+                .into(),
+                Toggle(i),
+            ),
+            ("Edit proposed name…".into(), Edit(i)),
+        ];
+        if self.overrides.contains_key(&i) {
+            entries.push(("Reset proposed name".into(), Reset(i)));
+        }
+        entries.extend([
+            ("Copy original name".into(), CopyBefore(i)),
+            ("Copy proposed name".into(), CopyAfter(i)),
+            ("Copy full path".into(), CopyPath(i)),
+            ("Open item location".into(), Location(i)),
+        ]);
+        self.menu(entries, point, w, cx);
+    }
+
+    pub fn command(&mut self, action: Command, w: &mut Window, cx: &mut Context<Self>) {
+        use Command::*;
+        self.table.menu = None;
+        self.table.focus.focus(w);
+        cx.notify();
+        match action {
+            Filter(f) => {
+                self.set_filter(f);
+                return;
+            }
+            Motion => {
+                self.table.motion = !self.table.motion;
+                self.transition = None;
+                return;
+            }
+            Group => {
+                self.table.grouped = !self.table.grouped;
+                self.refilter();
+                return;
+            }
+            CopyBefore(i) | CopyAfter(i) | CopyPath(i) => {
+                let entry = &self.items[i].entry;
+                let value = match action {
+                    CopyBefore(_) => entry.name.clone(),
+                    CopyAfter(_) => self.after(i).to_owned(),
+                    _ => super::super::address_bar::format_address_path(
+                        &entry.path,
+                        cx.global::<crate::settings::SettingsState>()
+                            .value
+                            .view
+                            .address_slash,
+                    ),
+                };
+                cx.write_to_clipboard(ClipboardItem::new_string(value));
+                return;
+            }
+            Location(i) => {
+                let path = self.items[i].entry.path.clone();
+                if let Some(owner) = self.owner.upgrade()
+                    && let Some(parent) = path.parent()
+                {
+                    owner.update(cx, |view, cx| {
+                        view.navigate_to_directory_with_watcher_selecting(
+                            parent.to_path_buf(),
+                            super::super::navigation::HistoryMode::Record,
+                            vec![path.clone()],
+                            cx,
+                        )
+                    });
+                }
+                return;
+            }
+            Edit(i) => {
+                let name = self
+                    .overrides
+                    .get(&i)
+                    .cloned()
+                    .unwrap_or_else(|| self.after(i).to_owned());
+                self.table.editing = Some(i);
+                self.table.edit.update(cx, |input, cx| {
+                    input.set_content(name, true);
+                    input.focus_handle(cx).focus(w);
+                    cx.notify();
+                });
+                return;
+            }
+            Reset(i) => {
+                self.overrides.remove(&i);
+            }
+            ClearEdits => self.overrides.clear(),
+            Toggle(i) => {
+                self.select_row(i, false, cx);
+                return;
+            }
+            Select(value) => {
+                for &i in &self.table.visible {
+                    self.checked[i] = value;
+                }
+            }
+            Invert => {
+                for &i in &self.table.visible {
+                    self.checked[i] = !self.checked[i];
+                }
+            }
+            Changed => {
+                for &i in &self.table.visible {
+                    self.checked[i] = self.changed(i);
+                }
+            }
+            ExcludeIssues => {
+                for &i in &self.table.visible {
+                    if self.has_issue(i) {
+                        self.checked[i] = false;
+                    }
+                }
+            }
+            Resolve => {
+                if let Some(p) = &self.preview {
+                    self.overrides.extend(p.suggestions.clone());
+                    self.clear_search(cx);
+                    self.set_filter(super::table::Filter::All);
+                }
+            }
+        }
+        self.update_preview(cx);
+    }
+
+    pub fn finish_edit(&mut self, save: bool, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(i) = self.table.editing.take() {
+            if save {
+                let name = self.table.edit.read(cx).content().to_owned();
+                self.overrides.insert(i, name);
+                self.checked[i] = true;
+                self.update_preview(cx);
+            }
+            self.table.focus.focus(w);
+            cx.notify();
+        }
+    }
+}

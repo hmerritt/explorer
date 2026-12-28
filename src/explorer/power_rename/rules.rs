@@ -163,6 +163,7 @@ fn case(s: String, mode: Case) -> String {
 }
 
 fn place(s: &mut String, where_: Placement, at: usize, text: &str, separator: &str) {
+    let separator = if s.is_empty() { "" } else { separator };
     match where_ {
         Placement::Off => (),
         Placement::Prefix => s.insert_str(0, &format!("{text}{separator}")),
@@ -361,6 +362,24 @@ mod tests {
         rules.last = 0;
         rules.range = Some((1, 100));
         assert_eq!(output(&rules, "photo.jpg"), "New.jpg");
+    }
+
+    #[test]
+    fn rebuilding_empty_scope_does_not_leave_dangling_separators() {
+        for placement in [Placement::Prefix, Placement::Suffix, Placement::Insert] {
+            let rules = Rules {
+                first: 100,
+                number: placement,
+                start: 1,
+                pad: 3,
+                number_separator: "-".into(),
+                ..Default::default()
+            };
+            assert_eq!(output(&rules, "IMG.jpg"), "001.jpg");
+            let mut s = String::new();
+            place(&mut s, placement, 1, "2026", "-");
+            assert_eq!(s, "2026");
+        }
     }
 
     #[test]

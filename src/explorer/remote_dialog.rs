@@ -56,6 +56,7 @@ pub(super) struct DialogTextInput {
     placeholder: SharedString,
     password: bool,
     borderless: bool,
+    pass_vertical_keys: bool,
 }
 
 pub(super) fn open_remote_credentials_dialog(
@@ -466,7 +467,13 @@ impl DialogTextInput {
             placeholder: SharedString::from(placeholder),
             password,
             borderless: false,
+            pass_vertical_keys: false,
         }
+    }
+
+    pub(super) fn pass_vertical_keys(mut self, enabled: bool) -> Self {
+        self.pass_vertical_keys = enabled;
+        self
     }
 
     pub(super) fn without_border(mut self) -> Self {
@@ -723,7 +730,9 @@ impl Render for DialogTextInput {
             .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(Self::undo))
             .on_action(cx.listener(Self::redo))
-            .on_action(cx.listener(Self::noop))
+            .when(!self.pass_vertical_keys, |d| {
+                d.on_action(cx.listener(Self::noop))
+            })
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
             .on_mouse_move(cx.listener(Self::mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))

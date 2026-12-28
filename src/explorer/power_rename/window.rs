@@ -5,11 +5,12 @@ use crate::explorer::{
     tooltip::{explorer_tooltip, middle_ellipsized_text},
 };
 use gpui::{
-    AnyElement, ClickEvent, Div, FontWeight, HighlightStyle, Hsla, KeyDownEvent, Stateful,
-    StyledText, div, rgb, uniform_list,
+    AnyElement, ClickEvent, ClipboardItem, CursorStyle, Div, FontWeight, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, Stateful, div, px, rgb, uniform_list,
 };
-use std::ops::Range;
-use unicode_segmentation::UnicodeSegmentation;
+
+use super::table::{Command, Divider, Filter, Sort};
+mod preview;
 
 const TEXT: u32 = 0x1a1a1a;
 const MUTED: u32 = 0x616161;
@@ -18,8 +19,9 @@ const BORDER: u32 = 0xe1e1e1;
 const ERROR: u32 = 0xb32628;
 const WHITE: u32 = 0xffffff;
 const STACKED_WIDTH: f32 = 800.;
-const SIDEBAR_WIDTH: f32 = 354.;
-const LIFT_DURATION: Duration = Duration::from_millis(150);
+pub(super) const SIDEBAR_WIDTH: f32 = 354.;
+const LIFT_DURATION: Duration = Duration::from_millis(175);
+const TINT_DURATION: Duration = Duration::from_millis(290);
 const SECTIONS: [&str; 7] = [
     "Regex",
     "Replace",
@@ -29,80 +31,6 @@ const SECTIONS: [&str; 7] = [
     "Date",
     "Numbering",
 ];
-
-// Match graphemes, then return UTF-8 byte ranges for GPUI. Most typing changes
-// only one span. A longest common subsequence keeps the text between separate
-// edits (e.g. replacing every occurrence) out of the highlight.
-fn changed_ranges(previous: &str, current: &str) -> Vec<Range<usize>> {
-    let old: Vec<_> = previous.graphemes(true).collect();
-    let new: Vec<_> = current.grapheme_indices(true).collect();
-    let start = old
-        .iter()
-        .zip(&new)
-        .take_while(|(a, (_, b))| *a == b)
-        .count();
-    let tail = old[start..]
-        .iter()
-        .rev()
-        .zip(new[start..].iter().rev())
-        .take_while(|(a, (_, b))| *a == b)
-        .count();
-    let old = &old[start..old.len() - tail];
-    let new = &new[start..new.len() - tail];
-    if new.is_empty() {
-        return Vec::new();
-    }
-    // Invalid replacement strings can be much longer than a filesystem name.
-    if old.is_empty() || old.len() > 255 || new.len() > 255 {
-        let (end, last) = new[new.len() - 1];
-        return std::iter::once(new[0].0..end + last.len()).collect();
-    }
-    let stride = new.len() + 1;
-    let mut lengths = vec![0u16; (old.len() + 1) * stride];
-    for i in (0..old.len()).rev() {
-        for j in (0..new.len()).rev() {
-            let k = i * stride + j;
-            lengths[k] = if old[i] == new[j].1 {
-                1 + lengths[k + stride + 1]
-            } else {
-                lengths[k + stride].max(lengths[k + 1])
-            };
-        }
-    }
-    let mut ranges: Vec<Range<usize>> = Vec::new();
-    let mut i = 0;
-    for (j, &(offset, grapheme)) in new.iter().enumerate() {
-        while i < old.len()
-            && old[i] != grapheme
-            && lengths[i * stride + j] == lengths[(i + 1) * stride + j]
-        {
-            i += 1;
-        }
-        if i < old.len() && old[i] == grapheme {
-            i += 1;
-        } else if let Some(last) = ranges.last_mut().filter(|r| r.end == offset) {
-            last.end += grapheme.len();
-        } else {
-            ranges.push(offset..offset + grapheme.len());
-        }
-    }
-    ranges
-}
-
-fn highlighted_text(
-    label: gpui::SharedString,
-    ranges: Vec<Range<usize>>,
-    strength: f32,
-) -> StyledText {
-    if ranges.is_empty() {
-        return StyledText::new(label);
-    }
-    let style = HighlightStyle {
-        background_color: Some(Hsla::from(rgb(ACCENT)).alpha(0.18 * strength)),
-        ..Default::default()
-    };
-    StyledText::new(label).with_highlights(ranges.into_iter().map(|r| (r, style)))
-}
 
 fn column() -> Div {
     div().flex().flex_col().min_w(px(0.))
@@ -130,6 +58,10 @@ fn heading(label: impl Into<gpui::SharedString>) -> Div {
         .font_weight(FontWeight::SEMIBOLD)
         .child(label.into())
 }
+fn glyph(icon: &'static str) -> Div {
+    div().font(nav_icon_font()).text_size(px(13.)).child(icon)
+}
+
 fn check(value: bool) -> Div {
     checkbox(Some(value))
 }
@@ -193,7 +125,11 @@ impl Form {
         let parts = |fields: &[(&str, &str)]| {
             let values = fields
                 .iter()
-                .filter(|(_, id)| !text(id).is_empty())
+                .filter(|(_, id)| {
+                    !text(id).is_empty()
+                        && !(matches!(*id, "first" | "last")
+                            && text(id).trim().parse::<usize>() == Ok(0))
+                })
                 .map(|(label, id)| format!("{label} {}", text(id)))
                 .collect::<Vec<_>>();
             (!values.is_empty()).then(|| values.join(", "))
@@ -241,6 +177,44 @@ impl Form {
 }
 
 impl PowerRename {
+    fn sync_inputs(&mut self, cx: &mut Context<Self>) {
+        for (&id, input) in &self.inputs {
+            let value = &self.form.text[id];
+            if input.read(cx).content() != value {
+                input.update(cx, |input, cx| {
+                    input.set_content(value.clone(), false);
+                    cx.notify();
+                });
+            }
+        }
+        self.update_preview(cx);
+    }
+
+    fn reset_all(&mut self, cx: &mut Context<Self>) {
+        for i in 0..SECTIONS.len() {
+            self.form.reset(i);
+        }
+        self.form.scope = Scope::Name;
+        self.form.match_case = false;
+        self.form.all = true;
+        self.overrides.clear();
+        self.sync_inputs(cx);
+    }
+
+    fn step(&mut self, id: &'static str, delta: i64, cx: &mut Context<Self>) {
+        let min = match id {
+            "start" | "step" => i64::MIN,
+            "from" | "to" | "at" | "date_at" | "num_at" => 1,
+            _ => 0,
+        };
+        let n = self.form.text[id].trim().parse::<i64>().unwrap_or(0);
+        let value = n
+            .saturating_add(delta)
+            .clamp(min, if id == "pad" { 255 } else { i64::MAX });
+        self.form.text.insert(id, value.to_string());
+        self.sync_inputs(cx);
+    }
+
     fn control(
         &mut self,
         id: &'static str,
@@ -263,7 +237,7 @@ impl PowerRename {
             .border_1()
             .border_color(gpui::transparent_black())
             .hover(move |s| {
-                s.bg(rgb(if id == "power-apply" {
+                s.bg(rgb(if matches!(id, "power-apply" | "edit-save") {
                     0x1976c6
                 } else if selected {
                     0xd6ebfc
@@ -272,7 +246,7 @@ impl PowerRename {
                 }))
             })
             .active(move |s| {
-                s.bg(rgb(if id == "power-apply" {
+                s.bg(rgb(if matches!(id, "power-apply" | "edit-save") {
                     0x3184cd
                 } else if selected {
                     0xc4e0f9
@@ -298,18 +272,37 @@ impl PowerRename {
         cx: &mut Context<Self>,
     ) -> Div {
         let mut row = line().gap(px(4.)).flex_wrap();
-        for &(id, label, value) in options {
+        for (current, &(id, label, value)) in options.iter().enumerate() {
             let active = *get(&mut self.form) == value;
+            let focus = self
+                .controls
+                .entry(id)
+                .or_insert_with(|| cx.focus_handle())
+                .clone()
+                .tab_stop(active);
+            self.controls.insert(id, focus);
+            let prev = options[(current + options.len() - 1) % options.len()];
+            let next = options[(current + 1) % options.len()];
             row = row.child(
                 self.control(id, active, cx, move |this, _, cx| {
-                    *get(&mut this.form) = value;
-                    if !this.keyboard_focus && id.starts_with("date-") {
-                        this.body.scroll_to_item(5);
-                    } else if !this.keyboard_focus && id.starts_with("num-") {
-                        this.body.scroll_to_item(6);
+                    if *get(&mut this.form) == value {
+                        return;
                     }
+                    *get(&mut this.form) = value;
                     this.update_preview(cx);
                 })
+                .on_key_down(cx.listener(move |this, e: &KeyDownEvent, w, cx| {
+                    let target = match e.keystroke.key.as_str() {
+                        "left" | "up" => prev,
+                        "right" | "down" => next,
+                        _ => return,
+                    };
+                    this.keyboard_focus = true;
+                    this.controls[target.0].focus(w);
+                    *get(&mut this.form) = target.2;
+                    this.update_preview(cx);
+                    cx.stop_propagation();
+                }))
                 .px(px(8.))
                 .h(px(28.))
                 .border_color(rgb(BORDER))
@@ -325,82 +318,206 @@ impl PowerRename {
         row
     }
 
-    fn field(&self, id: &'static str, label: &'static str, w: &Window, cx: &App) -> Div {
+    fn field(&self, id: &'static str, label: &'static str, w: &Window, cx: &Context<Self>) -> Div {
         let input = self.inputs[id].clone();
         let focus = input.read(cx).focus_handle(cx);
         let focused = focus.is_focused(w);
-        self.tab_stops
-            .track(column(), focus.clone())
-            .flex_1()
-            .gap(px(3.))
-            .when(!label.is_empty(), |d| d.child(caption(label)))
+        let numeric = numeric_field(id);
+        let issue = self.issue.as_ref().filter(|issue| issue.field == id);
+        let invalid = issue.is_some_and(|issue| !issue.incomplete);
+        let field = column()
+            .id((
+                "rename-field",
+                FIELDS.iter().position(|f| f.0 == id).unwrap(),
+            ))
+            .debug_selector(move || format!("power-rename-{id}"))
+            .border_1()
+            .rounded(px(4.))
+            .overflow_hidden()
+            .border_color(rgb(if invalid { ERROR } else { BORDER }))
+            .bg(rgb(WHITE))
+            .on_click({
+                let focus = focus.clone();
+                move |_, w, _| focus.focus(w)
+            })
+            .child(
+                line()
+                    .gap(px(0.))
+                    .child(div().flex_1().min_w(px(0.)).child(input))
+                    .when(numeric, |mut d| {
+                        for (n, delta) in [-1, 1].into_iter().enumerate() {
+                            d = d.child(
+                                div()
+                                    .id((id, n))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .w(px(23.))
+                                    .h(px(26.))
+                                    .rounded(px(3.))
+                                    .hover(|s| s.bg(rgb(0xeeeeee)))
+                                    .active(|s| s.bg(rgb(BORDER)))
+                                    .child(glyph(if delta < 0 { "\u{E738}" } else { "\u{E710}" }))
+                                    .on_click(cx.listener(move |this, ev: &ClickEvent, w, cx| {
+                                        this.inputs[id].read(cx).focus_handle(cx).focus(w);
+                                        this.step(
+                                            id,
+                                            delta * if ev.modifiers().shift { 10 } else { 1 },
+                                            cx,
+                                        );
+                                        cx.stop_propagation();
+                                    })),
+                            );
+                        }
+                        d
+                    }),
+            )
             .child(
                 div()
-                    .id((
-                        "rename-field",
-                        FIELDS.iter().position(|f| f.0 == id).unwrap(),
-                    ))
-                    .debug_selector(move || format!("power-rename-{id}"))
-                    .border_1()
-                    .rounded(px(4.))
-                    .overflow_hidden()
-                    .border_color(rgb(BORDER))
-                    .bg(rgb(WHITE))
-                    .on_click(move |_, w, _| focus.focus(w))
-                    .child(input)
-                    .child(
-                        div()
-                            .w_full()
-                            .h(px(2.))
-                            .when(!focused, |d| d.border_t_1().border_color(rgb(WHITE)))
-                            .bg(rgb(if focused { ACCENT } else { 0x888888 })),
-                    ),
-            )
+                    .w_full()
+                    .h(px(2.))
+                    .when(!focused && !invalid, |d| {
+                        d.border_t_1().border_color(rgb(WHITE))
+                    })
+                    .bg(rgb(if invalid {
+                        ERROR
+                    } else if focused {
+                        ACCENT
+                    } else {
+                        0x888888
+                    })),
+            );
+        self.tab_stops
+            .track(column(), focus)
+            .flex_1()
+            .gap(px(4.))
+            .when(!label.is_empty(), |d| d.child(caption(label)))
+            .child(field)
+            .when_some(issue, |d, issue| {
+                d.child(caption(issue.message.clone()).when(invalid, |d| d.text_color(rgb(ERROR))))
+            })
     }
 
     fn section(&mut self, i: usize, w: &Window, cx: &mut Context<Self>) -> Div {
         let open = self.sections[i];
         let summary = self.form.summary(i);
-        let top = self
-            .control(SECTIONS[i], false, cx, move |this, _, cx| {
+        const TOGGLES: [&str; 7] = [
+            "enable-regex",
+            "enable-replace",
+            "enable-case",
+            "enable-remove",
+            "enable-add",
+            "enable-date",
+            "enable-number",
+        ];
+        const RESETS: [&str; 7] = [
+            "reset-regex",
+            "reset-replace",
+            "reset-case",
+            "reset-remove",
+            "reset-add",
+            "reset-date",
+            "reset-number",
+        ];
+        let disabled = self.form.disabled[i];
+        let configured = summary.is_some()
+            || disabled
+            || FIELDS.iter().any(|&(id, value, _)| {
+                SECTION_FIELDS[i].contains(&id) && self.form.text[id] != value
+            });
+        let invalid = self
+            .issue
+            .as_ref()
+            .is_some_and(|e| SECTION_FIELDS[i].contains(&e.field) && !e.incomplete);
+        let mut top = self
+            .control(SECTIONS[i], false, cx, move |this, w, cx| {
                 this.sections[i] = !this.sections[i];
+                this.controls[SECTIONS[i]].focus(w);
                 if this.sections[i] && !this.keyboard_focus {
-                    this.body.scroll_to_item(i)
+                    this.body.scroll_to_item(i);
                 }
                 cx.notify();
             })
-            .flex_none()
-            .w_full()
+            .flex_1()
+            .min_w(px(0.))
             .h(px(36.))
-            .px(px(11.))
-            .gap(px(8.))
-            .child(heading(SECTIONS[i]).flex_none())
-            .child(div().flex_1())
-            .when_some(summary, |d, summary| {
-                let label = if open {
-                    "On".to_owned()
-                } else {
-                    summary.clone()
-                };
-                d.child(
-                    caption(label)
-                        .min_w(px(0.))
-                        .truncate()
-                        .text_color(rgb(ACCENT)),
-                )
-                .tooltip(explorer_tooltip(summary))
-            })
+            .px(px(8.))
+            .gap(px(7.))
             .child(
-                div()
-                    .font(nav_icon_font())
-                    .text_size(px(11.))
-                    .child(if open { "\u{E70E}" } else { "\u{E70D}" }),
-            );
-        let card = group().flex_none().child(top);
+                glyph(if open { "\u{E70D}" } else { "\u{E76C}" })
+                    .text_size(px(10.))
+                    .text_color(rgb(MUTED)),
+            )
+            .child(
+                heading(SECTIONS[i])
+                    .flex_none()
+                    .when(disabled, |d| d.text_color(rgb(MUTED))),
+            )
+            .child(div().flex_1());
+        if let Some(info) = summary {
+            top = top
+                .tooltip(explorer_tooltip(info.clone()))
+                .when(!open && !invalid, |d| {
+                    d.child(
+                        caption(info)
+                            .min_w(px(0.))
+                            .truncate()
+                            .text_color(rgb(if disabled { MUTED } else { ACCENT })),
+                    )
+                });
+        }
+        if invalid {
+            top = top.child(caption("Check rule").text_color(rgb(ERROR)));
+        }
+        let mut header = line()
+            .gap(px(2.))
+            .flex_none()
+            .px(px(3.))
+            .h(px(38.))
+            .child(top);
+        if configured {
+            header = header
+                .child(
+                    self.control(RESETS[i], false, cx, move |this, w, cx| {
+                        this.form.reset(i);
+                        this.controls[SECTIONS[i]].focus(w);
+                        this.sync_inputs(cx);
+                    })
+                    .size(px(28.))
+                    .justify_center()
+                    .child(glyph("\u{E72C}").text_color(rgb(MUTED)))
+                    .tooltip(explorer_tooltip(format!("Reset {}", SECTIONS[i]))),
+                )
+                .child(
+                    self.control(TOGGLES[i], false, cx, move |this, _, cx| {
+                        this.form.disabled[i] = !this.form.disabled[i];
+                        this.update_preview(cx);
+                    })
+                    .size(px(28.))
+                    .justify_center()
+                    .child(check(!disabled))
+                    .tooltip(explorer_tooltip(format!(
+                        "{} {}",
+                        if disabled { "Enable" } else { "Disable" },
+                        SECTIONS[i]
+                    ))),
+                );
+        }
+        let card = group()
+            .flex_none()
+            .when(invalid, |d| d.border_color(rgb(ERROR)))
+            .child(header);
         if !open {
             return card;
         }
-        let content = column().p(px(12.)).gap(px(8.));
+        let content = column()
+            .p(px(12.))
+            .gap(px(10.))
+            .border_t_1()
+            .border_color(rgb(0xeeeeee))
+            .when(disabled, |d| {
+                d.child(caption("Paused · Enable to apply these edits."))
+            });
         let body = match i {
             0 => content
                 .child(self.field("pattern", "Match", w, cx))
@@ -577,189 +694,123 @@ impl PowerRename {
             )
     }
 
-    fn preview_row(&self, i: usize, w: &Window, cx: &Context<Self>) -> AnyElement {
-        let item = &self.items[i].entry;
-        let row = self.displayed_rows().get(i);
-        let checked = self.checked[i];
-        let error = row.and_then(|row| row.error.clone());
-        let after = row.map_or(item.name.as_str(), |r| r.name.as_str());
-        let changed = checked && !after.is_empty() && after != item.name;
-        let before = &item.name;
-        let path = folder_address(&item.path, cx);
-        let tip = if let Some(e) = &error {
-            format!("{path}\n{before} → {after}\n{e}")
-        } else {
-            format!("{path}\n{before} → {after}")
-        };
-        // Subtract the pane padding, border, row padding, checkbox and gaps.
-        let width = f32::from(w.viewport_size().width);
-        let pane = if width < STACKED_WIDTH {
-            width
-        } else {
-            width - SIDEBAR_WIDTH - 1.
-        };
-        let row_width = pane - 40. - 2. - 24. - 17. - 8.;
-        let cell_width = (row_width - 8.) / 2.;
-        let font = crate::settings::current_app_font(cx);
-        let before_label = middle_ellipsized_text(before, cell_width, &font, 13., w);
-        let mut after_font = font.clone();
-        if changed {
-            after_font.weight = FontWeight::SEMIBOLD;
-        }
-        let after_label = middle_ellipsized_text(after, cell_width, &after_font, 13., w);
-        let mut lift = 0.;
-        let mut before_ranges = Vec::new();
-        let mut after_ranges = Vec::new();
-        if let Some((start, previous)) = &self.transition
-            && previous[i].name != after
-        {
-            let elapsed = cx.background_executor().now().duration_since(*start);
-            let remaining = (1. - elapsed.as_secs_f32() / LIFT_DURATION.as_secs_f32()).max(0.);
-            lift = remaining * remaining;
-            after_ranges = changed_ranges(&previous[i].name, &after_label);
-            // A deletion has no new glyph to tint. Show the removed characters
-            // in Before when it is the name from which we just removed them.
-            if after_ranges.is_empty() && previous[i].name == *before {
-                before_ranges = changed_ranges(after, &before_label);
-            }
-        }
-        let has_error = error.is_some();
-        column()
-            .id(("power-row", i))
-            .debug_selector(move || format!("power-row-{i}"))
-            .w_full()
-            .h(px(if self.multiple_folders { 65. } else { 48. }))
-            .justify_center()
-            .px(px(12.))
-            .border_t_1()
-            .border_color(rgb(BORDER))
-            .when(has_error, |d| d.bg(rgb(0xfff3f2)))
-            .hover(move |s| s.bg(rgb(if has_error { 0xffe5e3 } else { 0xe5f1fb })))
-            .tooltip(explorer_tooltip(tip))
-            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                this.checked[i] = !this.checked[i];
-                this.update_preview(cx);
-            }))
-            .child(
-                line()
-                    .child(check(checked))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .truncate()
-                            .text_color(rgb(if checked { TEXT } else { MUTED }))
-                            .child(highlighted_text(before_label, before_ranges, lift)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .truncate()
-                            .text_color(rgb(if error.is_some() {
-                                ERROR
-                            } else if changed {
-                                ACCENT
-                            } else {
-                                MUTED
-                            }))
-                            .when(changed, |d| d.font_weight(FontWeight::SEMIBOLD))
-                            .when(lift > 0., |d| {
-                                d.relative().top(px(2. * lift)).opacity(1. - 0.27 * lift)
-                            })
-                            .child(highlighted_text(after_label, after_ranges, lift)),
-                    ),
-            )
-            .when(self.multiple_folders, |d| {
-                d.child(
-                    caption(middle_ellipsized_text(&path, row_width, &font, 12., w))
-                        .pl(px(25.))
-                        .truncate(),
-                )
-            })
-            .when_some(error, |d, e| {
-                d.child(caption(e).pl(px(25.)).text_color(rgb(ERROR)).truncate())
-            })
-            .into_any_element()
-    }
-
-    fn preview_list(&mut self, cx: &mut Context<Self>) -> Div {
-        let count = self.checked.iter().filter(|b| **b).count();
-        let all = count == self.items.len();
-        let toggle = self
-            .control("power-toggle-all", false, cx, move |this, _, cx| {
-                this.checked.fill(!all);
-                this.update_preview(cx);
-            })
-            .child(checkbox((all || count == 0).then_some(all)))
-            .tooltip(explorer_tooltip(if all {
-                "Clear all"
-            } else {
-                "Select all"
-            }));
-        column()
-            .min_h(px(0.))
-            .gap(px(10.))
-            .child(
-                line()
-                    .child(heading("Preview").flex_1())
-                    .child(caption(format!("{count} of {} selected", self.items.len()))),
-            )
-            .child(
-                group()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .overflow_hidden()
-                    .child(
-                        line()
-                            .pl(px(11.))
-                            .pr(px(12.))
-                            .h(px(38.))
-                            .flex_none()
-                            .child(toggle.mr(px(-1.)))
-                            .child(caption("Before").flex_1())
-                            .child(caption("After").flex_1()),
-                    )
-                    .child(
-                        uniform_list(
-                            "power-rename-preview",
-                            self.items.len(),
-                            cx.processor(|this, range: Range<usize>, w, cx| {
-                                range.map(|i| this.preview_row(i, w, cx)).collect()
-                            }),
-                        )
-                        .flex_1()
-                        .min_h(px(0.))
-                        .w_full(),
-                    ),
-            )
-    }
-
     fn cancel(&mut self, _: &RenameCancel, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.busy {
+        if self.table.editing.is_some() {
+            self.finish_edit(false, window, cx);
+        } else if self
+            .table
+            .search
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window)
+            && !self.table.query.is_empty()
+        {
+            self.clear_search(cx);
+        } else if !self.busy {
             window.remove_window()
         }
         cx.stop_propagation();
     }
 
     fn key_down(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
-        match e.keystroke.key.as_str() {
-            "escape" if !self.busy => w.remove_window(),
-            "tab" => {
-                if e.keystroke.modifiers.shift {
-                    w.focus_prev()
-                } else {
-                    w.focus_next()
-                }
-                self.keyboard_focus = true;
-                if self.editor_focus.contains_focused(w, cx) {
-                    self.tab_stops.reveal(w, &self.body);
-                }
-                cx.notify();
-            }
-            _ => return,
+        if self.busy {
+            return;
         }
+        let key = e.keystroke.key.as_str();
+        let m = e.keystroke.modifiers;
+        let primary = m.control || m.platform;
+        if self.table.editing.is_some() {
+            match key {
+                "escape" => self.finish_edit(false, w, cx),
+                "tab" => {
+                    let handles = [
+                        self.table.edit.read(cx).focus_handle(cx),
+                        self.controls["edit-cancel"].clone(),
+                        self.controls["edit-save"].clone(),
+                    ];
+                    let i = handles.iter().position(|h| h.is_focused(w)).unwrap_or(0);
+                    handles[(i + if m.shift { 2 } else { 1 }) % 3].focus(w);
+                }
+                _ => return,
+            }
+        } else if !self.table_key(e, w, cx) {
+            match key {
+                "escape" => self.cancel(&RenameCancel, w, cx),
+                "f" if primary => self.table.search.read(cx).focus_handle(cx).focus(w),
+                "enter" if primary => self.submit(w, cx),
+                "f5" => self.update_preview(cx),
+                "up" | "down" => {
+                    let Some((&id, _)) = self.inputs.iter().find(|(id, input)| {
+                        numeric_field(id) && input.read(cx).focus_handle(cx).is_focused(w)
+                    }) else {
+                        return;
+                    };
+                    let step = if m.shift { 10 } else { 1 };
+                    self.step(id, if key == "up" { step } else { -step }, cx);
+                }
+                "left" | "right" => {
+                    let Some(i) = SECTIONS
+                        .iter()
+                        .position(|id| self.controls.get(id).is_some_and(|f| f.is_focused(w)))
+                    else {
+                        return;
+                    };
+                    self.sections[i] = key == "right";
+                }
+                "tab" => {
+                    if m.shift {
+                        w.focus_prev()
+                    } else {
+                        w.focus_next()
+                    }
+                    if self.editor_focus.contains_focused(w, cx) {
+                        self.tab_stops.reveal(w, &self.body);
+                    }
+                    if self.table.focus.is_focused(w) {
+                        self.table.reveal();
+                    }
+                }
+                _ => return,
+            }
+        }
+        self.keyboard_focus = true;
+        cx.notify();
         cx.stop_propagation();
+    }
+
+    fn commit_input(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.table.editing.is_some() {
+            self.finish_edit(true, w, cx);
+        } else if self.table.search.read(cx).focus_handle(cx).is_focused(w) {
+            self.table.focus.focus(w);
+            self.keyboard_focus = true;
+            self.table.reveal();
+            cx.notify();
+        } else {
+            self.submit(w, cx);
+        }
+    }
+
+    fn show_issue(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(issue) = &self.issue {
+            let i = SECTION_FIELDS
+                .iter()
+                .position(|fields| fields.contains(&issue.field))
+                .unwrap();
+            self.sections[i] = true;
+            self.inputs[issue.field].read(cx).focus_handle(cx).focus(w);
+            self.body.scroll_to_item(i);
+            self.reveal_field = true;
+        } else if self
+            .preview
+            .as_ref()
+            .is_some_and(|p| p.errors > 0 || p.has_empty_names)
+        {
+            self.clear_search(cx);
+            self.set_filter(Filter::Issues);
+            self.table.focus.focus(w);
+        }
+        cx.notify();
     }
 }
 
@@ -789,10 +840,27 @@ impl Render for PowerRename {
                     cx.notify();
                 }
             }))
+            .on_mouse_move(cx.listener(Self::resize))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.table.drag.take().is_some() {
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.table.drag.take().is_some() {
+                        cx.notify();
+                    }
+                }),
+            )
             .on_key_down(cx.listener(Self::key_down))
             .on_action(cx.listener(Self::cancel))
             .on_action(cx.listener(|this, _: &RenameCommit, w, cx| {
-                this.submit(w, cx);
+                this.commit_input(w, cx);
                 cx.stop_propagation()
             }));
         if self.busy {
@@ -801,37 +869,27 @@ impl Render for PowerRename {
                 .items_center()
                 .child(heading("Renaming items…"));
         }
-        let (message, error) = if let Some(error) = self.error.as_ref() {
-            (error.clone(), true)
-        } else if let Some(p) = &self.preview {
-            if p.errors > 0 {
-                (
-                    if p.errors == 1 {
-                        "Fix or uncheck the highlighted row.".into()
-                    } else {
-                        format!("Fix or uncheck the {} highlighted rows.", p.errors)
-                    },
-                    true,
-                )
-            } else if p.has_empty_names {
-                ("Add text or uncheck items with empty names.".into(), false)
-            } else if p.changes.is_empty() {
-                ("No names will change.".into(), false)
-            } else {
-                (
-                    format!(
-                        "{} of {} names will change.",
-                        p.changes.len(),
-                        self.items.len()
-                    ),
-                    false,
-                )
-            }
-        } else {
+        let (message, error) = if let Some(e) = &self.error {
+            (
+                if self.issue.is_some() {
+                    format!("{e} · Showing previous preview")
+                } else {
+                    e.clone()
+                },
+                self.issue.as_ref().is_none_or(|i| !i.incomplete),
+            )
+        } else if self.preview.is_none() && (self.slow || self.last_summary.is_empty()) {
             ("Updating preview…".into(), false)
+        } else {
+            (
+                self.last_summary.clone(),
+                self.preview.as_ref().is_some_and(|p| p.errors > 0),
+            )
         };
         if let Some((start, _)) = &self.transition {
-            if cx.background_executor().now().duration_since(*start) < LIFT_DURATION {
+            if self.table.motion
+                && cx.background_executor().now().duration_since(*start) < TINT_DURATION
+            {
                 w.request_animation_frame();
             } else {
                 self.transition = None;
@@ -839,7 +897,10 @@ impl Render for PowerRename {
         }
         let ready = self.ready();
         self.tab_stops.0.borrow_mut().clear();
-        let editor = column()
+        let active = (0..SECTIONS.len())
+            .filter(|&i| !self.form.disabled[i] && self.form.summary(i).is_some())
+            .count();
+        let rules = column()
             .gap(px(8.))
             .children((0..SECTIONS.len()).map(|i| self.section(i, w, cx)))
             .id("power-rename-rules")
@@ -848,17 +909,53 @@ impl Render for PowerRename {
             .track_scroll(&self.body)
             .overflow_y_scroll()
             .min_h(px(0.))
-            .p(px(20.))
-            .py(px(12.))
+            .flex_1()
+            .px(px(16.))
+            .pb(px(12.));
+        if std::mem::take(&mut self.reveal_field) {
+            let stops = self.tab_stops.clone();
+            let body = self.body.clone();
+            w.on_next_frame(move |w, _| {
+                stops.reveal(w, &body);
+                w.refresh();
+            });
+        }
+        let short = stacked && w.viewport_size().height < px(570.);
+        let editor = column()
+            .min_h(px(0.))
             .flex_none()
-            .when(stacked, |d| d.flex_1().w_full())
-            .when(!stacked, |d| d.w(px(SIDEBAR_WIDTH)).h_full());
+            .gap(px(9.))
+            .pt(px(10.))
+            .when(stacked && !short, |d| d.flex_1().w_full())
+            .when(short, |d| d.h(px(110.)).w_full().pt(px(4.)).gap(px(4.)))
+            .when(!stacked, |d| d.w(px(self.sidebar(w))).h_full())
+            .child(
+                line()
+                    .flex_none()
+                    .px(px(16.))
+                    .h(px(28.))
+                    .child(heading("Rules"))
+                    .child(caption(format!("{active} active")).flex_1())
+                    .child(
+                        self.control("fold-rules", false, cx, |this, _, _| {
+                            let expand = !this.sections.iter().any(|s| *s);
+                            this.sections.fill(expand);
+                        })
+                        .px(px(6.))
+                        .h(px(28.))
+                        .child(if self.sections.iter().any(|s| *s) {
+                            "Collapse all"
+                        } else {
+                            "Expand all"
+                        }),
+                    ),
+            )
+            .child(rules);
         let options = self.options(cx);
         let list = self
-            .preview_list(cx)
+            .preview_list(w, cx)
             .flex_1()
-            .p(px(20.))
-            .when(stacked, |d| d.pt(px(10.)));
+            .py(px(if short { 4. } else { 10. }));
         let cancel = self
             .control("power-cancel", false, cx, |_, w, _| w.remove_window())
             .justify_center()
@@ -885,99 +982,206 @@ impl Render for PowerRename {
         };
         let label = middle_ellipsized_text(
             &path,
-            f32::from(w.viewport_size().width) - 206.,
+            f32::from(w.viewport_size().width) - 212.,
             &crate::settings::current_app_font(cx),
-            12.,
+            13.,
             w,
         );
-        root.child(
-            line()
+        let path_text = path.clone();
+        let reset = self
+            .control("reset-all", false, cx, |this, _, cx| this.reset_all(cx))
+            .h(px(30.))
+            .px(px(9.))
+            .gap(px(7.))
+            .border_color(rgb(BORDER))
+            .bg(rgb(WHITE))
+            .child(glyph("\u{E72C}"))
+            .child("Reset all")
+            .tooltip(explorer_tooltip("Reset rules and manual edits"));
+        let mut header = line()
+            .flex_none()
+            .px(px(16.))
+            .py(px(8.))
+            .bg(rgb(WHITE))
+            .border_b_1()
+            .border_color(rgb(BORDER))
+            .child(glyph("\u{E8B7}").text_color(rgb(MUTED)));
+        if self.multiple_folders {
+            header = header.child(div().flex_1().child(path));
+        } else {
+            header = header.child(
+                self.control("power-folder", false, cx, move |_, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(path_text.clone()))
+                })
+                .flex_1()
+                .min_w(px(0.))
+                .h(px(30.))
+                .px(px(4.))
+                .child(div().truncate().child(label))
+                .tooltip(explorer_tooltip(format!("{path}\nCopy folder path"))),
+            );
+        }
+        let divider = if stacked {
+            div()
+                .h(px(1.))
+                .bg(rgb(BORDER))
                 .flex_none()
-                .px(px(20.))
-                .py(px(14.))
-                .border_b_1()
-                .border_color(rgb(BORDER))
-                .child(
-                    div()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_size(px(18.))
-                        .line_height(px(24.))
-                        .child("Power Rename"),
-                )
-                .child(
-                    caption(label)
-                        .id("power-folder")
-                        .tooltip(explorer_tooltip(path))
-                        .ml(px(6.))
-                        .truncate(),
-                ),
-        )
-        .child(options)
-        .child(
+                .into_any_element()
+        } else {
+            self.divider(Divider::Sidebar, cx).into_any_element()
+        };
+        let mut footer = line()
+            .flex_none()
+            .px(px(16.))
+            .py(px(10.))
+            .bg(rgb(0xf9f9f9))
+            .border_t_1()
+            .border_color(rgb(BORDER));
+        let actionable = self.issue.is_some()
+            || self
+                .preview
+                .as_ref()
+                .is_some_and(|p| p.errors > 0 || p.has_empty_names);
+        let hidden = if ready && self.table.visible.len() != self.items.len() {
+            let shown = self
+                .table
+                .visible
+                .iter()
+                .filter(|&&i| self.changed(i))
+                .count();
+            self.preview
+                .as_ref()
+                .unwrap()
+                .changes
+                .len()
+                .saturating_sub(shown)
+        } else {
+            0
+        };
+        let message = if hidden > 0 {
+            format!(
+                "{hidden} {} hidden by filters · Show all",
+                if hidden == 1 { "change" } else { "changes" }
+            )
+        } else {
+            message
+        };
+        let text = caption(message.clone())
+            .min_w(px(0.))
+            .truncate()
+            .when(error, |d| d.text_color(rgb(ERROR)));
+        footer = if hidden > 0 {
+            footer.child(
+                self.control("show-all", false, cx, |this, _, cx| {
+                    this.clear_search(cx);
+                    this.set_filter(Filter::All);
+                })
+                .flex_1()
+                .min_w(px(0.))
+                .h(px(30.))
+                .child(text.text_color(rgb(ACCENT)))
+                .tooltip(explorer_tooltip(message)),
+            )
+        } else if actionable {
+            footer.child(
+                self.control("power-message", false, cx, Self::show_issue)
+                    .flex_1()
+                    .min_w(px(0.))
+                    .h(px(30.))
+                    .child(text)
+                    .tooltip(explorer_tooltip(message)),
+            )
+        } else {
+            footer.child(
+                text.flex_1()
+                    .id("power-message")
+                    .tooltip(explorer_tooltip(message)),
+            )
+        };
+        if self
+            .preview
+            .as_ref()
+            .is_some_and(|p| !p.suggestions.is_empty())
+        {
+            footer = footer.child(
+                self.control("resolve", false, cx, |this, w, cx| {
+                    this.command(Command::Resolve, w, cx)
+                })
+                .h(px(30.))
+                .px(px(8.))
+                .child("Number conflicts")
+                .tooltip(explorer_tooltip(
+                    "Preview unique names for all conflicts in this batch",
+                )),
+            );
+        }
+        let action = if self.failure.is_some() && !self.partial_failure {
+            "Retry".to_owned()
+        } else if ready || (self.preview.is_none() && self.last_change_count > 0) {
+            format!("Rename {}", self.last_change_count)
+        } else {
+            "Rename".into()
+        };
+        let footer = footer.child(cancel).child(
+            rename
+                .min_w(px(98.))
+                .px(px(10.))
+                .h(px(32.))
+                .justify_center()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(WHITE))
+                .child(action),
+        );
+        let mut root = root.child(header.child(reset)).child(options).child(
             div()
                 .flex()
                 .flex_1()
                 .min_h(px(0.))
                 .when(stacked, |d| d.flex_col())
                 .child(editor)
-                .child(
-                    div()
-                        .flex_none()
-                        .bg(rgb(BORDER))
-                        .when(stacked, |d| d.h(px(1.)))
-                        .when(!stacked, |d| d.w(px(1.))),
-                )
+                .child(divider)
                 .child(list),
-        )
-        .child(
-            line()
-                .flex_none()
-                .px(px(20.))
-                .py(px(12.))
-                .bg(rgb(0xf9f9f9))
-                .border_t_1()
-                .border_color(rgb(BORDER))
-                .child(
-                    caption(message.clone())
-                        .id("power-message")
-                        .flex_1()
-                        .min_w(px(0.))
-                        .truncate()
-                        .tooltip(explorer_tooltip(message))
-                        .when(error, |d| d.text_color(rgb(ERROR))),
-                )
-                .child(cancel)
-                .child(
-                    rename
-                        .min_w(px(84.))
-                        .h(px(32.))
-                        .justify_center()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(WHITE))
-                        .child("Rename"),
-                ),
-        )
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::changed_ranges;
-
-    #[test]
-    fn highlights_only_new_graphemes_between_unchanged_spans() {
-        let highlighted = |old: &str, new: &str| {
-            changed_ranges(old, new)
-                .into_iter()
-                .map(|range| new[range].to_owned())
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(highlighted("Trip.jpg", "Trips.jpg"), ["s"]);
-        assert_eq!(highlighted("a-a.txt", "bb-bb.txt"), ["bb", "bb"]);
-        assert_eq!(highlighted("img_A.jpg", "IMG_A.JPG"), ["IMG", "JPG"]);
-        assert_eq!(highlighted("e👩.txt", "e\u{301}👩‍💻.txt"), ["e\u{301}👩‍💻"]);
-        assert!(highlighted("IMG_001.jpg", "001.jpg").is_empty());
-        assert!(highlighted("same", "same").is_empty());
-        assert!(highlighted("photo.jpg", "").is_empty());
+        );
+        if let Some(message) = self.failure.clone() {
+            let detail = if self.partial_failure {
+                "Some changes could not be restored. Reopen the selection."
+            } else {
+                "Rename failed. Review the refreshed preview."
+            };
+            root = root.child(
+                line()
+                    .flex_none()
+                    .px(px(16.))
+                    .py(px(6.))
+                    .bg(rgb(0xfff3f2))
+                    .child(
+                        column()
+                            .flex_1()
+                            .child(caption(detail).text_color(rgb(ERROR)))
+                            .child(
+                                caption(message.clone())
+                                    .truncate()
+                                    .id("failure-message")
+                                    .tooltip(explorer_tooltip(message.clone())),
+                            ),
+                    )
+                    .child(
+                        self.control("copy-error", false, cx, move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(message.clone()))
+                        })
+                        .px(px(6.))
+                        .child("Copy details"),
+                    )
+                    .when(!self.partial_failure, |d| {
+                        d.child(
+                            self.control("dismiss", false, cx, |this, _, _| this.failure = None)
+                                .size(px(26.))
+                                .justify_center()
+                                .child(glyph("\u{E711}")),
+                        )
+                    }),
+            );
+        }
+        root.child(footer).children(self.overlay(w, cx))
     }
 }

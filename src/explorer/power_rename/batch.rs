@@ -28,6 +28,7 @@ pub(super) struct Preview {
     pub changes: Vec<Change>,
     pub errors: usize,
     pub has_empty_names: bool,
+    pub suggestions: HashMap<usize, String>,
 }
 
 pub(super) struct Row {
@@ -38,7 +39,7 @@ pub(super) struct Row {
 impl Preview {
     #[cfg(test)]
     pub fn build(items: &[Source], checked: &[bool], rules: &Rules, now: NaiveDateTime) -> Self {
-        Self::generate(items, checked, rules, now, || false).unwrap()
+        Self::generate(items, checked, rules, now, &HashMap::new(), || false).unwrap()
     }
 
     pub fn generate(
@@ -46,6 +47,7 @@ impl Preview {
         checked: &[bool],
         rules: &Rules,
         now: NaiveDateTime,
+        overrides: &HashMap<usize, String>,
         cancelled: impl Fn() -> bool,
     ) -> Option<Self> {
         let mut counter = Counter::default();
@@ -69,7 +71,19 @@ impl Preview {
                     } else {
                         source.date(rules.source, now)
                     };
-                    row.name = rules.transform(entry, date, &mut counter)?;
+                    // Keep a manually edited row's place in the numbering sequence.
+                    let generated = rules.transform(entry, date, &mut counter);
+                    if let Some(name) = overrides.get(&index) {
+                        row.name.clone_from(name);
+                        if let Some(suffix) =
+                            super::super::rename::hidden_rename_suffix(entry, true)
+                            && !name.ends_with(&suffix)
+                        {
+                            return Err(format!("Keep the protected {suffix} extension."));
+                        }
+                    } else {
+                        row.name = generated?;
+                    }
                     if row.name.is_empty() {
                         // Leave the row editable, but never plan a move to an empty path.
                         has_empty_names = true;
@@ -99,6 +113,11 @@ impl Preview {
             rows.push(row);
         }
         let plan = check(&changes, cancelled)?;
+        let suggestions = plan
+            .suggestions
+            .into_iter()
+            .map(|(i, name)| (indices[i], name))
+            .collect();
         for (i, error) in plan.errors {
             rows[indices[i]].error = Some(error)
         }
@@ -108,6 +127,7 @@ impl Preview {
             changes,
             errors,
             has_empty_names,
+            suggestions,
         })
     }
 }
@@ -132,6 +152,7 @@ struct Plan {
     groups: Vec<Vec<usize>>,
     stage: HashSet<usize>,
     errors: HashMap<usize, String>,
+    suggestions: HashMap<usize, String>,
 }
 
 // Compare actual sibling names, including unchecked and hidden entries. MTP
@@ -165,6 +186,7 @@ fn check(changes: &[Change], cancelled: impl Fn() -> bool) -> Option<Plan> {
         groups: Vec::new(),
         stage: HashSet::new(),
         errors: HashMap::new(),
+        suggestions: HashMap::new(),
     };
     for (parent, group) in parents {
         if cancelled() {
@@ -213,6 +235,43 @@ fn check(changes: &[Change], cancelled: impl Fn() -> bool) -> Option<Plan> {
             if let Some(other) = outputs.insert(target, i) {
                 for row in [i, other] {
                     plan.errors.insert(row, "Duplicate target name.".into());
+                }
+            }
+        }
+        // Reserve original names and all proposals. Keep the first instance
+        // of a duplicate when possible. Suggestions are never applied implicitly.
+        if group.iter().any(|i| plan.errors.contains_key(i)) {
+            let mut reserved: HashSet<_> = names.iter().map(|n| key(parent, n)).collect();
+            reserved.extend(outputs.into_keys());
+            let mut next = HashMap::new();
+            for &i in &group {
+                let name = &changes[i].new;
+                let target = key(parent, name);
+                let taken = occupied.contains(&target);
+                let number = next.entry(target).or_insert(1usize);
+                if !taken && *number == 1 {
+                    *number = 2;
+                    continue;
+                }
+                if cancelled() {
+                    return None;
+                }
+                let (base, ext) = match name.rfind('.') {
+                    Some(dot) if dot > 0 || changes[i].old.ends_with(name) => name.split_at(dot),
+                    _ => (name.as_str(), ""),
+                };
+                *number = (*number).max(2);
+                loop {
+                    let candidate = if base.is_empty() {
+                        format!("({number}){ext}")
+                    } else {
+                        format!("{base} ({number}){ext}")
+                    };
+                    *number += 1;
+                    if reserved.insert(key(parent, &candidate)) {
+                        plan.suggestions.insert(i, candidate);
+                        break;
+                    }
                 }
             }
         }
@@ -511,7 +570,9 @@ mod tests {
         assert_eq!(preview.rows[0].name, "bad/photo.jpg");
         assert_eq!(preview.errors, 1);
         assert!(preview.changes.is_empty());
-        assert!(Preview::generate(&items, &[true], &rules, now, || true).is_none());
+        assert!(
+            Preview::generate(&items, &[true], &rules, now, &HashMap::new(), || true).is_none()
+        );
     }
 
     #[test]

@@ -114,14 +114,14 @@ impl DerefMut for SearchState {
     }
 }
 
-enum SearchMatcher {
+pub(super) enum SearchMatcher {
     All,
     Substring(String),
     Glob(Option<GlobMatcher>),
 }
 
 impl SearchMatcher {
-    fn new(query: &str) -> Self {
+    pub(super) fn new(query: &str) -> Self {
         if query.is_empty() {
             return Self::All;
         }
@@ -139,7 +139,7 @@ impl SearchMatcher {
         }
     }
 
-    fn matches(&self, name: &str) -> bool {
+    pub(super) fn matches(&self, name: &str) -> bool {
         match self {
             Self::All => true,
             Self::Substring(query) => name.to_lowercase().contains(query),
