@@ -12,6 +12,7 @@ use gpui::{
 use super::table::{Command, Divider, Filter, Sort};
 mod editor;
 mod preview;
+mod status;
 pub(super) use editor::pattern_runs;
 
 const TEXT: u32 = 0x1a1a1a;
@@ -592,7 +593,10 @@ impl PowerRename {
     }
 
     fn cancel(&mut self, _: &RenameCancel, window: &mut Window, cx: &mut Context<Self>) {
-        if self.table.editing.is_some() {
+        if let Some(operation) = &self.operation {
+            operation.cancel();
+            cx.notify();
+        } else if self.table.editing.is_some() {
             self.finish_edit(false, window, cx);
         } else if self
             .table
@@ -603,14 +607,26 @@ impl PowerRename {
             && !self.table.query.is_empty()
         {
             self.clear_search(cx);
-        } else if !self.busy {
+        } else {
             window.remove_window()
         }
         cx.stop_propagation();
     }
 
     fn key_down(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
-        if self.busy {
+        if let Some(operation) = &self.operation {
+            match e.keystroke.key.as_str() {
+                "escape" => operation.cancel(),
+                "tab" => {
+                    self.keyboard_focus = true;
+                    if let Some(cancel) = self.controls.get("cancel-operation") {
+                        cancel.focus(w);
+                    }
+                }
+                _ => return,
+            }
+            cx.stop_propagation();
+            cx.notify();
             return;
         }
         let key = e.keystroke.key.as_str();
@@ -637,7 +653,7 @@ impl PowerRename {
                 "enter" if primary => self.submit(w, cx),
                 "z" if primary => self.restore(m.shift, cx),
                 "y" if primary => self.restore(true, cx),
-                "f5" => self.update_preview(cx),
+                "f5" => self.refresh_preview(cx),
                 "up" | "down" => {
                     let Some((&id, _)) = self.inputs.iter().find(|(id, input)| {
                         numeric_field(id) && input.read(cx).focus_handle(cx).is_focused(w)
@@ -721,7 +737,8 @@ impl Render for PowerRename {
             self.inputs["find"].read(cx).focus_handle(cx).focus(w);
             let weak = cx.weak_entity();
             w.on_window_should_close(cx, move |_, cx| {
-                weak.upgrade().is_none_or(|v| !v.read(cx).busy)
+                weak.upgrade()
+                    .is_none_or(|v| v.read(cx).operation.is_none())
             });
         }
         let stacked = w.viewport_size().width < px(STACKED_WIDTH);
@@ -763,12 +780,6 @@ impl Render for PowerRename {
                 this.commit_input(w, cx);
                 cx.stop_propagation()
             }));
-        if self.busy {
-            return root
-                .justify_center()
-                .items_center()
-                .child(heading("Renaming items…"));
-        }
         let (message, error) = if let Some(e) = &self.error {
             (
                 if self.issue.is_some() {
@@ -943,12 +954,7 @@ impl Render for PowerRename {
                 .as_ref()
                 .is_some_and(|p| p.errors > 0 || p.has_empty_names);
         let hidden = if ready && self.table.visible.len() != self.items.len() {
-            let shown = self
-                .table
-                .visible
-                .iter()
-                .filter(|&&i| self.changed(i))
-                .count();
+            let shown = self.table.visible_changed;
             self.preview
                 .as_ref()
                 .unwrap()
@@ -1015,7 +1021,8 @@ impl Render for PowerRename {
                 )),
             );
         }
-        let action = if self.failure.is_some() && !self.partial_failure {
+        let action = if self.failure.as_ref().is_some_and(|r| !r.cancelled) && !self.partial_failure
+        {
             "Retry".to_owned()
         } else if ready || (self.preview.is_none() && self.last_change_count > 0) {
             format!("Rename {}", self.last_change_count)
@@ -1050,46 +1057,48 @@ impl Render for PowerRename {
                     .child(divider)
                     .child(list),
             );
-        if let Some(message) = self.failure.clone() {
-            let detail = if self.partial_failure {
-                "Some changes could not be restored. Reopen the selection."
-            } else {
-                "Rename failed. Review the refreshed preview."
-            };
-            root = root.child(
-                line()
-                    .flex_none()
-                    .px(px(16.))
-                    .py(px(6.))
-                    .bg(rgb(0xfff3f2))
-                    .child(
-                        column()
-                            .flex_1()
-                            .child(caption(detail).text_color(rgb(ERROR)))
-                            .child(
-                                caption(message.clone())
-                                    .truncate()
-                                    .id("failure-message")
-                                    .tooltip(explorer_tooltip(message.clone())),
-                            ),
-                    )
-                    .child(
-                        self.control("copy-error", false, cx, move |_, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(message.clone()))
-                        })
-                        .px(px(6.))
-                        .child("Copy details"),
-                    )
-                    .when(!self.partial_failure, |d| {
-                        d.child(
-                            self.control("dismiss", false, cx, |this, _, _| this.failure = None)
-                                .size(px(26.))
-                                .justify_center()
-                                .child(glyph("\u{E711}")),
-                        )
-                    }),
-            );
+        if let Some(operation) = self.operation.clone() {
+            return root
+                .child(footer)
+                .child(self.progress_overlay(&operation, cx));
+        }
+        if let Some(report) = self.failure.clone() {
+            root = root.child(self.failure_panel(report, cx));
         }
         root.child(footer).children(self.overlay(w, cx))
+    }
+}
+
+#[cfg(test)]
+mod contrast_tests {
+    use super::*;
+
+    fn luminance(rgb: u32) -> f64 {
+        let channel = |n: u32| {
+            let c = (n & 255) as f64 / 255.;
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * channel(rgb >> 16) + 0.7152 * channel(rgb >> 8) + 0.0722 * channel(rgb)
+    }
+
+    #[test]
+    fn explorer_dialog_text_progress_and_focus_remain_legible() {
+        // Power Rename uses Explorer's explicit light surfaces on all platforms.
+        for (ink, surface) in [
+            (TEXT, WHITE),
+            (MUTED, WHITE),
+            (MUTED, 0xf3f3f3),
+            (ACCENT, WHITE),
+            (ERROR, 0xfff3f2),
+            (TEXT, 0xeaf4fd),
+            (TEXT, 0xe5f1fb),
+        ] {
+            let contrast = (luminance(surface) + 0.05) / (luminance(ink) + 0.05);
+            assert!(contrast >= 4.5, "{ink:x} on {surface:x} yields {contrast}");
+        }
     }
 }

@@ -2,6 +2,7 @@ mod batch;
 mod diff;
 mod history;
 mod metadata;
+mod progress;
 #[cfg(test)]
 mod rule_tests;
 mod rules;
@@ -35,13 +36,13 @@ use std::{
     time::{Duration, Instant},
 };
 
+fn dialog_address(path: &Path, cx: &App) -> String {
+    let settings = &cx.global::<crate::settings::SettingsState>().value;
+    super::address_bar::format_address_path(path, crate::settings::settings_address_slash(settings))
+}
+
 fn folder_address(path: &Path, cx: &App) -> String {
-    let slash = cx
-        .global::<crate::settings::SettingsState>()
-        .value
-        .view
-        .address_slash;
-    super::address_bar::format_address_path(path.parent().unwrap(), slash)
+    dialog_address(path.parent().unwrap(), cx)
 }
 
 fn eligible(path: &Path) -> bool {
@@ -432,10 +433,17 @@ impl Form {
     }
 }
 
+#[derive(Default)]
+struct PreviewWorker {
+    selection: std::sync::Weak<Vec<Source>>,
+    snapshots: batch::Snapshots,
+}
+
 struct PowerRename {
     owner: WeakEntity<ExplorerView>,
     origin: PathBuf,
     items: Arc<Vec<Source>>,
+    worker: Arc<futures::lock::Mutex<PreviewWorker>>,
     multiple_folders: bool,
     checked: Vec<bool>,
     overrides: Arc<HashMap<usize, String>>,
@@ -444,7 +452,8 @@ struct PowerRename {
     token_target: &'static str,
     table: Table,
     issue: Option<FieldIssue>,
-    failure: Option<String>,
+    failure: Option<batch::Report>,
+    show_report: bool,
     partial_failure: bool,
     last_summary: String,
     last_change_count: usize,
@@ -467,7 +476,7 @@ struct PowerRename {
     previous_feedback: text_rules::Feedback,
     transition: Option<(Instant, Vec<batch::Row>)>,
     error: Option<String>,
-    busy: bool,
+    operation: Option<Arc<progress::Operation>>,
     job: Option<Task<()>>,
     initialized: bool,
 }
@@ -499,7 +508,7 @@ impl PowerRename {
             form.text.insert(id, value.into());
             cx.observe(&input, move |this: &mut Self, input, cx| {
                 let value = input.read(cx).content();
-                if value != this.form.text[id] && !this.busy {
+                if value != this.form.text[id] && this.operation.is_none() {
                     this.form.text.insert(id, value.to_owned());
                     this.history.record(
                         &this.form,
@@ -527,12 +536,14 @@ impl PowerRename {
             checked: vec![true; items.len()],
             issue: None,
             failure: None,
+            show_report: false,
             partial_failure: false,
             last_summary: String::new(),
             last_change_count: 0,
             slow: false,
             reveal_field: false,
             items: Arc::new(items),
+            worker: Arc::default(),
             multiple_folders,
             now: Local::now().naive_local(),
             form,
@@ -549,12 +560,20 @@ impl PowerRename {
             previous_feedback: Default::default(),
             transition: None,
             error: None,
-            busy: false,
+            operation: None,
             job: None,
             initialized: false,
         };
         view.update_preview(cx);
         view
+    }
+
+    fn refresh_preview(&mut self, cx: &mut Context<Self>) {
+        if self.operation.is_some() || self.partial_failure {
+            return;
+        }
+        self.items = Arc::new(self.items.iter().map(Source::refreshed).collect());
+        self.update_preview(cx);
     }
 
     fn update_preview(&mut self, cx: &mut Context<Self>) {
@@ -572,11 +591,19 @@ impl PowerRename {
             self.previous_rows = previous.rows;
             self.previous_feedback = previous.feedback;
         }
+        self.table.checked_count = self.checked.iter().filter(|&&c| c).count();
+        self.table.visible_checked = self
+            .table
+            .visible
+            .iter()
+            .filter(|&&i| self.checked[i])
+            .count();
         self.issue = None;
         self.error = None;
         self.slow = false;
         let overrides = self.overrides.clone();
         let items = self.items.clone();
+        let preview_worker = self.worker.clone();
         let checked = self.checked.clone();
         let now = self.now;
         let form = self.form.clone();
@@ -601,10 +628,29 @@ impl PowerRename {
             let result = cx
                 .background_executor()
                 .spawn(async move {
+                    // Serialize preview I/O. A superseded worker yields after its
+                    // current request, and queued obsolete workers never read.
+                    let mut cache = preview_worker.lock().await;
+                    if worker.strong_count() == 0 {
+                        return Ok(None);
+                    }
+                    // F5 replaces the metadata sources. Invalidate their listings
+                    // under the same lock, even if the refresh itself was superseded.
+                    let selection = Arc::downgrade(&items);
+                    if !cache.selection.ptr_eq(&selection) {
+                        cache.selection = selection;
+                        cache.snapshots = batch::Snapshots::default();
+                    }
                     form.rules().map(|rules| {
-                        Preview::generate(&items, &checked, &rules, now, &overrides, || {
-                            worker.strong_count() == 0
-                        })
+                        Preview::generate(
+                            &items,
+                            &checked,
+                            &rules,
+                            now,
+                            &overrides,
+                            &mut cache.snapshots,
+                            || worker.strong_count() == 0,
+                        )
                     })
                 })
                 .await;
@@ -613,15 +659,18 @@ impl PowerRename {
                 match result {
                     Ok(Some(preview)) => {
                         let previous = std::mem::take(&mut this.previous_rows);
-                        let changed = previous
-                            .iter()
-                            .zip(&preview.rows)
-                            .any(|(old, new)| old.name != new.name);
+                        // Large batches update in one paint without retaining an entire
+                        // previous batch or scheduling extra frames for every edit.
+                        let changed = this.table.motion
+                            && previous.len() <= 1_000
+                            && previous
+                                .iter()
+                                .zip(&preview.rows)
+                                .any(|(old, new)| old.name != new.name);
                         this.transition =
                             changed.then(|| (cx.background_executor().now(), previous));
                         this.last_change_count = preview.changes.len();
-                        this.last_summary =
-                            preview.summary(this.checked.iter().filter(|c| **c).count());
+                        this.last_summary = preview.summary(this.table.checked_count);
                         this.preview = Some(preview);
                         this.table.diffs.clear();
                         this.refilter();
@@ -651,7 +700,7 @@ impl PowerRename {
     }
 
     fn ready(&self) -> bool {
-        !self.busy
+        self.operation.is_none()
             && !self.partial_failure
             && self.table.editing.is_none()
             && self
@@ -678,8 +727,10 @@ impl PowerRename {
             view.rename_pending = true;
             cx.notify();
         });
-        self.busy = true;
         self.focus.focus(window);
+        self.table.menu = None;
+        self.table.drag = None;
+        self.show_report = false;
         let preview = self.preview.take().unwrap();
         self.previous_rows = preview.rows;
         self.previous_feedback = preview.feedback;
@@ -687,15 +738,34 @@ impl PowerRename {
         self.failure = None;
         let changes = preview.changes;
         let origin = self.origin.clone();
+        let operation = Arc::new(progress::Operation::new(changes.len()));
+        self.operation = Some(operation.clone());
+        // A single shared snapshot prevents a large batch from flooding the
+        // event queue. Fast operations complete before the first progress tick.
+        let progress = Arc::downgrade(&operation);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(200))
+                .await;
+            while progress.strong_count() > 0 {
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    break;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+            }
+        })
+        .detach();
         cx.spawn_in(window, async move |this, cx| {
-            let (changes, result) = cx
+            let (changes, result, failure) = cx
                 .background_executor()
                 .spawn(async move {
-                    let result = batch::apply(&changes);
-                    (changes, result)
+                    let result = batch::apply_monitored(&changes, &operation, |_| Ok(()));
+                    let report = result.report(&changes);
+                    (changes, result, report)
                 })
                 .await;
-            let failure = result.failure;
             let partial = !result.undo.is_empty();
             let _ = cx.update(|_, cx| {
                 owner.update(cx, |view, cx| {
@@ -712,21 +782,33 @@ impl PowerRename {
                     } else if view.path == origin {
                         view.reload_with_entry_metadata_resolution(cx);
                     }
-                    if let Some(e) = &failure {
-                        view.set_error_notice(e.clone())
+                    if let Some(report) = &failure {
+                        if report.cancelled && !partial {
+                            view.set_info_notice(report.summary.clone());
+                        } else {
+                            view.set_error_notice(format!(
+                                "{} · {}",
+                                report.summary, report.message
+                            ));
+                        }
+                    } else if changes.len() >= 100 {
+                        view.set_success_notice(format!(
+                            "Renamed {} items. Use Undo to restore their names.",
+                            changes.len()
+                        ));
                     }
                     view.emit_filesystem_changed(cx);
                     cx.notify();
                 })
             });
             let _ = this.update_in(cx, |this, window, cx| {
-                this.busy = false;
+                this.operation = None;
                 if let Some(message) = failure {
                     // Never repeat a partially rolled back operation using stale paths.
                     this.partial_failure = partial;
                     this.failure = Some(message);
                     if !partial {
-                        this.update_preview(cx);
+                        this.refresh_preview(cx);
                     }
                     cx.notify();
                 } else {
@@ -737,6 +819,22 @@ impl PowerRename {
         .detach();
         cx.notify();
     }
+}
+
+#[cfg(test)]
+pub(super) fn test_provider_photo(path: PathBuf, size: u64) {
+    let source = Source::new(super::entry::FileEntry::from_provider(
+        path,
+        "image.png".into(),
+        false,
+        Some(size),
+        None,
+    ));
+    assert_eq!(
+        source.date(DateSource::Taken, NaiveDateTime::default(), false),
+        None
+    );
+    assert_eq!(source.dimensions(), Some((24, 12)));
 }
 
 #[cfg(test)]
@@ -825,6 +923,21 @@ mod tests {
     }
 
     #[gpui::test]
+    #[cfg(not(target_os = "windows"))]
+    fn displayed_and_copied_paths_keep_native_separators(cx: &mut gpui::TestAppContext) {
+        use crate::settings::{ExplorerSettings, SettingsState};
+        cx.set_global(SettingsState::for_test(ExplorerSettings::default()));
+        let path = Path::new(r"/home/alex/archive/letter\test.txt");
+        cx.update(|cx| {
+            assert_eq!(folder_address(path, cx), "/home/alex/archive");
+            assert_eq!(
+                dialog_address(path, cx),
+                r"/home/alex/archive/letter\test.txt"
+            );
+        });
+    }
+
+    #[gpui::test]
     #[cfg(target_os = "windows")]
     fn folder_labels_match_the_explorer_separator_setting(cx: &mut gpui::TestAppContext) {
         use crate::settings::{AddressSlash, ExplorerSettings, SettingsState};
@@ -887,7 +1000,7 @@ mod tests {
         cx.dispatch_action(RenameCommit);
         cx.read_entity(&dialog, |v, _| {
             assert_eq!(v.displayed_rows()[0].name, "first.txt");
-            assert!(!v.ready() && !v.busy);
+            assert!(!v.ready() && v.operation.is_none());
         });
         settle(&mut cx);
         cx.read_entity(&dialog, |v, _| {
@@ -899,7 +1012,7 @@ mod tests {
         settle(&mut cx);
         cx.dispatch_action(RenameCommit);
         cx.read_entity(&dialog, |v, _| {
-            assert!(v.error.is_some() && !v.ready() && !v.busy);
+            assert!(v.error.is_some() && !v.ready() && v.operation.is_none());
             assert_eq!(v.displayed_rows()[0].name, "first23.txt");
         });
         assert!(cx.debug_bounds("power-apply").is_none());
@@ -930,7 +1043,7 @@ mod tests {
             assert_eq!(preview.rows[1].name, "tter.txt");
             assert_eq!(preview.errors, 0);
             assert_eq!(preview.changes.len(), 1);
-            assert!(!v.ready() && !v.busy);
+            assert!(!v.ready() && v.operation.is_none());
         });
         assert!(temp.path().join("better.txt").is_file());
         click(&mut cx, "power-row-0");
@@ -1108,7 +1221,7 @@ mod tests {
         cx.read_entity(&dialog, |v, _| {
             assert_eq!(v.checked, [true, false]);
             assert!(v.table.visible.is_empty());
-            assert!(!v.busy);
+            assert!(v.operation.is_none());
         });
         click(&mut cx, "clear-search");
         click(&mut cx, "preview-filter");
@@ -1154,6 +1267,62 @@ mod tests {
     }
 
     #[gpui::test]
+    fn progress_keeps_preview_visible_and_blocks_edits_until_rollback(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use progress::{Operation, Stage};
+        let (_tmp, owner, host) = test_view_entity(cx, &["a.txt", "b.txt"]);
+        let mut cx = open_dialog(&owner, host);
+        let dialog = cx.update(|w, _| w.root::<PowerRename>().unwrap().unwrap());
+        cx.simulate_input("a");
+        settle(&mut cx);
+        let op = Arc::new(Operation::since(
+            20,
+            Instant::now() - Duration::from_secs(4),
+        ));
+        op.update(Stage::Renaming, 5, 20, "a.txt");
+        cx.update(|w, cx| {
+            dialog.update(cx, |v, cx| {
+                v.focus.focus(w);
+                v.operation = Some(op.clone());
+                cx.notify();
+            })
+        });
+        settle(&mut cx);
+        assert!(cx.debug_bounds("rename-progress").is_some());
+        assert!(cx.debug_bounds("cancel-operation").is_some());
+        assert!(cx.debug_bounds("power-row-0").is_some());
+        click(&mut cx, "reset-all");
+        cx.read_entity(&dialog, |v, _| assert_eq!(v.form.text["find"], "a"));
+        press(&mut cx, "tab");
+        cx.update(|w, cx| assert!(dialog.read(cx).controls["cancel-operation"].is_focused(w)));
+        press(&mut cx, "escape");
+        assert!(op.cancelled());
+        op.update(Stage::Restoring, 0, 5, "a.txt");
+        cx.update_entity(&dialog, |_, cx| cx.notify());
+        settle(&mut cx);
+        assert!(cx.debug_bounds("cancel-operation").is_none());
+        assert!(cx.debug_bounds("rename-progress").is_some());
+    }
+
+    #[gpui::test]
+    fn preview_motion_toggle_preserves_persistent_differences(cx: &mut gpui::TestAppContext) {
+        let (_tmp, owner, host) = test_view_entity(cx, &["a.txt", "b.txt"]);
+        let mut cx = open_dialog(&owner, host);
+        let dialog = cx.update(|w, _| w.root::<PowerRename>().unwrap().unwrap());
+        click(&mut cx, "differences");
+        cx.update(|w, cx| dialog.update(cx, |v, cx| v.command(table::Command::Motion, w, cx)));
+        click(&mut cx, "power-rename-find");
+        cx.simulate_input("a");
+        settle(&mut cx);
+        cx.read_entity(&dialog, |v, _| {
+            assert!(v.transition.is_none() && v.table.differences);
+            assert_eq!(v.after(0), ".txt");
+            assert_eq!(v.table.diffs[&0].before, vec![0..1]);
+        });
+    }
+
+    #[gpui::test]
     fn failed_submission_refreshes_the_batch_and_allows_retry(cx: &mut gpui::TestAppContext) {
         let (tmp, owner, host) = test_view_entity(cx, &["a.txt", "b.txt"]);
         let mut cx = open_dialog(&owner, host);
@@ -1171,6 +1340,14 @@ mod tests {
             assert_eq!(v.after(0), "new.txt");
             assert!(!v.ready());
         });
+        click(&mut cx, "view-report");
+        cx.read_entity(&dialog, |v, _| {
+            assert!(v.show_report);
+            let report = v.failure.as_ref().unwrap();
+            assert!(report.summary.contains("No moves recorded"));
+            assert!(report.details.join("\n").contains("already exists"));
+        });
+        click(&mut cx, "view-report");
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "other");
         std::fs::remove_file(target).unwrap();
         press(&mut cx, "f5");

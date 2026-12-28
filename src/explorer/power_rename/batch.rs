@@ -4,6 +4,7 @@ use super::super::{
 };
 use super::{
     metadata::{Info, Source, inspect},
+    progress::{Operation, Stage},
     rules::{Placement, Rules, validate},
     sequence::Counter,
     text_rules::Feedback,
@@ -17,6 +18,9 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 use unicode_normalization::UnicodeNormalization;
+
+mod snapshots;
+pub(super) use snapshots::Snapshots;
 
 #[derive(Clone, Debug)]
 pub(in crate::explorer) struct Change {
@@ -43,7 +47,16 @@ pub(super) struct Row {
 impl Preview {
     #[cfg(test)]
     pub fn build(items: &[Source], checked: &[bool], rules: &Rules, now: NaiveDateTime) -> Self {
-        Self::generate(items, checked, rules, now, &HashMap::new(), || false).unwrap()
+        Self::generate(
+            items,
+            checked,
+            rules,
+            now,
+            &HashMap::new(),
+            &mut Snapshots::default(),
+            || false,
+        )
+        .unwrap()
     }
 
     pub fn generate(
@@ -52,6 +65,7 @@ impl Preview {
         rules: &Rules,
         now: NaiveDateTime,
         overrides: &HashMap<usize, String>,
+        snapshots: &mut Snapshots,
         cancelled: impl Fn() -> bool,
     ) -> Option<Self> {
         let mut feedback = Feedback::default();
@@ -120,7 +134,7 @@ impl Preview {
             let row = &mut rows[index];
             let numbered = !only_duplicates || duplicates.contains(&index);
             if checked[index] {
-                let result = source.info().and_then(|info| {
+                let result = (|| -> Result<(), String> {
                     let generated =
                         rules.process(&input(pos, index), &mut counter, &mut feedback, numbered);
                     if let Some(name) = overrides.get(&index) {
@@ -148,6 +162,9 @@ impl Preview {
                         {
                             return Err("The file name exceeds 255 bytes.".into());
                         }
+                        // Only a valid, changed row needs a filesystem identity. Merely
+                        // opening the dialog must not stat an entire SFTP selection.
+                        let info = source.info()?;
                         indices.push(index);
                         changes.push(Change {
                             path: entry.path.clone(),
@@ -157,7 +174,7 @@ impl Preview {
                         });
                     }
                     Ok(())
-                });
+                })();
                 row.error = result.err();
             } else if numbered && rules.number != Placement::Off {
                 // Keep a gap in the sequence without evaluating unchecked rows as rename targets.
@@ -169,7 +186,7 @@ impl Preview {
                 );
             }
         }
-        let plan = check(&changes, cancelled)?;
+        let plan = check(&changes, snapshots, cancelled)?;
         let suggestions = plan
             .suggestions
             .into_iter()
@@ -196,10 +213,13 @@ pub(super) fn display(path: &Path) -> String {
         .unwrap_or_else(|| path.display().to_string())
 }
 
-fn key(parent: &Path, name: &str) -> String {
-    if portable::is_portable_path(parent)
+fn folds_names(parent: &Path) -> bool {
+    portable::is_portable_path(parent)
         || (cfg!(any(windows, target_os = "macos")) && !remote::is_remote(parent))
-    {
+}
+
+fn key(parent: &Path, name: &str) -> String {
+    if folds_names(parent) {
         name.nfc().collect::<String>().to_lowercase()
     } else {
         name.to_owned()
@@ -215,7 +235,7 @@ struct Plan {
 
 // Compare actual sibling names, including unchecked and hidden entries. MTP
 // paths include a handle and SFTP paths are encoded, so joining names is wrong.
-fn siblings(parent: &Path) -> Result<Vec<String>, String> {
+fn siblings(parent: &Path, cancelled: &impl Fn() -> bool) -> Result<Vec<String>, String> {
     if let Some(loc) = remote::RemoteLocation::from_provider(parent) {
         return remote::runtime()
             .block_on(async { remote::session(&loc.site, 0).await?.list(&loc).await })
@@ -228,6 +248,9 @@ fn siblings(parent: &Path) -> Result<Vec<String>, String> {
     let names = fs::read_dir(parent).map_err(|e| e.to_string())?;
     let mut result = Vec::new();
     for item in names {
+        if cancelled() {
+            return Err("Cancelled".into());
+        }
         if let Ok(name) = item.map_err(|e| e.to_string())?.file_name().into_string() {
             result.push(name)
         }
@@ -235,9 +258,16 @@ fn siblings(parent: &Path) -> Result<Vec<String>, String> {
     Ok(result)
 }
 
-fn check(changes: &[Change], cancelled: impl Fn() -> bool) -> Option<Plan> {
+fn check(
+    changes: &[Change],
+    snapshots: &mut Snapshots,
+    cancelled: impl Fn() -> bool,
+) -> Option<Plan> {
     let mut parents: HashMap<&Path, Vec<usize>> = HashMap::new();
     for (i, c) in changes.iter().enumerate() {
+        if cancelled() {
+            return None;
+        }
         parents.entry(c.path.parent().unwrap()).or_default().push(i);
     }
     let mut plan = Plan {
@@ -250,9 +280,9 @@ fn check(changes: &[Change], cancelled: impl Fn() -> bool) -> Option<Plan> {
         if cancelled() {
             return None;
         }
-        let sources: HashSet<_> = group.iter().map(|&i| changes[i].old.as_str()).collect();
-        let names = match siblings(parent) {
+        let names = match snapshots.get(parent, &cancelled) {
             Ok(names) => names,
+            Err(_) if cancelled() => return None,
             Err(error) => {
                 for i in group {
                     plan.errors.insert(i, error.clone());
@@ -260,30 +290,29 @@ fn check(changes: &[Change], cancelled: impl Fn() -> bool) -> Option<Plan> {
                 continue;
             }
         };
-        let mut present = HashSet::new();
-        let mut occupied = HashSet::new();
-        for name in &names {
-            if sources.contains(name.as_str()) {
-                present.insert(name.as_str());
-            } else {
-                occupied.insert(key(parent, name));
+        let mut vacated = HashMap::new();
+        for &i in &group {
+            let original = &changes[i].old;
+            if names.exact.contains(original) {
+                let count = vacated.entry(key(parent, original)).or_insert((i, 0usize));
+                count.1 += 1;
             }
         }
-        let vacated: HashMap<_, _> = group
-            .iter()
-            .map(|&i| (key(parent, &changes[i].old), i))
-            .collect();
+        let occupied = |target: &str| names.count(target) > vacated.get(target).map_or(0, |v| v.1);
         let mut outputs = HashMap::new();
         for &i in &group {
+            if cancelled() {
+                return None;
+            }
             let c = &changes[i];
             let target = key(parent, &c.new);
-            if !present.contains(c.old.as_str()) {
+            if !names.exact.contains(&c.old) {
                 plan.errors
                     .insert(i, "Source is missing. Reopen the selection.".into());
-            } else if occupied.contains(&target) {
+            } else if occupied(&target) {
                 plan.errors
                     .insert(i, "An item with this name already exists.".into());
-            } else if let Some(&holder) = vacated.get(&target) {
+            } else if let Some(&(holder, _)) = vacated.get(&target) {
                 // In a → b, b → c it is b that must move out of the way
                 // before a can take its name, regardless of display order.
                 plan.stage.insert(holder);
@@ -299,13 +328,12 @@ fn check(changes: &[Change], cancelled: impl Fn() -> bool) -> Option<Plan> {
         // Reserve original names and all proposals. Keep the first instance
         // of a duplicate when possible. Suggestions are never applied implicitly.
         if group.iter().any(|i| plan.errors.contains_key(i)) {
-            let mut reserved: HashSet<_> = names.iter().map(|n| key(parent, n)).collect();
-            reserved.extend(outputs.into_keys());
+            let mut reserved: HashSet<_> = outputs.into_keys().collect();
             let mut next = HashMap::new();
             for &i in &group {
                 let name = &changes[i].new;
                 let target = key(parent, name);
-                let taken = occupied.contains(&target);
+                let taken = occupied(&target);
                 let number = next.entry(target).or_insert(1usize);
                 if !taken && *number == 1 {
                     *number = 2;
@@ -326,7 +354,11 @@ fn check(changes: &[Change], cancelled: impl Fn() -> bool) -> Option<Plan> {
                         format!("{base} ({number}){ext}")
                     };
                     *number += 1;
-                    if reserved.insert(key(parent, &candidate)) {
+                    if cancelled() {
+                        return None;
+                    }
+                    let candidate_key = key(parent, &candidate);
+                    if names.count(&candidate_key) == 0 && reserved.insert(candidate_key) {
                         plan.suggestions.insert(i, candidate);
                         break;
                     }
@@ -404,9 +436,18 @@ impl Journal {
         Ok(())
     }
 
-    fn finish(mut self, mut failure: Option<String>) -> Outcome {
+    fn finish(
+        mut self,
+        mut failure: Option<String>,
+        operation: &Operation,
+        changes: &[Change],
+    ) -> Outcome {
+        let mut touched = HashSet::new();
         if let Some(message) = &mut failure {
-            for (i, previous) in self.moves.into_iter().rev() {
+            let total = self.moves.len();
+            for (done, (i, previous)) in self.moves.into_iter().rev().enumerate() {
+                operation.update(Stage::Restoring, done, total, &changes[i].old);
+                touched.insert(i);
                 let c = &mut self.current[i];
                 match c.rename_to(&previous) {
                     Ok(path) => {
@@ -420,9 +461,17 @@ impl Journal {
                 }
             }
         }
+        let restored = self
+            .current
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| (c.old == c.new && touched.contains(&i)).then_some(i))
+            .collect();
         Outcome {
             undo: self.current,
             failure,
+            restored,
+            cancelled: operation.cancelled(),
         }
     }
 }
@@ -430,13 +479,71 @@ impl Journal {
 pub(super) struct Outcome {
     pub undo: Vec<Change>,
     pub failure: Option<String>,
+    restored: Vec<usize>,
+    pub cancelled: bool,
+}
+
+#[derive(Clone)]
+pub(super) struct Report {
+    pub summary: String,
+    pub message: String,
+    pub details: std::sync::Arc<[String]>,
+    pub cancelled: bool,
+}
+
+impl Outcome {
+    // Called on the worker after rebasing paths for any moved ancestors.
+    pub fn report(&self, changes: &[Change]) -> Option<Report> {
+        use std::fmt::Write;
+        let failure = self.failure.as_ref()?;
+        let restored = self.restored.len();
+        let untouched = changes.len() - restored - self.undo.len();
+        let state = if self.cancelled {
+            "Rename cancelled"
+        } else {
+            "Rename failed"
+        };
+        let summary = if !self.undo.is_empty() {
+            format!(
+                "{state} · {restored} restored · {} unresolved",
+                self.undo.len()
+            )
+        } else if restored > 0 {
+            format!("{state} · All {restored} moved items restored")
+        } else {
+            format!("{state} · No moves recorded")
+        };
+        let mut details =
+            format!("{summary}\n{untouched} items without a recorded move\n{failure}\n");
+        for c in &self.undo {
+            let _ = writeln!(
+                details,
+                "Unresolved · {} → original name {}",
+                display(&c.path),
+                c.new
+            );
+        }
+        for &i in &self.restored {
+            let _ = writeln!(details, "Restored · {}", display(&changes[i].path));
+        }
+        Some(Report {
+            summary,
+            message: failure.lines().next().unwrap_or_default().to_owned(),
+            details: details.lines().map(str::to_owned).collect(),
+            cancelled: self.cancelled,
+        })
+    }
 }
 
 pub(super) fn apply(changes: &[Change]) -> Outcome {
-    apply_with(changes, |_| Ok(()))
+    apply_monitored(changes, &Operation::new(changes.len()), |_| Ok(()))
 }
 
-fn apply_with(changes: &[Change], before: impl Fn(usize) -> Result<(), String>) -> Outcome {
+pub(super) fn apply_monitored(
+    changes: &[Change],
+    operation: &Operation,
+    before: impl Fn(usize) -> Result<(), String>,
+) -> Outcome {
     let _guard = DirectoryMutation::new(changes.iter().map(|c| c.path.clone()));
     let mut journal = Journal {
         current: changes
@@ -449,14 +556,21 @@ fn apply_with(changes: &[Change], before: impl Fn(usize) -> Result<(), String>) 
         moves: Vec::new(),
     };
     let result = (|| -> Result<(), String> {
-        let plan = check(changes, || false).unwrap();
+        // No preview listing or cached metadata may authorize a write.
+        operation.checkpoint()?;
+        let plan = check(changes, &mut Snapshots::default(), || operation.cancelled())
+            .ok_or("Rename cancelled.")?;
+        operation.checkpoint()?;
         if let Some((&i, error)) = plan.errors.iter().min_by_key(|(i, _)| *i) {
             return Err(format!("{}: {error}", display(&changes[i].path)));
         }
-        for c in changes {
+        for (i, c) in changes.iter().enumerate() {
+            operation.update(Stage::Checking, i, changes.len(), &c.old);
+            operation.checkpoint()?;
             c.verify()
                 .map_err(|e| format!("{}: {e}", display(&c.path)))?;
         }
+        let mut done = 0;
         for group in plan.groups {
             for &i in &group {
                 if plan.stage.contains(&i) {
@@ -466,17 +580,23 @@ fn apply_with(changes: &[Change], before: impl Fn(usize) -> Result<(), String>) 
                         std::process::id(),
                         NEXT.fetch_add(1, Ordering::Relaxed)
                     );
+                    operation.update(Stage::Renaming, done, changes.len(), &changes[i].old);
+                    operation.checkpoint()?;
                     journal.step(i, &temp)?;
                 }
             }
             for i in group {
+                operation.update(Stage::Renaming, done, changes.len(), &changes[i].old);
+                operation.checkpoint()?;
                 before(i)?;
+                operation.checkpoint()?;
                 journal.step(i, &changes[i].new)?;
+                done += 1;
             }
         }
-        Ok(())
+        operation.complete()
     })();
-    let mut result = journal.finish(result.err());
+    let mut result = journal.finish(result.err(), operation, changes);
     // Child moves were performed under the original parent. Rebase their
     // undo paths on the final names, including any selected ancestors.
     let mut moved = HashMap::new();
@@ -576,7 +696,7 @@ mod tests {
         fs::write(&a, "A").unwrap();
         fs::write(&b, "B").unwrap();
         let changes = [change(&a, "b"), change(&b, "a")];
-        let result = apply_with(&changes, |i| {
+        let result = apply_monitored(&changes, &Operation::new(changes.len()), |i| {
             if i == 1 {
                 Err("injected".into())
             } else {
@@ -591,13 +711,197 @@ mod tests {
     }
 
     #[test]
+    fn cancel_during_swap_restores_staged_and_finished_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.txt");
+        let b = dir.path().join("b.txt");
+        fs::write(&a, "first").unwrap();
+        fs::write(&b, "second").unwrap();
+        let changes = [change(&a, "b.txt"), change(&b, "a.txt")];
+        let operation = Operation::new(2);
+        let result = apply_monitored(&changes, &operation, |i| {
+            let progress = operation.snapshot();
+            assert_eq!(progress.stage, Stage::Renaming);
+            assert_eq!(progress.done, i);
+            assert_eq!(progress.name, changes[i].old);
+            if i == 1 {
+                operation.cancel();
+            }
+            Ok(())
+        });
+        assert_eq!(operation.snapshot().stage, Stage::Restoring);
+        assert!(result.cancelled && result.undo.is_empty());
+        let report = result.report(&changes).unwrap();
+        assert!(report.summary.contains("2 moved items restored"));
+        assert_eq!(
+            report
+                .details
+                .iter()
+                .filter(|line| line.starts_with("Restored"))
+                .count(),
+            2
+        );
+        assert_eq!(fs::read(a).unwrap(), b"first");
+        assert_eq!(fs::read(b).unwrap(), b"second");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn failed_rollback_reports_remaining_paths_and_preserves_undo() {
+        let dir = tempfile::tempdir().unwrap();
+        let changes = ["a", "b", "c"].map(|name| {
+            let path = dir.path().join(name);
+            fs::write(&path, name).unwrap();
+            change(&path, &format!("new-{name}"))
+        });
+        let op = Operation::new(3);
+        let outcome = apply_monitored(&changes, &op, |i| {
+            if i == 2 {
+                fs::write(dir.path().join("a"), "external").unwrap();
+                return Err("Injected failure".into());
+            }
+            Ok(())
+        });
+        let report = outcome.report(&changes).unwrap();
+        assert_eq!(report.summary, "Rename failed · 1 restored · 1 unresolved");
+        assert!(
+            report
+                .details
+                .iter()
+                .any(|line| line.starts_with("Unresolved") && line.contains("new-a"))
+        );
+        assert_eq!(outcome.undo.len(), 1);
+        assert_eq!(fs::read(dir.path().join("a")).unwrap(), b"external");
+        assert_eq!(fs::read(dir.path().join("b")).unwrap(), b"b");
+        assert_eq!(fs::read(dir.path().join("new-a")).unwrap(), b"a");
+        fs::remove_file(dir.path().join("a")).unwrap();
+        undo(&outcome.undo).unwrap();
+        assert_eq!(fs::read(dir.path().join("a")).unwrap(), b"a");
+    }
+
+    #[test]
+    fn preview_reuses_listings_and_apply_always_rechecks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a");
+        fs::write(&path, "original").unwrap();
+        let changes = [change(&path, "b")];
+        let mut snapshots = Snapshots::default();
+        let old = snapshots.get(dir.path(), &|| false).unwrap();
+        assert!(
+            check(&changes, &mut snapshots, || false)
+                .unwrap()
+                .errors
+                .is_empty()
+        );
+        let cached = snapshots.get(dir.path(), &|| false).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&old, &cached));
+        fs::write(dir.path().join("b"), "other").unwrap();
+        assert!(apply(&changes).failure.unwrap().contains("already exists"));
+        assert_eq!(fs::read(&path).unwrap(), b"original");
+        assert_eq!(fs::read(dir.path().join("b")).unwrap(), b"other");
+    }
+
+    #[test]
+    fn large_preview_skips_unchanged_metadata_and_obeys_cancellation() {
+        use std::cell::Cell;
+        const N: usize = 10_000;
+        // These virtual names do not exist. A stat on every row would fail.
+        let items: Vec<_> = (0..N)
+            .map(|i| {
+                Source::new(FileEntry::test(
+                    &format!("virtual-name-{i}.txt"),
+                    false,
+                    None,
+                    None,
+                ))
+            })
+            .collect();
+        let checked = vec![true; N];
+        let now = Local::now().naive_local();
+        let preview = Preview::build(&items, &checked, &Rules::default(), now);
+        assert_eq!(preview.errors, 0);
+        assert!(preview.changes.is_empty());
+        assert_eq!(preview.rows[N - 1].name, "virtual-name-9999.txt");
+        let calls = Cell::new(0);
+        assert!(
+            Preview::generate(
+                &items,
+                &checked,
+                &Rules::default(),
+                now,
+                &HashMap::new(),
+                &mut Snapshots::default(),
+                || {
+                    calls.set(calls.get() + 1);
+                    calls.get() >= 15
+                }
+            )
+            .is_none()
+        );
+        assert_eq!(calls.get(), 15);
+    }
+
+    #[test]
+    fn large_numbered_batch_reuses_snapshots_and_cancels_midway() {
+        const N: usize = 1_000;
+        let dir = tempfile::tempdir().unwrap();
+        let items = (0..N)
+            .map(|i| {
+                let p = dir.path().join(format!("item-{i}.txt"));
+                fs::write(&p, i.to_string()).unwrap();
+                Source::new(FileEntry::from_path(p).unwrap())
+            })
+            .collect::<Vec<_>>();
+        let mut snapshots = Snapshots::default();
+        let mut rules = Rules {
+            first: usize::MAX,
+            number: Placement::Suffix,
+            start: 1,
+            increment: 1,
+            pad: 4,
+            ..Default::default()
+        };
+        let mut changes = Vec::new();
+        for prefix in ["T", "Te", "Test"] {
+            rules.prefix = prefix.into();
+            let p = Preview::generate(
+                &items,
+                &vec![true; N],
+                &rules,
+                Local::now().naive_local(),
+                &HashMap::new(),
+                &mut snapshots,
+                || false,
+            )
+            .unwrap();
+            assert_eq!(p.errors, 0);
+            assert_eq!(p.changes.len(), N);
+            assert_eq!(p.rows[N - 1].name, format!("{prefix}1000.txt"));
+            changes = p.changes;
+        }
+        let op = Operation::new(N);
+        let result = apply_monitored(&changes, &op, |i| {
+            if i == N / 2 {
+                op.cancel();
+            }
+            Ok(())
+        });
+        assert!(result.cancelled && result.undo.is_empty());
+        assert_eq!(result.restored.len(), N / 2);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), N);
+        for (i, item) in items.iter().enumerate() {
+            assert_eq!(fs::read_to_string(&item.entry.path).unwrap(), i.to_string());
+        }
+    }
+
+    #[test]
     fn no_overwrite_even_when_target_appears_after_check() {
         let temp = tempfile::tempdir().unwrap();
         let a = temp.path().join("a");
         let b = temp.path().join("b");
         fs::write(&a, "A").unwrap();
         let changes = [change(&a, "b")];
-        let result = apply_with(&changes, |_| {
+        let result = apply_monitored(&changes, &Operation::new(changes.len()), |_| {
             fs::write(&b, "external").unwrap();
             Ok(())
         });
@@ -629,7 +933,16 @@ mod tests {
         assert_eq!(preview.errors, 1);
         assert!(preview.changes.is_empty());
         assert!(
-            Preview::generate(&items, &[true], &rules, now, &HashMap::new(), || true).is_none()
+            Preview::generate(
+                &items,
+                &[true],
+                &rules,
+                now,
+                &HashMap::new(),
+                &mut Snapshots::default(),
+                || true
+            )
+            .is_none()
         );
     }
 

@@ -157,7 +157,7 @@ impl PowerRename {
             .entry(i)
             .or_insert_with(|| diff::Difference::new(before, after, previous));
         let show = self.table.differences && checked;
-        let original = diff::label(
+        let original = diff.original.render(
             before,
             &diff.before,
             &diff.removed,
@@ -167,7 +167,7 @@ impl PowerRename {
             &font,
             w,
         );
-        let proposed = diff::label(
+        let proposed = diff.proposed.render(
             after,
             &diff.after,
             &diff.added,
@@ -304,14 +304,9 @@ impl PowerRename {
     }
 
     pub(super) fn preview_list(&mut self, w: &Window, cx: &mut Context<Self>) -> Div {
-        let count = self.checked.iter().filter(|b| **b).count();
+        let count = self.table.checked_count;
         let visible = self.table.visible.len();
-        let selected = self
-            .table
-            .visible
-            .iter()
-            .filter(|&&i| self.checked[i])
-            .count();
+        let selected = self.table.visible_checked;
         let all = visible > 0 && selected == visible;
         let toggle = self
             .control("power-toggle-all", false, cx, move |this, w, cx| {
@@ -450,6 +445,10 @@ impl PowerRename {
             "power-rename-preview",
             visible,
             cx.processor(|this, range: std::ops::Range<usize>, w, cx| {
+                if this.table.diffs.len() > 512 {
+                    let visible = &this.table.visible[range.clone()];
+                    this.table.diffs.retain(|i, _| visible.contains(i));
+                }
                 range
                     .map(|pos| this.preview_row(this.table.visible[pos], w, cx))
                     .collect()
@@ -530,6 +529,9 @@ impl PowerRename {
             .into(),
             Motion,
         ));
+        if !self.partial_failure {
+            entries.push(("Refresh preview    F5".into(), Refresh));
+        }
         let pos = if self.keyboard_focus {
             let bounds = self.table.scroll.0.borrow().base_handle.bounds();
             gpui::point(bounds.right(), bounds.top() - px(43.))

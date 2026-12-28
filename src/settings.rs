@@ -2877,7 +2877,7 @@ fn sort_json_objects(value: &mut Value) {
     }
 }
 
-fn settings_address_slash(settings: &ExplorerSettings) -> AddressSlash {
+pub(crate) fn settings_address_slash(settings: &ExplorerSettings) -> AddressSlash {
     #[cfg(target_os = "windows")]
     {
         settings.view.address_slash

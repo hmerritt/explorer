@@ -68,6 +68,8 @@ fn changed_ranges(previous: &str, current: &str) -> Vec<Range<usize>> {
 // Ranges always refer to complete filenames. The shortened label is only
 // produced at paint time, after measuring the actual column and font.
 pub(super) struct Difference {
+    pub original: LabelCache,
+    pub proposed: LabelCache,
     pub before: Vec<Range<usize>>,
     pub after: Vec<Range<usize>>,
     pub removed: Vec<Range<usize>>,
@@ -77,13 +79,19 @@ pub(super) struct Difference {
 impl Difference {
     pub fn new(before: &str, after: &str, previous: Option<&str>) -> Self {
         let mut diff = Self {
+            original: LabelCache::default(),
+            proposed: LabelCache::default(),
             before: changed_ranges(after, before),
             after: changed_ranges(before, after),
             removed: Vec::new(),
             added: Vec::new(),
         };
         if let Some(old) = previous.filter(|old| *old != after) {
-            diff.added = changed_ranges(old, after);
+            diff.added = if old == before {
+                diff.after.clone()
+            } else {
+                changed_ranges(old, after)
+            };
             // Only tint deletions that are still visible in the original name.
             let already_removed = changed_ranges(old, before);
             for range in &diff.before {
@@ -189,33 +197,51 @@ fn shorten(name: &str, focus: Option<usize>, fits: impl Fn(&str) -> bool) -> Lab
     best
 }
 
-pub(super) fn label(
-    name: &str,
-    ranges: &[Range<usize>],
-    flash: &[Range<usize>],
-    persistent: bool,
-    intensity: f32,
-    width: f32,
-    font: &Font,
-    w: &Window,
-) -> StyledText {
-    let label = shorten(name, ranges.first().map(|r| r.start), |s| {
-        popup_text_width_at_size(s, font, 13., w) <= width
-    });
-    let (highlight, opacity) = if persistent {
-        (ranges, 0.14 + intensity * 0.12)
-    } else {
-        (flash, intensity * 0.22)
-    };
-    if opacity <= 0. || highlight.is_empty() {
-        return StyledText::new(label.text);
+// The text and ranges are immutable for the lifetime of a Difference.
+// Resize and font changes invalidate its measurements, animation ticks do not.
+#[derive(Default)]
+pub(super) struct LabelCache {
+    measured: Option<(f32, Font, Label)>,
+}
+
+impl LabelCache {
+    pub fn render(
+        &mut self,
+        name: &str,
+        ranges: &[Range<usize>],
+        flash: &[Range<usize>],
+        persistent: bool,
+        intensity: f32,
+        width: f32,
+        font: &Font,
+        w: &Window,
+    ) -> StyledText {
+        if self
+            .measured
+            .as_ref()
+            .is_none_or(|(old_width, old_font, _)| *old_width != width || old_font != font)
+        {
+            let label = shorten(name, ranges.first().map(|r| r.start), |s| {
+                popup_text_width_at_size(s, font, 13., w) <= width
+            });
+            self.measured = Some((width, font.clone(), label));
+        }
+        let label = &self.measured.as_ref().unwrap().2;
+        let (highlight, opacity) = if persistent {
+            (ranges, 0.14 + intensity * 0.12)
+        } else {
+            (flash, intensity * 0.22)
+        };
+        if opacity <= 0. || highlight.is_empty() {
+            return StyledText::new(label.text.clone());
+        }
+        let style = HighlightStyle {
+            background_color: Some(Hsla::from(rgb(0x0067c0)).alpha(opacity)),
+            ..Default::default()
+        };
+        let visible = label.project(highlight);
+        StyledText::new(label.text.clone()).with_highlights(visible.into_iter().map(|r| (r, style)))
     }
-    let style = HighlightStyle {
-        background_color: Some(Hsla::from(rgb(0x0067c0)).alpha(opacity)),
-        ..Default::default()
-    };
-    let visible = label.project(highlight);
-    StyledText::new(label.text).with_highlights(visible.into_iter().map(|r| (r, style)))
 }
 
 #[cfg(test)]

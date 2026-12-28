@@ -94,6 +94,7 @@ pub(super) enum Command {
     Location(usize),
     Move(usize, bool),
     Motion,
+    Refresh,
     Group,
 }
 
@@ -120,6 +121,9 @@ pub(super) struct Table {
     pub grouped: bool,
     // All view and numbering orders refer to the original selection indices.
     pub visible: Vec<usize>,
+    pub checked_count: usize,
+    pub visible_checked: usize,
+    pub visible_changed: usize,
     pub cursor: usize,
     pub anchor: Option<usize>,
     pub scroll: UniformListScrollHandle,
@@ -170,6 +174,9 @@ impl Table {
             sort: None,
             grouped: false,
             visible: (0..count).collect(),
+            checked_count: count,
+            visible_checked: count,
+            visible_changed: 0,
             cursor: 0,
             anchor: None,
             scroll: UniformListScrollHandle::new(),
@@ -294,10 +301,9 @@ impl PowerRename {
         use Filter::*;
         let t = &self.table;
         let matcher = super::super::search::SearchMatcher::new(&t.query);
-        let mut visible: Vec<_> = self
-            .manual_order()
-            .into_iter()
-            .filter(|&i| {
+        let mut visible = self.manual_order();
+        if t.filter != All || !t.query.is_empty() {
+            visible.retain(|&i| {
                 let item = &self.items[i].entry;
                 let matches = match t.filter {
                     All => true,
@@ -314,8 +320,8 @@ impl PowerRename {
                     Edited => self.overrides.contains_key(&i),
                 };
                 matches && (matcher.matches(&item.name) || matcher.matches(self.after(i)))
-            })
-            .collect();
+            });
+        }
         if let Some((column, desc)) = t.sort {
             visible.sort_by_cached_key(|&i| match column {
                 Sort::Before => self.items[i].entry.name.to_lowercase(),
@@ -333,6 +339,8 @@ impl PowerRename {
             self.table.cursor = visible.get(old).or(visible.last()).copied().unwrap_or(0);
             self.table.anchor = None;
         }
+        self.table.visible_checked = visible.iter().filter(|&&i| self.checked[i]).count();
+        self.table.visible_changed = visible.iter().filter(|&&i| self.changed(i)).count();
         self.table.visible = visible;
     }
 
@@ -425,6 +433,10 @@ impl PowerRename {
                 self.set_filter(f);
                 return;
             }
+            Refresh => {
+                self.refresh_preview(cx);
+                return;
+            }
             Motion => {
                 self.table.motion = !self.table.motion;
                 self.transition = None;
@@ -440,13 +452,7 @@ impl PowerRename {
                 let value = match action {
                     CopyBefore(_) => entry.name.clone(),
                     CopyAfter(_) => self.after(i).to_owned(),
-                    _ => super::super::address_bar::format_address_path(
-                        &entry.path,
-                        cx.global::<crate::settings::SettingsState>()
-                            .value
-                            .view
-                            .address_slash,
-                    ),
+                    _ => dialog_address(&entry.path, cx),
                 };
                 cx.write_to_clipboard(ClipboardItem::new_string(value));
                 return;

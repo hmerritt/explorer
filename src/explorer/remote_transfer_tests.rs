@@ -357,6 +357,33 @@ pub(super) fn faults() -> Arc<Faults> {
 }
 
 #[test]
+fn power_rename_shares_a_bounded_sftp_read_for_image_metadata() {
+    let root = tempfile::tempdir().unwrap();
+    let site = "sftp://power-rename-photo-test/";
+    let f = faults();
+    let mut session = remote_fs::runtime().block_on(server(root.path(), f.clone()));
+    session.chunk_size = 32 * 1024;
+    remote_fs::install_test_session(site, 0, Arc::new(session));
+    let path = root.path().join("image.png");
+    image::RgbImage::new(24, 12).save(&path).unwrap();
+    let size = 3 * 1024 * 1024;
+    OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(size)
+        .unwrap();
+    let loc = RemoteLocation::parse(site)
+        .unwrap()
+        .child("image.png")
+        .unwrap();
+    crate::explorer::power_rename::test_provider_photo(loc.provider_path(), size);
+    remote_fs::runtime().block_on(remote_fs::disconnect(site, 0));
+    assert_eq!(f.read.load(Ordering::Relaxed), 2 * 1024 * 1024);
+    assert_eq!(f.written.load(Ordering::Relaxed), 0);
+}
+
+#[test]
 fn power_rename_handles_encoded_sftp_names_conflicts_and_lost_replies() {
     let root = tempfile::tempdir().unwrap();
     let site = "sftp://power-rename-test/";

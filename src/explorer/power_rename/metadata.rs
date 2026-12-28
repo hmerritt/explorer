@@ -5,13 +5,18 @@ use std::{
     fs,
     io::{self, BufReader, Cursor},
     path::Path,
-    sync::OnceLock,
-    time::SystemTime,
+    sync::{Arc, Mutex, OnceLock},
+    time::{Duration, Instant, SystemTime},
 };
 
 pub(super) struct Source {
     pub entry: FileEntry,
-    info: OnceLock<Result<Info, String>>,
+    // Keep the first observed identity across refreshes. A replacement at
+    // the same path must never silently become a new rename target.
+    identity: Arc<OnceLock<String>>,
+    info: OnceLock<Info>,
+    error: Mutex<Option<(Instant, String)>>,
+    provider_photo: OnceLock<Photo>,
     photo: OnceLock<Option<NaiveDateTime>>,
     dimensions: OnceLock<Option<(u32, u32)>>,
 }
@@ -26,29 +31,69 @@ impl Source {
     pub fn new(entry: FileEntry) -> Self {
         Self {
             entry,
+            identity: Arc::default(),
             info: OnceLock::new(),
+            error: Mutex::default(),
+            provider_photo: OnceLock::new(),
             photo: OnceLock::new(),
             dimensions: OnceLock::new(),
         }
     }
-    pub fn info(&self) -> Result<&Info, String> {
-        self.info
-            .get_or_init(|| inspect(&self.entry.path, &self.entry.name))
-            .as_ref()
-            .map_err(Clone::clone)
+    pub fn refreshed(&self) -> Self {
+        Self {
+            identity: self.identity.clone(),
+            ..Self::new(self.entry.clone())
+        }
     }
+
+    pub fn info(&self) -> Result<&Info, String> {
+        if let Some(info) = self.info.get() {
+            return Ok(info);
+        }
+        let mut error = self.error.lock().unwrap();
+        if let Some((time, message)) = &*error
+            && time.elapsed() < Duration::from_secs(2)
+        {
+            return Err(message.clone());
+        }
+        let info = inspect(&self.entry.path, &self.entry.name).inspect_err(|e| {
+            *error = Some((Instant::now(), e.clone()));
+        })?;
+        if *self.identity.get_or_init(|| info.identity.clone()) != info.identity {
+            return Err("Item replaced since preview. Reopen the selection.".into());
+        }
+        *error = None;
+        Ok(self.info.get_or_init(|| info))
+    }
+
+    // EXIF and dimensions share a single bounded provider read. Only the
+    // extracted values are retained, never the image bytes.
+    fn provider_photo(&self) -> Option<&Photo> {
+        let path = &self.entry.path;
+        if !remote::is_remote(path) && !portable::is_portable_path(path) {
+            return None;
+        }
+        Some(self.provider_photo.get_or_init(|| {
+            let Some(bytes) = provider_header(&self.entry) else {
+                return Photo::default();
+            };
+            let taken = read_date(&mut Cursor::new(&bytes));
+            let dimensions = image::ImageReader::new(Cursor::new(bytes))
+                .with_guessed_format()
+                .ok()
+                .and_then(|r| r.into_dimensions().ok());
+            Photo { taken, dimensions }
+        }))
+    }
+
     pub fn dimensions(&self) -> Option<(u32, u32)> {
         *self.dimensions.get_or_init(|| {
             if self.entry.is_directory_like() {
                 return None;
             }
             let path = &self.entry.path;
-            if remote::is_remote(path) || portable::is_portable_path(path) {
-                return image::ImageReader::new(Cursor::new(provider_header(&self.entry)?))
-                    .with_guessed_format()
-                    .ok()?
-                    .into_dimensions()
-                    .ok();
+            if let Some(photo) = self.provider_photo() {
+                return photo.dimensions;
             }
             if !fs::symlink_metadata(path).ok()?.is_file() {
                 return None;
@@ -74,7 +119,17 @@ impl Source {
                     Some(now)
                 };
             }
-            DateSource::Taken => return *self.photo.get_or_init(|| photo_date(&self.entry)),
+            DateSource::Taken => {
+                return *self.photo.get_or_init(|| {
+                    if self.entry.is_directory_like() {
+                        return None;
+                    }
+                    if let Some(photo) = self.provider_photo() {
+                        return photo.taken;
+                    }
+                    photo_date(&self.entry)
+                });
+            }
             DateSource::Created => self.info().ok()?.created,
             DateSource::Modified => self.info().ok()?.modified,
         }?;
@@ -148,25 +203,27 @@ fn provider_header(entry: &FileEntry) -> Option<Vec<u8>> {
         .ok()
 }
 
+#[derive(Default)]
+struct Photo {
+    taken: Option<NaiveDateTime>,
+    dimensions: Option<(u32, u32)>,
+}
+
 fn photo_date(entry: &FileEntry) -> Option<NaiveDateTime> {
-    if entry.is_directory_like() {
+    if !fs::symlink_metadata(&entry.path).ok()?.is_file() {
         return None;
     }
-    let path = &entry.path;
+    let file = fs::File::open(&entry.path).ok()?;
+    read_date(&mut BufReader::new(file))
+}
+
+fn read_date(input: &mut (impl io::BufRead + io::Seek)) -> Option<NaiveDateTime> {
     let mut reader = exif::Reader::new();
     reader.continue_on_error(true);
-    let data = if remote::is_remote(path) || portable::is_portable_path(path) {
-        reader.read_from_container(&mut Cursor::new(provider_header(entry)?))
-    } else {
-        let meta = fs::symlink_metadata(path).ok()?;
-        if !meta.is_file() {
-            return None;
-        }
-        let file = fs::File::open(path).ok()?;
-        reader.read_from_container(&mut BufReader::new(file))
-    }
-    .or_else(|e| e.distill_partial_result(|_| {}))
-    .ok()?;
+    let data = reader
+        .read_from_container(input)
+        .or_else(|e| e.distill_partial_result(|_| {}))
+        .ok()?;
     let field = data.get_field(exif::Tag::DateTimeOriginal, exif::In::PRIMARY)?;
     let exif::Value::Ascii(raw) = &field.value else {
         return None;
@@ -212,6 +269,25 @@ async fn remote_header(loc: remote::RemoteLocation, length: usize) -> io::Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refresh_recovers_from_failures_without_accepting_a_replaced_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("image.png");
+        image::RgbImage::new(9, 7).save(&path).unwrap();
+        let source = Source::new(FileEntry::from_path(path.clone()).unwrap());
+        let moved = dir.path().join("moved.png");
+        fs::rename(&path, &moved).unwrap();
+        assert!(source.info().is_err());
+        assert_eq!(source.dimensions(), None);
+        fs::rename(&moved, &path).unwrap();
+        let refreshed = source.refreshed();
+        assert!(refreshed.info().is_ok());
+        assert_eq!(refreshed.dimensions(), Some((9, 7)));
+        fs::rename(&path, &moved).unwrap();
+        fs::write(&path, "replacement").unwrap();
+        assert!(refreshed.refreshed().info().is_err());
+    }
 
     #[test]
     fn capture_date_uses_the_exif_camera_clock() {
