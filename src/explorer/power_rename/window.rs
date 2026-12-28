@@ -5,9 +5,11 @@ use crate::explorer::{
     tooltip::{explorer_tooltip, middle_ellipsized_text},
 };
 use gpui::{
-    AnyElement, ClickEvent, Div, FontWeight, KeyDownEvent, Stateful, div, rgb, uniform_list,
+    AnyElement, ClickEvent, Div, FontWeight, HighlightStyle, Hsla, KeyDownEvent, Stateful,
+    StyledText, div, rgb, uniform_list,
 };
 use std::ops::Range;
+use unicode_segmentation::UnicodeSegmentation;
 
 const TEXT: u32 = 0x1a1a1a;
 const MUTED: u32 = 0x616161;
@@ -27,6 +29,80 @@ const SECTIONS: [&str; 7] = [
     "Date",
     "Numbering",
 ];
+
+// Match graphemes, then return UTF-8 byte ranges for GPUI. Most typing changes
+// only one span. A longest common subsequence keeps the text between separate
+// edits (e.g. replacing every occurrence) out of the highlight.
+fn changed_ranges(previous: &str, current: &str) -> Vec<Range<usize>> {
+    let old: Vec<_> = previous.graphemes(true).collect();
+    let new: Vec<_> = current.grapheme_indices(true).collect();
+    let start = old
+        .iter()
+        .zip(&new)
+        .take_while(|(a, (_, b))| *a == b)
+        .count();
+    let tail = old[start..]
+        .iter()
+        .rev()
+        .zip(new[start..].iter().rev())
+        .take_while(|(a, (_, b))| *a == b)
+        .count();
+    let old = &old[start..old.len() - tail];
+    let new = &new[start..new.len() - tail];
+    if new.is_empty() {
+        return Vec::new();
+    }
+    // Invalid replacement strings can be much longer than a filesystem name.
+    if old.is_empty() || old.len() > 255 || new.len() > 255 {
+        let (end, last) = new[new.len() - 1];
+        return std::iter::once(new[0].0..end + last.len()).collect();
+    }
+    let stride = new.len() + 1;
+    let mut lengths = vec![0u16; (old.len() + 1) * stride];
+    for i in (0..old.len()).rev() {
+        for j in (0..new.len()).rev() {
+            let k = i * stride + j;
+            lengths[k] = if old[i] == new[j].1 {
+                1 + lengths[k + stride + 1]
+            } else {
+                lengths[k + stride].max(lengths[k + 1])
+            };
+        }
+    }
+    let mut ranges: Vec<Range<usize>> = Vec::new();
+    let mut i = 0;
+    for (j, &(offset, grapheme)) in new.iter().enumerate() {
+        while i < old.len()
+            && old[i] != grapheme
+            && lengths[i * stride + j] == lengths[(i + 1) * stride + j]
+        {
+            i += 1;
+        }
+        if i < old.len() && old[i] == grapheme {
+            i += 1;
+        } else if let Some(last) = ranges.last_mut().filter(|r| r.end == offset) {
+            last.end += grapheme.len();
+        } else {
+            ranges.push(offset..offset + grapheme.len());
+        }
+    }
+    ranges
+}
+
+fn highlighted_text(
+    label: gpui::SharedString,
+    ranges: Vec<Range<usize>>,
+    strength: f32,
+) -> StyledText {
+    if ranges.is_empty() {
+        return StyledText::new(label);
+    }
+    let style = HighlightStyle {
+        background_color: Some(Hsla::from(rgb(ACCENT)).alpha(0.18 * strength)),
+        ..Default::default()
+    };
+    StyledText::new(label).with_highlights(ranges.into_iter().map(|r| (r, style)))
+}
 
 fn column() -> Div {
     div().flex().flex_col().min_w(px(0.))
@@ -525,12 +601,28 @@ impl PowerRename {
         let row_width = pane - 40. - 2. - 24. - 17. - 8.;
         let cell_width = (row_width - 8.) / 2.;
         let font = crate::settings::current_app_font(cx);
-        let before = middle_ellipsized_text(before, cell_width, &font, 13., w);
+        let before_label = middle_ellipsized_text(before, cell_width, &font, 13., w);
         let mut after_font = font.clone();
         if changed {
             after_font.weight = FontWeight::SEMIBOLD;
         }
-        let after = middle_ellipsized_text(after, cell_width, &after_font, 13., w);
+        let after_label = middle_ellipsized_text(after, cell_width, &after_font, 13., w);
+        let mut lift = 0.;
+        let mut before_ranges = Vec::new();
+        let mut after_ranges = Vec::new();
+        if let Some((start, previous)) = &self.transition
+            && previous[i].name != after
+        {
+            let elapsed = cx.background_executor().now().duration_since(*start);
+            let remaining = (1. - elapsed.as_secs_f32() / LIFT_DURATION.as_secs_f32()).max(0.);
+            lift = remaining * remaining;
+            after_ranges = changed_ranges(&previous[i].name, &after_label);
+            // A deletion has no new glyph to tint. Show the removed characters
+            // in Before when it is the name from which we just removed them.
+            if after_ranges.is_empty() && previous[i].name == *before {
+                before_ranges = changed_ranges(after, &before_label);
+            }
+        }
         let has_error = error.is_some();
         column()
             .id(("power-row", i))
@@ -557,7 +649,7 @@ impl PowerRename {
                             .min_w(px(0.))
                             .truncate()
                             .text_color(rgb(if checked { TEXT } else { MUTED }))
-                            .child(before),
+                            .child(highlighted_text(before_label, before_ranges, lift)),
                     )
                     .child(
                         div()
@@ -572,23 +664,10 @@ impl PowerRename {
                                 MUTED
                             }))
                             .when(changed, |d| d.font_weight(FontWeight::SEMIBOLD))
-                            .when_some(self.transition.as_ref(), |d, (start, updates)| {
-                                if !updates[i] {
-                                    return d;
-                                }
-                                let elapsed = cx.background_executor().now().duration_since(*start);
-                                if elapsed >= LIFT_DURATION {
-                                    return d;
-                                }
-                                let remaining = (1.
-                                    - elapsed.as_secs_f32() / LIFT_DURATION.as_secs_f32())
-                                .powi(2);
-                                w.request_animation_frame();
-                                d.relative()
-                                    .top(px(2. * remaining))
-                                    .opacity(1. - 0.27 * remaining)
+                            .when(lift > 0., |d| {
+                                d.relative().top(px(2. * lift)).opacity(1. - 0.27 * lift)
                             })
-                            .child(after),
+                            .child(highlighted_text(after_label, after_ranges, lift)),
                     ),
             )
             .when(self.multiple_folders, |d| {
@@ -734,6 +813,8 @@ impl Render for PowerRename {
                     },
                     true,
                 )
+            } else if p.has_empty_names {
+                ("Add text or uncheck items with empty names.".into(), false)
             } else if p.changes.is_empty() {
                 ("No names will change.".into(), false)
             } else {
@@ -749,6 +830,13 @@ impl Render for PowerRename {
         } else {
             ("Updating preview…".into(), false)
         };
+        if let Some((start, _)) = &self.transition {
+            if cx.background_executor().now().duration_since(*start) < LIFT_DURATION {
+                w.request_animation_frame();
+            } else {
+                self.transition = None;
+            }
+        }
         let ready = self.ready();
         self.tab_stops.0.borrow_mut().clear();
         let editor = column()
@@ -869,5 +957,27 @@ impl Render for PowerRename {
                         .child("Rename"),
                 ),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::changed_ranges;
+
+    #[test]
+    fn highlights_only_new_graphemes_between_unchanged_spans() {
+        let highlighted = |old: &str, new: &str| {
+            changed_ranges(old, new)
+                .into_iter()
+                .map(|range| new[range].to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(highlighted("Trip.jpg", "Trips.jpg"), ["s"]);
+        assert_eq!(highlighted("a-a.txt", "bb-bb.txt"), ["bb", "bb"]);
+        assert_eq!(highlighted("img_A.jpg", "IMG_A.JPG"), ["IMG", "JPG"]);
+        assert_eq!(highlighted("e👩.txt", "e\u{301}👩‍💻.txt"), ["e\u{301}👩‍💻"]);
+        assert!(highlighted("IMG_001.jpg", "001.jpg").is_empty());
+        assert!(highlighted("same", "same").is_empty());
+        assert!(highlighted("photo.jpg", "").is_empty());
     }
 }

@@ -248,7 +248,7 @@ struct PowerRename {
     // or correcting a rule, retain the previous display rows without its plan.
     preview: Option<Preview>,
     previous_rows: Vec<batch::Row>,
-    transition: Option<(Instant, Vec<bool>)>,
+    transition: Option<(Instant, Vec<batch::Row>)>,
     error: Option<String>,
     busy: bool,
     job: Option<Task<()>>,
@@ -351,17 +351,13 @@ impl PowerRename {
             let _ = this.update(cx, |this, cx| {
                 match result {
                     Ok(Some(preview)) => {
-                        let changed: Vec<_> = this
-                            .previous_rows
+                        let previous = std::mem::take(&mut this.previous_rows);
+                        let changed = previous
                             .iter()
                             .zip(&preview.rows)
-                            .map(|(old, new)| old.name != new.name)
-                            .collect();
-                        this.transition = changed
-                            .iter()
-                            .any(|&c| c)
-                            .then(|| (cx.background_executor().now(), changed));
-                        this.previous_rows = Vec::new();
+                            .any(|(old, new)| old.name != new.name);
+                        this.transition =
+                            changed.then(|| (cx.background_executor().now(), previous));
                         this.preview = Some(preview);
                     }
                     Ok(None) => return,
@@ -384,7 +380,7 @@ impl PowerRename {
             && self
                 .preview
                 .as_ref()
-                .is_some_and(|p| p.errors == 0 && !p.changes.is_empty())
+                .is_some_and(|p| !p.has_empty_names && p.errors == 0 && !p.changes.is_empty())
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -592,7 +588,9 @@ mod tests {
         cx.read_entity(&dialog, |v, _| {
             assert!(v.ready());
             assert_eq!(v.displayed_rows()[0].name, "first.txt");
-            assert_eq!(v.transition.as_ref().unwrap().1, [true, false]);
+            let previous = &v.transition.as_ref().unwrap().1;
+            assert_eq!(previous[0].name, "a.txt");
+            assert_eq!(previous[1].name, v.displayed_rows()[1].name);
         });
         cx.simulate_input("2");
         cx.executor().advance_clock(Duration::from_millis(60));
@@ -624,6 +622,64 @@ mod tests {
             assert!(v.transition.is_none());
         });
         assert!(temp.path().join("a.txt").is_file());
+    }
+
+    #[gpui::test]
+    fn removal_can_leave_empty_rows_until_another_rule_supplies_text(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (temp, owner, host) = test_view_entity(cx, &["a", "better.txt"]);
+        let mut cx = open_dialog(&owner, host);
+        let dialog = cx.update(|w, _| w.root::<PowerRename>().unwrap().unwrap());
+        click(&mut cx, "Remove");
+        click(&mut cx, "power-rename-first");
+        cx.simulate_input("2");
+        settle(&mut cx);
+        cx.dispatch_action(RenameCommit);
+        cx.read_entity(&dialog, |v, _| {
+            let preview = v.preview.as_ref().unwrap();
+            assert_eq!(preview.rows[0].name, "");
+            assert_eq!(preview.rows[1].name, "tter.txt");
+            assert_eq!(preview.errors, 0);
+            assert_eq!(preview.changes.len(), 1);
+            assert!(!v.ready() && !v.busy);
+        });
+        assert!(temp.path().join("better.txt").is_file());
+        click(&mut cx, "power-row-0");
+        cx.read_entity(&dialog, |v, _| assert!(v.ready()));
+        click(&mut cx, "power-row-0");
+        click(&mut cx, "power-rename-first");
+        cx.simulate_input("9");
+        settle(&mut cx);
+        cx.read_entity(&dialog, |v, _| {
+            assert_eq!(v.displayed_rows()[1].name, ".txt")
+        });
+        click(&mut cx, "both");
+        cx.read_entity(&dialog, |v, _| {
+            assert!(
+                v.displayed_rows()
+                    .iter()
+                    .all(|r| r.name.is_empty() && r.error.is_none())
+            );
+            assert!(!v.ready());
+        });
+        click(&mut cx, "Remove");
+        click(&mut cx, "Add");
+        click(&mut cx, "power-rename-prefix");
+        cx.simulate_input("New");
+        settle(&mut cx);
+        cx.read_entity(&dialog, |v, _| {
+            let preview = v.preview.as_ref().unwrap();
+            assert_eq!(preview.rows[0].name, "New");
+            assert_eq!(preview.rows[1].name, "New");
+            assert_eq!(preview.errors, 2); // Genuine duplicate names are still blocked.
+        });
+        click(&mut cx, "name");
+        cx.read_entity(&dialog, |v, _| {
+            assert!(v.ready());
+            assert_eq!(v.displayed_rows()[0].name, "New");
+            assert_eq!(v.displayed_rows()[1].name, "New.txt");
+        });
     }
 
     #[gpui::test]

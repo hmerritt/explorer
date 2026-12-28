@@ -283,9 +283,8 @@ impl Rules {
         if self.scope == Scope::Extension && !name.is_empty() {
             name.insert(0, '.')
         }
-        if (self.scope == Scope::Name || protected.is_some()) && name.is_empty() {
-            return Err("The name cannot be empty.".into());
-        }
+        // Removing the whole stem can still leave a valid name such as ".jpg".
+        // The preview handles a completely empty result as an unfinished edit.
         Ok(format!("{before}{name}{after}"))
     }
 }
@@ -335,6 +334,35 @@ mod tests {
         );
         assert!(Substitution::compile("(", String::new(), false, false, true).is_err());
     }
+    #[test]
+    fn removal_can_consume_the_entire_scope_before_other_rules_run() {
+        let mut rules = Rules {
+            first: usize::MAX,
+            ..Default::default()
+        };
+        assert_eq!(output(&rules, "photo.jpg"), ".jpg");
+        assert_eq!(output(&rules, "photo"), "");
+        rules.scope = Scope::Extension;
+        assert_eq!(output(&rules, "photo.jpg"), "photo");
+        assert_eq!(output(&rules, "photo"), "photo");
+        rules.scope = Scope::Both;
+        assert_eq!(output(&rules, "photo.jpg"), "");
+        assert_eq!(output(&rules, "photo.lnk"), ".lnk");
+        rules.prefix = "New".into();
+        assert_eq!(output(&rules, "photo.jpg"), "New");
+        rules.scope = Scope::Name;
+        rules.first = 0;
+        rules.last = 100;
+        assert_eq!(output(&rules, "photo.jpg"), "New.jpg");
+        rules.last = 1;
+        rules.first = 1;
+        assert_eq!(output(&rules, "👩‍💻e\u{301}.txt"), "New.txt");
+        rules.first = 0;
+        rules.last = 0;
+        rules.range = Some((1, 100));
+        assert_eq!(output(&rules, "photo.jpg"), "New.jpg");
+    }
+
     #[test]
     fn literal_replacement_respects_case_occurrence_and_dollar_signs() {
         let rules = Rules {

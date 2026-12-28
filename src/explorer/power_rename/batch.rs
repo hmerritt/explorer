@@ -27,6 +27,7 @@ pub(super) struct Preview {
     pub rows: Vec<Row>,
     pub changes: Vec<Change>,
     pub errors: usize,
+    pub has_empty_names: bool,
 }
 
 pub(super) struct Row {
@@ -50,6 +51,7 @@ impl Preview {
         let mut counter = Counter::default();
         let mut rows = Vec::with_capacity(items.len());
         let mut changes = Vec::new();
+        let mut has_empty_names = false;
         let mut indices = Vec::new();
         for (index, source) in items.iter().enumerate() {
             if cancelled() {
@@ -68,7 +70,10 @@ impl Preview {
                         source.date(rules.source, now)
                     };
                     row.name = rules.transform(entry, date, &mut counter)?;
-                    if row.name != entry.name {
+                    if row.name.is_empty() {
+                        // Leave the row editable, but never plan a move to an empty path.
+                        has_empty_names = true;
+                    } else if row.name != entry.name {
                         // Keep invalid proposals visible in After, but never
                         // include them in the executable set of changes.
                         validate(&row.name)?;
@@ -102,6 +107,7 @@ impl Preview {
             rows,
             changes,
             errors,
+            has_empty_names,
         })
     }
 }
