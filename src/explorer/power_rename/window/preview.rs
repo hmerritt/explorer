@@ -1,5 +1,17 @@
 use super::*;
 
+struct ManualRow(usize);
+struct DragName(String);
+impl Render for DragName {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        group()
+            .p(px(8.))
+            .max_w(px(320.))
+            .shadow_md()
+            .child(caption(self.0.clone()).truncate())
+    }
+}
+
 const GUTTER: f32 = 7.;
 const PADDING: f32 = 16.;
 
@@ -138,6 +150,7 @@ impl PowerRename {
             lift = (1. - elapsed / LIFT_DURATION.as_secs_f32()).max(0.).powi(2);
             tint = (1. - elapsed / TINT_DURATION.as_secs_f32()).max(0.);
         }
+        let manual = self.manual();
         let diff = self
             .table
             .diffs
@@ -185,6 +198,17 @@ impl PowerRename {
             })
             .hover(move |s| s.bg(rgb(if has_error { 0xffe5e3 } else { 0xe5f1fb })))
             .tooltip(explorer_tooltip(tip))
+            .when(manual, |d| {
+                let label = before.clone();
+                d.on_drag(ManualRow(i), move |_, _, _, cx| {
+                    cx.new(|_| DragName(label.clone()))
+                })
+                .drag_over::<ManualRow>(|s, _, _, _| s.bg(rgb(0xd6ebfc)).border_color(rgb(ACCENT)))
+                .on_drop(cx.listener(move |this, source: &ManualRow, _, cx| {
+                    this.reorder(source.0, i, cx);
+                    cx.stop_propagation();
+                }))
+            })
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, e: &MouseDownEvent, w, cx| {
@@ -275,7 +299,7 @@ impl PowerRename {
             d.child(glyph(if desc { "\u{E70D}" } else { "\u{E70E}" }).text_size(px(10.)))
         })
         .tooltip(explorer_tooltip(
-            "Sort preview only · Numbering follows Explorer order",
+            "Sort preview only · Set numbering order in Numbering",
         ))
     }
 
@@ -652,6 +676,10 @@ impl PowerRename {
         }
         if !self.table.focus.is_focused(w) {
             return false;
+        }
+        if m.alt && matches!(key, "up" | "down") && self.manual() {
+            self.move_number(self.table.cursor, key == "down", cx);
+            return true;
         }
         let t = &mut self.table;
         if t.visible.is_empty() {

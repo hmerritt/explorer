@@ -1,6 +1,6 @@
 use super::super::{entry::FileEntry, portable_devices as portable, remote_fs as remote};
 use super::rules::DateSource;
-use chrono::{DateTime, Local, NaiveDateTime};
+use chrono::{DateTime, Local, NaiveDateTime, TimeZone};
 use std::{
     fs,
     io::{self, BufReader, Cursor},
@@ -13,6 +13,7 @@ pub(super) struct Source {
     pub entry: FileEntry,
     info: OnceLock<Result<Info, String>>,
     photo: OnceLock<Option<NaiveDateTime>>,
+    dimensions: OnceLock<Option<(u32, u32)>>,
 }
 
 pub(super) struct Info {
@@ -27,6 +28,7 @@ impl Source {
             entry,
             info: OnceLock::new(),
             photo: OnceLock::new(),
+            dimensions: OnceLock::new(),
         }
     }
     pub fn info(&self) -> Result<&Info, String> {
@@ -35,14 +37,53 @@ impl Source {
             .as_ref()
             .map_err(Clone::clone)
     }
-    pub fn date(&self, source: DateSource, now: NaiveDateTime) -> Option<NaiveDateTime> {
+    pub fn dimensions(&self) -> Option<(u32, u32)> {
+        *self.dimensions.get_or_init(|| {
+            if self.entry.is_directory_like() {
+                return None;
+            }
+            let path = &self.entry.path;
+            if remote::is_remote(path) || portable::is_portable_path(path) {
+                return image::ImageReader::new(Cursor::new(provider_header(&self.entry)?))
+                    .with_guessed_format()
+                    .ok()?
+                    .into_dimensions()
+                    .ok();
+            }
+            if !fs::symlink_metadata(path).ok()?.is_file() {
+                return None;
+            }
+            image::ImageReader::open(path)
+                .ok()?
+                .with_guessed_format()
+                .ok()?
+                .into_dimensions()
+                .ok()
+        })
+    }
+
+    pub fn date(&self, source: DateSource, now: NaiveDateTime, utc: bool) -> Option<NaiveDateTime> {
         let time = match source {
-            DateSource::Now => return Some(now),
+            DateSource::Now => {
+                return if utc {
+                    Local
+                        .from_local_datetime(&now)
+                        .earliest()
+                        .map(|t| t.naive_utc())
+                } else {
+                    Some(now)
+                };
+            }
             DateSource::Taken => return *self.photo.get_or_init(|| photo_date(&self.entry)),
             DateSource::Created => self.info().ok()?.created,
             DateSource::Modified => self.info().ok()?.modified,
         }?;
-        Some(DateTime::<Local>::from(time).naive_local())
+        let dt = DateTime::<Local>::from(time);
+        Some(if utc {
+            dt.naive_utc()
+        } else {
+            dt.naive_local()
+        })
     }
 }
 
@@ -91,9 +132,21 @@ pub(super) fn inspect(path: &Path, name: &str) -> Result<Info, String> {
     })
 }
 
-// Previewing a large selection must not fetch whole remote images. Most EXIF
-// headers occur at the beginning. Treat unavailable metadata as a row error.
+// Bound remote reads for EXIF and dimensions. If a header is incomplete,
+// the rule can use its configured fallback for missing metadata.
 const HEADER_LIMIT: u32 = 2 * 1024 * 1024;
+
+fn provider_header(entry: &FileEntry) -> Option<Vec<u8>> {
+    let path = &entry.path;
+    if portable::is_portable_path(path) {
+        return portable::photo_header(path, HEADER_LIMIT).ok();
+    }
+    let location = remote::RemoteLocation::from_provider(path)?;
+    let length = entry.size?.min(HEADER_LIMIT as u64) as usize;
+    remote::runtime()
+        .block_on(remote_header(location, length))
+        .ok()
+}
 
 fn photo_date(entry: &FileEntry) -> Option<NaiveDateTime> {
     if entry.is_directory_like() {
@@ -102,16 +155,8 @@ fn photo_date(entry: &FileEntry) -> Option<NaiveDateTime> {
     let path = &entry.path;
     let mut reader = exif::Reader::new();
     reader.continue_on_error(true);
-    let data = if remote::is_remote(path) {
-        let location = remote::RemoteLocation::from_provider(path)?;
-        let length = entry.size?.min(HEADER_LIMIT as u64) as usize;
-        let bytes = remote::runtime()
-            .block_on(remote_header(location, length))
-            .ok()?;
-        reader.read_from_container(&mut Cursor::new(bytes))
-    } else if portable::is_portable_path(path) {
-        let bytes = portable::photo_header(path, HEADER_LIMIT).ok()?;
-        reader.read_from_container(&mut Cursor::new(bytes))
+    let data = if remote::is_remote(path) || portable::is_portable_path(path) {
+        reader.read_from_container(&mut Cursor::new(provider_header(entry)?))
     } else {
         let meta = fs::symlink_metadata(path).ok()?;
         if !meta.is_file() {

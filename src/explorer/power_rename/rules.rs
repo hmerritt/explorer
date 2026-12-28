@@ -1,10 +1,16 @@
 use super::super::{
-    entry::FileEntry,
     rename::{hidden_rename_suffix, validate_rename_text},
     url_shortcut::is_reserved_shortcut_name,
 };
+#[cfg(test)]
+use super::{super::entry::FileEntry, Source};
+use super::{
+    sequence::{Counter, Sequence},
+    text_rules::*,
+    tokens::{Fallback, Tokens},
+};
 use chrono::NaiveDateTime;
-use heck::{ToLowerCamelCase, ToSnakeCase};
+use heck::{ToKebabCase, ToLowerCamelCase, ToShoutySnakeCase, ToSnakeCase, ToUpperCamelCase};
 use regex::{Regex, RegexBuilder};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -25,6 +31,11 @@ pub(super) enum Case {
     Sentence,
     Snake,
     Camel,
+    Pascal,
+    Kebab,
+    Constant,
+    Dot,
+    Invert,
 }
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub(super) enum Placement {
@@ -49,6 +60,17 @@ pub(super) struct Rules {
     pub regex: Option<Substitution>,
     pub literal: Option<Substitution>,
     pub case: Case,
+    pub acronyms: bool,
+    pub removal: Removal,
+    pub left: String,
+    pub right: String,
+    pub cleanup: Cleanup,
+    pub anchor: Anchor,
+    pub marker: String,
+    pub sequence: Sequence,
+    pub fallback: Fallback,
+    pub utc: bool,
+    pub fixed: Option<NaiveDateTime>,
     pub first: usize,
     pub last: usize,
     pub range: Option<(usize, usize)>,
@@ -58,7 +80,7 @@ pub(super) struct Rules {
     pub suffix: String,
     pub date: Placement,
     pub date_position: usize,
-    pub date_format: &'static str,
+    pub date_format: String,
     pub date_separator: String,
     pub source: DateSource,
     pub number: Placement,
@@ -75,6 +97,8 @@ pub(super) struct Substitution {
     with: String,
     all: bool,
     literal: bool,
+    pub occurrence: Occurrence,
+    pub nth: usize,
 }
 
 impl Substitution {
@@ -85,6 +109,17 @@ impl Substitution {
         match_case: bool,
         all: bool,
     ) -> Result<Option<Self>, String> {
+        Self::compile_with_boundary(find, with, literal, match_case, all, Boundary::Anywhere)
+    }
+
+    pub fn compile_with_boundary(
+        find: &str,
+        with: String,
+        literal: bool,
+        match_case: bool,
+        all: bool,
+        boundary: Boundary,
+    ) -> Result<Option<Self>, String> {
         if find.is_empty() {
             return Ok(None);
         }
@@ -93,29 +128,85 @@ impl Substitution {
         } else {
             find.to_owned()
         };
+        let pattern = match boundary {
+            Boundary::Anywhere => pattern,
+            Boundary::Word => format!(r"\b{pattern}\b"),
+            Boundary::Start => format!("^{pattern}"),
+            Boundary::End => format!("{pattern}$"),
+        };
         let pattern = RegexBuilder::new(&pattern)
             .case_insensitive(!match_case)
             .build()
             .map_err(|e| {
-                format!(
-                    "Invalid pattern: {}",
-                    e.to_string()
-                        .lines()
-                        .last()
-                        .unwrap_or("Check the expression.")
-                )
+                let msg = e.to_string();
+                let reason = msg.lines().last().unwrap_or("Invalid pattern");
+                if let Some(pos) = msg.lines().rev().find_map(|line| {
+                    line.find('^')
+                        .filter(|_| line.trim_start().starts_with('^') && line.starts_with("    "))
+                }) {
+                    format!("Character {} · {reason}", pos.saturating_sub(4) + 1)
+                } else {
+                    reason.to_owned()
+                }
             })?;
         Ok(Some(Self {
             pattern,
             with,
             all,
             literal,
+            occurrence: Occurrence::Global,
+            nth: 1,
         }))
     }
-    fn apply(&self, s: &str) -> Result<String, String> {
+    pub fn warning(&self) -> Option<String> {
+        static REFERENCES: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+            Regex::new(r"\$(?:\$|\{([^}]*)\}|([a-zA-Z0-9_]+))").unwrap()
+        });
+        for cap in REFERENCES.captures_iter(&self.with) {
+            if let Some(group) = cap.get(1).or_else(|| cap.get(2)) {
+                let id = group.as_str();
+                if !id
+                    .parse::<usize>()
+                    .is_ok_and(|i| i < self.pattern.captures_len())
+                    && !self.pattern.capture_names().flatten().any(|n| n == id)
+                {
+                    return Some(format!("Unknown capture ${id} expands to empty text."));
+                }
+            }
+        }
+        None
+    }
+
+    fn replace(&self, s: &str, info: &mut MatchInfo) -> Result<String, String> {
+        let chosen = match self.occurrence {
+            Occurrence::Global if !self.all => Some(1),
+            Occurrence::First => Some(1),
+            Occurrence::Nth => Some(self.nth),
+            Occurrence::Last => Some(self.pattern.find_iter(s).count()),
+            _ => None,
+        };
+        let mut hits = 0;
         let mut out = String::new();
         let mut end = 0;
-        for captures in self.pattern.captures_iter(s) {
+        for (i, captures) in self.pattern.captures_iter(s).enumerate() {
+            if chosen.is_some_and(|n| n != i + 1) {
+                continue;
+            }
+            if !self.literal && info.example.is_none() && hits == 0 {
+                info.captures = self
+                    .pattern
+                    .capture_names()
+                    .enumerate()
+                    .skip(1)
+                    .take(12)
+                    .map(|(i, label)| {
+                        let key = label.map_or_else(|| i.to_string(), str::to_owned);
+                        let value = captures.get(i).map_or("∅", |m| m.as_str());
+                        format!("${key} = {value}")
+                    })
+                    .collect();
+            }
+            hits += 1;
             let found = captures.get(0).unwrap();
             out.push_str(&s[end..found.start()]);
             if self.literal {
@@ -127,11 +218,16 @@ impl Substitution {
                 return Err("Replacement is too long.".into());
             }
             end = found.end();
-            if !self.all {
+            if chosen.is_some() {
                 break;
             }
         }
         out.push_str(&s[end..]);
+        if hits > 0 {
+            info.count += hits;
+            info.files += 1;
+            info.example.get_or_insert_with(|| format!("{s} → {out}"));
+        }
         Ok(out)
     }
 }
@@ -150,7 +246,28 @@ fn capitalize(s: &str) -> String {
     result
 }
 
-fn case(s: String, mode: Case) -> String {
+fn case(s: String, mode: Case, acronyms: bool) -> String {
+    if acronyms && matches!(mode, Case::Title | Case::Sentence) {
+        let mut first = true;
+        return s
+            .split_word_bounds()
+            .map(|word| {
+                let initial = first;
+                if word.chars().any(char::is_alphabetic) {
+                    first = false;
+                }
+                if word.chars().filter(|c| c.is_uppercase()).count() > 1
+                    && !word.chars().any(char::is_lowercase)
+                {
+                    word.to_owned()
+                } else if initial || mode == Case::Title {
+                    capitalize(word)
+                } else {
+                    word.to_lowercase()
+                }
+            })
+            .collect();
+    }
     match mode {
         Case::Same => s,
         Case::Lower => s.to_lowercase(),
@@ -159,6 +276,20 @@ fn case(s: String, mode: Case) -> String {
         Case::Sentence => capitalize(&s),
         Case::Snake => s.to_snake_case(),
         Case::Camel => s.to_lower_camel_case(),
+        Case::Pascal => s.to_upper_camel_case(),
+        Case::Kebab => s.to_kebab_case(),
+        Case::Constant => s.to_shouty_snake_case(),
+        Case::Dot => s.to_snake_case().replace('_', "."),
+        Case::Invert => s
+            .chars()
+            .map(|c| {
+                if c.is_uppercase() {
+                    c.to_lowercase().to_string()
+                } else {
+                    c.to_uppercase().to_string()
+                }
+            })
+            .collect(),
     }
 }
 
@@ -181,12 +312,6 @@ fn place(s: &mut String, where_: Placement, at: usize, text: &str, separator: &s
     }
 }
 
-#[derive(Default)]
-pub(super) struct Counter {
-    previous: Option<String>,
-    value: Option<i64>,
-}
-
 pub(super) fn validate(name: &str) -> Result<(), String> {
     validate_rename_text(name)?;
     if name.ends_with(['.', ' '])
@@ -202,12 +327,38 @@ pub(super) fn validate(name: &str) -> Result<(), String> {
 }
 
 impl Rules {
-    pub fn transform(
+    #[cfg(test)]
+    fn transform(
         &self,
         item: &FileEntry,
         date: Option<NaiveDateTime>,
         counter: &mut Counter,
     ) -> Result<String, String> {
+        if self.date != Placement::Off && date.is_none() {
+            return Err("Date unavailable.".into());
+        }
+        let source = Source::new(item.clone());
+        self.process(
+            &Tokens {
+                source: &source,
+                now: date.unwrap_or_default(),
+                index: 1,
+                utc: false,
+            },
+            counter,
+            &mut Feedback::default(),
+            true,
+        )
+    }
+
+    pub fn process(
+        &self,
+        tokens: &Tokens<'_>,
+        counter: &mut Counter,
+        feedback: &mut Feedback,
+        number: bool,
+    ) -> Result<String, String> {
+        let item = &tokens.source.entry;
         let protected = hidden_rename_suffix(item, true);
         let suffix = hidden_rename_suffix(item, false);
         let split = item.name.len() - suffix.as_deref().map_or(0, str::len);
@@ -220,64 +371,117 @@ impl Rules {
             _ => ("", &item.name[..split], &item.name[split..]),
         };
         let mut name = input.to_owned();
-        for rule in [&self.regex, &self.literal].into_iter().flatten() {
-            name = rule.apply(&name)?;
+        if let Some(regex) = &self.regex {
+            name = regex.replace(&name, &mut feedback.regex)?;
         }
-        name = case(name, self.case);
+        if let Some(literal) = &self.literal {
+            name = literal.replace(&name, &mut feedback.literal)?;
+        }
+        if self.case != Case::Same {
+            let transformed = case(name.clone(), self.case, self.acronyms);
+            feedback
+                .case
+                .get_or_insert_with(|| format!("{name} → {transformed}"));
+            name = transformed;
+        }
         if self.first != 0 || self.last != 0 || self.range.is_some() {
             let count = name.graphemes(true).count();
             name = name
                 .graphemes(true)
                 .enumerate()
                 .filter_map(|(i, g)| {
-                    let in_range = self.range.is_some_and(|(from, to)| i >= from - 1 && i < to);
+                    let pos = if self.removal.reverse {
+                        count - i
+                    } else {
+                        i + 1
+                    };
+                    let in_range = self
+                        .range
+                        .is_some_and(|(from, to)| (from..=to).contains(&pos));
                     (i >= self.first && i < count.saturating_sub(self.last) && !in_range)
                         .then_some(g)
                 })
                 .collect();
         }
+        name = self.removal.apply(name, &self.left, &self.right);
+        name = self.cleanup.apply(name);
         if !self.insert.is_empty() {
-            place(
-                &mut name,
-                Placement::Insert,
-                self.position,
-                &self.insert,
-                "",
-            )
+            match self.anchor {
+                Anchor::Position => place(
+                    &mut name,
+                    Placement::Insert,
+                    self.position,
+                    &tokens.expand(&self.insert)?,
+                    "",
+                ),
+                Anchor::End => {
+                    let at = name
+                        .graphemes(true)
+                        .count()
+                        .saturating_sub(self.position.saturating_sub(1));
+                    place(
+                        &mut name,
+                        Placement::Insert,
+                        at + 1,
+                        &tokens.expand(&self.insert)?,
+                        "",
+                    );
+                }
+                Anchor::Before | Anchor::After => {
+                    if let Some(i) = name.find(&self.marker) {
+                        let offset = if self.anchor == Anchor::After {
+                            self.marker.len()
+                        } else {
+                            0
+                        };
+                        name.insert_str(i + offset, &tokens.expand(&self.insert)?);
+                    }
+                }
+            }
         }
-        name.insert_str(0, &self.prefix);
-        name.push_str(&self.suffix);
+        name.insert_str(0, &tokens.expand(&self.prefix)?);
+        name.push_str(&tokens.expand(&self.suffix)?);
         if self.date != Placement::Off {
-            let date =
-                date.ok_or("Date unavailable. Choose another source or uncheck this item.")?;
+            let read = |source| tokens.source.date(source, tokens.now, self.utc);
+            let date = match self.fixed.or_else(|| read(self.source)) {
+                Some(date) => date,
+                None => match self.fallback {
+                    Fallback::Error => {
+                        return Err(
+                            "Date unavailable. Choose a fallback or uncheck this item.".into()
+                        );
+                    }
+                    Fallback::Skip => {
+                        feedback.skipped += 1;
+                        return Ok(item.name.clone());
+                    }
+                    Fallback::Use(alt) => {
+                        let date = read(alt).ok_or("Both dates unavailable.")?;
+                        feedback.fallback += 1;
+                        date
+                    }
+                },
+            };
+            let formatted = date.format(&self.date_format).to_string();
+            feedback.date.get_or_insert_with(|| formatted.clone());
             place(
                 &mut name,
                 self.date,
                 self.date_position,
-                &date.format(self.date_format).to_string(),
+                &formatted,
                 &self.date_separator,
             );
         }
-        if self.number != Placement::Off {
-            let key = self
-                .break_at
-                .checked_sub(1)
-                .and_then(|i| name.graphemes(true).nth(i))
-                .map(str::to_owned);
-            let value = match counter.value {
-                Some(value) if counter.previous == key => value
-                    .checked_add(self.increment)
-                    .ok_or("Number exceeds the supported range.")?,
-                _ => self.start,
-            };
-            counter.previous = key;
-            counter.value = Some(value);
-            let number = format!("{value:0width$}", width = self.pad);
+        if number && self.number != Placement::Off {
+            let value = counter.next(self, tokens.source, &name, tokens.now)?;
+            if feedback.numbers.len() < 5 {
+                feedback.numbers.push(value.clone());
+            }
             place(
                 &mut name,
                 self.number,
                 self.number_position,
-                &number,
+                &value,
                 &self.number_separator,
             );
         }
@@ -315,7 +519,7 @@ mod tests {
             position: 2,
             suffix: "s".into(),
             date: Placement::Prefix,
-            date_format: "%Y-%m-%d",
+            date_format: "%Y-%m-%d".into(),
             date_separator: " ".into(),
             ..Default::default()
         };
@@ -401,7 +605,7 @@ mod tests {
         let rules = Rules {
             date: Placement::Insert,
             date_position: 2,
-            date_format: "%Y%m%d",
+            date_format: "%Y%m%d".into(),
             date_separator: "_".into(),
             number: Placement::Insert,
             number_position: 2,

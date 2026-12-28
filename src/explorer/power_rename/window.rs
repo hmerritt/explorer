@@ -10,7 +10,9 @@ use gpui::{
 };
 
 use super::table::{Command, Divider, Filter, Sort};
+mod editor;
 mod preview;
+pub(super) use editor::pattern_runs;
 
 const TEXT: u32 = 0x1a1a1a;
 const MUTED: u32 = 0x616161;
@@ -22,7 +24,7 @@ const STACKED_WIDTH: f32 = 800.;
 pub(super) const SIDEBAR_WIDTH: f32 = 354.;
 const LIFT_DURATION: Duration = Duration::from_millis(175);
 const TINT_DURATION: Duration = Duration::from_millis(290);
-const SECTIONS: [&str; 7] = [
+const SECTIONS: [&str; 8] = [
     "Regex",
     "Replace",
     "Case",
@@ -30,7 +32,12 @@ const SECTIONS: [&str; 7] = [
     "Add",
     "Date",
     "Numbering",
+    "Clean up",
 ];
+const CARD_ORDER: [usize; 8] = [0, 1, 2, 3, 7, 4, 5, 6];
+fn card_position(i: usize) -> usize {
+    CARD_ORDER.iter().position(|&x| x == i).unwrap()
+}
 
 fn column() -> Div {
     div().flex().flex_col().min_w(px(0.))
@@ -151,12 +158,15 @@ impl Form {
                 })
             }
             2 if self.case != Case::Same => Some(format!("{:?}", self.case)),
+            3 if self.removal.all => Some("All text".into()),
             3 => parts(&[
                 ("First", "first"),
                 ("Last", "last"),
                 ("From", "from"),
                 ("To", "to"),
-            ]),
+            ])
+            .or_else(|| (self.removal != Removal::default()).then(|| "Custom".into())),
+            7 if self.cleanup.count() > 0 => Some(format!("{} selected", self.cleanup.count())),
             4 => parts(&[
                 ("Prefix", "prefix"),
                 ("Insert", "insert"),
@@ -177,7 +187,7 @@ impl Form {
 }
 
 impl PowerRename {
-    fn sync_inputs(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn sync_inputs(&mut self, cx: &mut Context<Self>) {
         for (&id, input) in &self.inputs {
             let value = &self.form.text[id];
             if input.read(cx).content() != value {
@@ -197,14 +207,14 @@ impl PowerRename {
         self.form.scope = Scope::Name;
         self.form.match_case = false;
         self.form.all = true;
-        self.overrides.clear();
+        self.overrides = Arc::default();
         self.sync_inputs(cx);
     }
 
     fn step(&mut self, id: &'static str, delta: i64, cx: &mut Context<Self>) {
         let min = match id {
             "start" | "step" => i64::MIN,
-            "from" | "to" | "at" | "date_at" | "num_at" => 1,
+            "from" | "to" | "at" | "date_at" | "num_at" | "nth" | "break" => 1,
             _ => 0,
         };
         let n = self.form.text[id].trim().parse::<i64>().unwrap_or(0);
@@ -401,7 +411,7 @@ impl PowerRename {
     fn section(&mut self, i: usize, w: &Window, cx: &mut Context<Self>) -> Div {
         let open = self.sections[i];
         let summary = self.form.summary(i);
-        const TOGGLES: [&str; 7] = [
+        const TOGGLES: [&str; 8] = [
             "enable-regex",
             "enable-replace",
             "enable-case",
@@ -409,8 +419,9 @@ impl PowerRename {
             "enable-add",
             "enable-date",
             "enable-number",
+            "enable-clean",
         ];
-        const RESETS: [&str; 7] = [
+        const RESETS: [&str; 8] = [
             "reset-regex",
             "reset-replace",
             "reset-case",
@@ -418,9 +429,22 @@ impl PowerRename {
             "reset-add",
             "reset-date",
             "reset-number",
+            "reset-clean",
         ];
         let disabled = self.form.disabled[i];
         let configured = summary.is_some()
+            || (i == 1
+                && (self.form.boundary != Boundary::Anywhere
+                    || self.form.occurrence != Occurrence::Global))
+            || (i == 2 && self.form.acronyms)
+            || (i == 4 && self.form.anchor != Anchor::Position)
+            || (i == 5
+                && (self.form.format != 0
+                    || self.form.fixed
+                    || self.form.utc
+                    || self.form.source != DateSource::Now
+                    || self.form.fallback != Fallback::Error))
+            || (i == 6 && self.form.sequence != Sequence::default())
             || disabled
             || FIELDS.iter().any(|&(id, value, _)| {
                 SECTION_FIELDS[i].contains(&id) && self.form.text[id] != value
@@ -434,13 +458,13 @@ impl PowerRename {
                 this.sections[i] = !this.sections[i];
                 this.controls[SECTIONS[i]].focus(w);
                 if this.sections[i] && !this.keyboard_focus {
-                    this.body.scroll_to_item(i);
+                    this.body.scroll_to_item(card_position(i));
                 }
                 cx.notify();
             })
             .flex_1()
             .min_w(px(0.))
-            .h(px(36.))
+            .h(px(34.))
             .px(px(8.))
             .gap(px(7.))
             .child(
@@ -473,7 +497,7 @@ impl PowerRename {
             .gap(px(2.))
             .flex_none()
             .px(px(3.))
-            .h(px(38.))
+            .h(px(36.))
             .child(top);
         if configured {
             header = header
@@ -518,134 +542,7 @@ impl PowerRename {
             .when(disabled, |d| {
                 d.child(caption("Paused · Enable to apply these edits."))
             });
-        let body = match i {
-            0 => content
-                .child(self.field("pattern", "Match", w, cx))
-                .child(self.field("replacement", "Replace", w, cx))
-                .child(caption("Use $1 or $2 to reuse captured text.")),
-            1 => content
-                .child(self.field("find", "Replace", w, cx))
-                .child(self.field("with", "With", w, cx)),
-            2 => content.child(self.choices(
-                &[
-                    ("same", "Same", Case::Same),
-                    ("lower", "Lower", Case::Lower),
-                    ("upper", "Upper", Case::Upper),
-                    ("title", "Title", Case::Title),
-                    ("sentence", "Sentence", Case::Sentence),
-                    ("snake", "Snake", Case::Snake),
-                    ("camel", "Camel", Case::Camel),
-                ],
-                |f| &mut f.case,
-                cx,
-            )),
-            3 => content
-                .child(
-                    line()
-                        .child(self.field("first", "First N", w, cx))
-                        .child(self.field("last", "Last N", w, cx)),
-                )
-                .child(
-                    line()
-                        .child(self.field("from", "From", w, cx))
-                        .child(self.field("to", "To", w, cx)),
-                )
-                .child(caption(
-                    "Positions start at 1. Both endpoints are included.",
-                )),
-            4 => content
-                .child(self.field("prefix", "Prefix", w, cx))
-                .child(
-                    line()
-                        .child(self.field("insert", "Insert", w, cx))
-                        .child(self.field("at", "At position", w, cx)),
-                )
-                .child(self.field("suffix", "Suffix", w, cx))
-                .child(caption("Position 1 inserts before the first character.")),
-            5 => self.date_fields(content, w, cx),
-            _ => self.number_fields(content, w, cx),
-        };
-        card.child(body)
-    }
-
-    fn date_fields(&mut self, content: Div, w: &Window, cx: &mut Context<Self>) -> Div {
-        let panel = content.child(self.choices(
-            &[
-                ("date-off", "Off", Placement::Off),
-                ("date-prefix", "Prefix", Placement::Prefix),
-                ("date-insert", "Insert", Placement::Insert),
-                ("date-suffix", "Suffix", Placement::Suffix),
-            ],
-            |f| &mut f.date,
-            cx,
-        ));
-        if self.form.date == Placement::Off {
-            return panel;
-        }
-        let source = self.choices(
-            &[
-                ("now", "Current", DateSource::Now),
-                ("created", "Created", DateSource::Created),
-                ("modified", "Modified", DateSource::Modified),
-                ("taken", "Taken (EXIF)", DateSource::Taken),
-            ],
-            |f| &mut f.source,
-            cx,
-        );
-        let format = self.choices(
-            &[
-                ("iso", FORMATS[0].0, 0),
-                ("compact", FORMATS[1].0, 1),
-                ("dmy", FORMATS[2].0, 2),
-                ("datetime", FORMATS[3].0, 3),
-            ],
-            |f| &mut f.format,
-            cx,
-        );
-        panel
-            .child(caption("Date source"))
-            .child(source)
-            .child(caption("Format"))
-            .child(format)
-            .child(
-                line()
-                    .when(self.form.date == Placement::Insert, |d| {
-                        d.child(self.field("date_at", "At position", w, cx))
-                    })
-                    .child(self.field("date_sep", "Separator", w, cx)),
-            )
-    }
-
-    fn number_fields(&mut self, content: Div, w: &Window, cx: &mut Context<Self>) -> Div {
-        let panel = content.child(self.choices(
-            &[
-                ("num-off", "Off", Placement::Off),
-                ("num-prefix", "Prefix", Placement::Prefix),
-                ("num-insert", "Insert", Placement::Insert),
-                ("num-suffix", "Suffix", Placement::Suffix),
-            ],
-            |f| &mut f.number,
-            cx,
-        ));
-        if self.form.number == Placement::Off {
-            return panel;
-        }
-        let start = line()
-            .child(self.field("start", "Start", w, cx))
-            .child(self.field("step", "Increment", w, cx));
-        let padding = line()
-            .child(self.field("pad", "Pad", w, cx))
-            .child(self.field("break", "Break", w, cx));
-        let separator = line()
-            .when(self.form.number == Placement::Insert, |d| {
-                d.child(self.field("num_at", "At position", w, cx))
-            })
-            .child(self.field("num_sep", "Separator", w, cx));
-        panel
-            .child(start)
-            .child(padding)
-            .child(separator)
-            .child(caption("Break restarts numbering when the character at that position changes. Leave blank to continue."))
+        card.child(self.rule_fields(i, content, w, cx))
     }
 
     fn options(&mut self, cx: &mut Context<Self>) -> Div {
@@ -738,6 +635,8 @@ impl PowerRename {
                 "escape" => self.cancel(&RenameCancel, w, cx),
                 "f" if primary => self.table.search.read(cx).focus_handle(cx).focus(w),
                 "enter" if primary => self.submit(w, cx),
+                "z" if primary => self.restore(m.shift, cx),
+                "y" if primary => self.restore(true, cx),
                 "f5" => self.update_preview(cx),
                 "up" | "down" => {
                     let Some((&id, _)) = self.inputs.iter().find(|(id, input)| {
@@ -798,8 +697,9 @@ impl PowerRename {
                 .position(|fields| fields.contains(&issue.field))
                 .unwrap();
             self.sections[i] = true;
+            self.extras[i] = true;
             self.inputs[issue.field].read(cx).focus_handle(cx).focus(w);
-            self.body.scroll_to_item(i);
+            self.body.scroll_to_item(card_position(i));
             self.reveal_field = true;
         } else if self
             .preview
@@ -901,8 +801,8 @@ impl Render for PowerRename {
             .filter(|&i| !self.form.disabled[i] && self.form.summary(i).is_some())
             .count();
         let rules = column()
-            .gap(px(8.))
-            .children((0..SECTIONS.len()).map(|i| self.section(i, w, cx)))
+            .gap(px(6.))
+            .children(CARD_ORDER.into_iter().map(|i| self.section(i, w, cx)))
             .id("power-rename-rules")
             .track_focus(&self.editor_focus)
             .debug_selector(|| "power-rename-rules".into())
@@ -982,7 +882,7 @@ impl Render for PowerRename {
         };
         let label = middle_ellipsized_text(
             &path,
-            f32::from(w.viewport_size().width) - 212.,
+            f32::from(w.viewport_size().width) - 265.,
             &crate::settings::current_app_font(cx),
             13.,
             w,
@@ -1132,16 +1032,24 @@ impl Render for PowerRename {
                 .text_color(rgb(WHITE))
                 .child(action),
         );
-        let mut root = root.child(header.child(reset)).child(options).child(
-            div()
-                .flex()
-                .flex_1()
-                .min_h(px(0.))
-                .when(stacked, |d| d.flex_col())
-                .child(editor)
-                .child(divider)
-                .child(list),
-        );
+        let mut root = root
+            .child(
+                header
+                    .child(self.history_button(false, cx))
+                    .child(self.history_button(true, cx))
+                    .child(reset),
+            )
+            .child(options)
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .when(stacked, |d| d.flex_col())
+                    .child(editor)
+                    .child(divider)
+                    .child(list),
+            );
         if let Some(message) = self.failure.clone() {
             let detail = if self.partial_failure {
                 "Some changes could not be restored. Reopen the selection."

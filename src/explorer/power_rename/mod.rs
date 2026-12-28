@@ -1,11 +1,20 @@
 mod batch;
 mod diff;
+mod history;
 mod metadata;
+#[cfg(test)]
+mod rule_tests;
 mod rules;
+mod sequence;
 mod table;
+mod text_rules;
+mod tokens;
 mod window;
 pub(super) use batch::{Change, undo};
+use sequence::{Order, Restart, Sequence, Style};
 use table::Table;
+use text_rules::{Anchor, Boundary, Cleanup, Cut, Occurrence, Removal};
+use tokens::Fallback;
 
 use super::{
     dialog_placement::DialogPlacement, explorer_fs::ExplorerFs, file_commands::FileOperationUndo,
@@ -93,9 +102,19 @@ impl ExplorerView {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 struct Form {
-    disabled: [bool; 7],
+    removal: Removal,
+    cleanup: Cleanup,
+    acronyms: bool,
+    boundary: Boundary,
+    occurrence: Occurrence,
+    anchor: Anchor,
+    fallback: Fallback,
+    utc: bool,
+    fixed: bool,
+    sequence: Sequence,
+    disabled: [bool; 8],
     text: HashMap<&'static str, String>,
     scope: Scope,
     case: Case,
@@ -107,11 +126,15 @@ struct Form {
     number: Placement,
 }
 
-const FORMATS: [(&str, &str); 4] = [
+const FORMATS: [(&str, &str); 8] = [
     ("YYYY-MM-DD", "%Y-%m-%d"),
     ("YYYYMMDD", "%Y%m%d"),
     ("DD-MM-YYYY", "%d-%m-%Y"),
     ("YYYY-MM-DD HHmmss", "%Y-%m-%d %H%M%S"),
+    ("YYYY", "%Y"),
+    ("HHmmss", "%H%M%S"),
+    ("DD MMM YYYY", "%d %b %Y"),
+    ("Custom", ""),
 ];
 
 const FIELDS: &[(&str, &str, &str)] = &[
@@ -134,13 +157,20 @@ const FIELDS: &[(&str, &str, &str)] = &[
     ("start", "1", "1"),
     ("step", "1", "1"),
     ("pad", "", "0"),
-    ("break", "", "Off"),
+    ("break", "", "1"),
+    ("left", "", "Delimiter"),
+    ("right", "", "End delimiter"),
+    ("marker", "", "Match text"),
+    ("nth", "1", "1"),
+    ("custom_format", "YYYY-MM-DD", "YYYY-MM-DD"),
+    ("fixed_date", "", "YYYY-MM-DD HH:mm:ss"),
 ];
 
 fn numeric_field(id: &str) -> bool {
     matches!(
         id,
         "first"
+            | "nth"
             | "last"
             | "from"
             | "to"
@@ -154,14 +184,15 @@ fn numeric_field(id: &str) -> bool {
     )
 }
 
-const SECTION_FIELDS: [&[&str]; 7] = [
+const SECTION_FIELDS: [&[&str]; 8] = [
     &["pattern", "replacement"],
-    &["find", "with"],
+    &["find", "with", "nth"],
     &[],
-    &["first", "last", "from", "to"],
-    &["prefix", "insert", "at", "suffix"],
-    &["date_at", "date_sep"],
+    &["first", "last", "from", "to", "left", "right"],
+    &["prefix", "insert", "at", "suffix", "marker"],
+    &["date_at", "date_sep", "custom_format", "fixed_date"],
     &["num_at", "num_sep", "start", "step", "pad", "break"],
+    &[],
 ];
 
 #[derive(Debug)]
@@ -190,13 +221,29 @@ impl Form {
             }
         }
         match section {
-            2 => self.case = Case::Same,
+            1 => {
+                self.occurrence = Occurrence::Global;
+                self.boundary = Boundary::Anywhere;
+            }
+            2 => {
+                self.case = Case::Same;
+                self.acronyms = false;
+            }
+            3 => self.removal = Removal::default(),
+            4 => self.anchor = Anchor::Position,
             5 => {
                 self.date = Placement::Off;
                 self.source = DateSource::Now;
                 self.format = 0;
+                self.fixed = false;
+                self.utc = false;
+                self.fallback = Fallback::Error;
             }
-            6 => self.number = Placement::Off,
+            6 => {
+                self.number = Placement::Off;
+                self.sequence = Sequence::default();
+            }
+            7 => self.cleanup = Cleanup::default(),
             _ => {}
         }
     }
@@ -207,6 +254,11 @@ impl Form {
             if disabled {
                 self.reset(i);
             }
+        }
+        // Ignore the hidden range and delimiter fields while removing the entire scope.
+        if self.removal.all {
+            self.reset(3);
+            self.removal.all = true;
         }
         let text = |id: &str| self.text[id].clone();
         let number = |id: &'static str, default: usize| -> Result<usize, FieldIssue> {
@@ -250,7 +302,38 @@ impl Form {
                 });
             }
         };
+        let required = |id: &'static str| {
+            if self.text[id].is_empty() {
+                Err(FieldIssue::new(id, "Enter a delimiter."))
+            } else {
+                Ok(())
+            }
+        };
+        if self.removal.cut != Cut::Off {
+            required("left")?;
+        }
+        if self.removal.cut == Cut::Between {
+            required("right")?;
+        }
+        if matches!(self.anchor, Anchor::Before | Anchor::After) && !self.text["insert"].is_empty()
+        {
+            required("marker")?;
+        }
         let mut r = Rules {
+            removal: self.removal,
+            cleanup: self.cleanup,
+            acronyms: self.acronyms,
+            anchor: self.anchor,
+            marker: text("marker"),
+            left: text("left"),
+            right: text("right"),
+            fallback: self.fallback,
+            utc: self.date != Placement::Off && self.utc,
+            sequence: if self.number == Placement::Off {
+                Sequence::default()
+            } else {
+                self.sequence.clone()
+            },
             scope: self.scope,
             case: self.case,
             regex: Substitution::compile(
@@ -261,12 +344,13 @@ impl Form {
                 self.all,
             )
             .map_err(|e| FieldIssue::new("pattern", e))?,
-            literal: Substitution::compile(
+            literal: Substitution::compile_with_boundary(
                 &self.text["find"],
                 text("with"),
                 true,
                 self.match_case,
                 self.all,
+                self.boundary,
             )
             .map_err(|e| FieldIssue::new("find", e))?,
             first: number("first", 0)?,
@@ -275,14 +359,22 @@ impl Form {
             prefix: text("prefix"),
             insert: text("insert"),
             suffix: text("suffix"),
-            position: if self.text["insert"].is_empty() {
+            position: if self.text["insert"].is_empty()
+                || matches!(self.anchor, Anchor::Before | Anchor::After)
+            {
                 1
             } else {
                 position("at")?
             },
             date: self.date,
             source: self.source,
-            date_format: FORMATS[self.format].1,
+            date_format: if self.date != Placement::Off && self.format == FORMATS.len() - 1 {
+                tokens::date_format(&self.text["custom_format"]).ok_or_else(|| {
+                    FieldIssue::new("custom_format", "Use a filename-safe date format.")
+                })?
+            } else {
+                FORMATS[self.format].1.to_owned()
+            },
             date_separator: text("date_sep"),
             date_position: if self.date == Placement::Insert {
                 position("date_at")?
@@ -298,6 +390,25 @@ impl Form {
             },
             ..Default::default()
         };
+        if let Some(rule) = &mut r.literal {
+            rule.occurrence = self.occurrence;
+            if self.occurrence == Occurrence::Nth {
+                rule.nth = position("nth")?;
+            }
+        }
+        if self.date != Placement::Off && self.fixed {
+            let value = self.text["fixed_date"].trim();
+            r.fixed = Some(
+                NaiveDateTime::parse_from_str(value, "%Y-%m-%d %H:%M:%S")
+                    .or_else(|_| {
+                        chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d")
+                            .map(|d| d.and_time(chrono::NaiveTime::MIN))
+                    })
+                    .map_err(|_| {
+                        FieldIssue::new("fixed_date", "Use YYYY-MM-DD or YYYY-MM-DD HH:mm:ss.")
+                    })?,
+            );
+        }
         if self.number != Placement::Off {
             r.start = self.text["start"]
                 .trim()
@@ -307,11 +418,15 @@ impl Form {
                 .trim()
                 .parse()
                 .map_err(|_| FieldIssue::new("step", "Enter an increment."))?;
-            r.pad = number("pad", 0)?;
+            if !self.sequence.auto_pad && self.sequence.style == Style::Digits {
+                r.pad = number("pad", 0)?;
+            }
             if r.pad > 255 {
                 return Err(FieldIssue::new("pad", "Use at most 255 digits."));
             }
-            r.break_at = number("break", 0)?;
+            if self.sequence.restart == Restart::Character {
+                r.break_at = position("break")?;
+            }
         }
         Ok(r)
     }
@@ -323,7 +438,10 @@ struct PowerRename {
     items: Arc<Vec<Source>>,
     multiple_folders: bool,
     checked: Vec<bool>,
-    overrides: HashMap<usize, String>,
+    overrides: Arc<HashMap<usize, String>>,
+    history: history::History,
+    extras: [bool; 8],
+    token_target: &'static str,
     table: Table,
     issue: Option<FieldIssue>,
     failure: Option<String>,
@@ -341,11 +459,12 @@ struct PowerRename {
     editor_focus: FocusHandle,
     tab_stops: window::TabStops,
     body: ScrollHandle,
-    sections: [bool; 7],
+    sections: [bool; 8],
     // Only a current preview may supply changes to submit(). While recalculating
     // or correcting a rule, retain the previous display rows without its plan.
     preview: Option<Preview>,
     previous_rows: Vec<batch::Row>,
+    previous_feedback: text_rules::Feedback,
     transition: Option<(Instant, Vec<batch::Row>)>,
     error: Option<String>,
     busy: bool,
@@ -373,6 +492,7 @@ impl PowerRename {
                     false,
                     cx.focus_handle().tab_stop(true),
                 )
+                .text_styler((id == "pattern").then_some(window::pattern_runs))
                 .pass_vertical_keys(numeric_field(id))
                 .without_border()
             });
@@ -381,6 +501,12 @@ impl PowerRename {
                 let value = input.read(cx).content();
                 if value != this.form.text[id] && !this.busy {
                     this.form.text.insert(id, value.to_owned());
+                    this.history.record(
+                        &this.form,
+                        &this.overrides,
+                        Some(id),
+                        cx.background_executor().now(),
+                    );
                     this.update_preview(cx);
                 }
             })
@@ -394,7 +520,10 @@ impl PowerRename {
             owner,
             origin,
             table: Table::new(items.len(), cx),
-            overrides: HashMap::new(),
+            overrides: Arc::default(),
+            history: history::History::new(&form),
+            extras: [false; 8],
+            token_target: "prefix",
             checked: vec![true; items.len()],
             issue: None,
             failure: None,
@@ -414,10 +543,10 @@ impl PowerRename {
             editor_focus: cx.focus_handle(),
             tab_stops: window::TabStops::default(),
             body: ScrollHandle::new(),
-            // Keep all seven rule headings in view at the default size.
-            sections: [false, true, false, false, false, false, false],
+            sections: [false, true, false, false, false, false, false, false],
             preview: None,
             previous_rows: Vec::new(),
+            previous_feedback: Default::default(),
             transition: None,
             error: None,
             busy: false,
@@ -429,8 +558,19 @@ impl PowerRename {
     }
 
     fn update_preview(&mut self, cx: &mut Context<Self>) {
+        // The fallback picker excludes the primary date source.
+        if self.form.fallback == Fallback::Use(self.form.source) {
+            self.form.fallback = Fallback::Error;
+        }
+        self.history.record(
+            &self.form,
+            &self.overrides,
+            None,
+            cx.background_executor().now(),
+        );
         if let Some(previous) = self.preview.take() {
             self.previous_rows = previous.rows;
+            self.previous_feedback = previous.feedback;
         }
         self.issue = None;
         self.error = None;
@@ -498,6 +638,12 @@ impl PowerRename {
         cx.notify();
     }
 
+    fn feedback(&self) -> &text_rules::Feedback {
+        self.preview
+            .as_ref()
+            .map_or(&self.previous_feedback, |p| &p.feedback)
+    }
+
     fn displayed_rows(&self) -> &[batch::Row] {
         self.preview
             .as_ref()
@@ -536,6 +682,7 @@ impl PowerRename {
         self.focus.focus(window);
         let preview = self.preview.take().unwrap();
         self.previous_rows = preview.rows;
+        self.previous_feedback = preview.feedback;
         self.transition = None;
         self.failure = None;
         let changes = preview.changes;
@@ -824,6 +971,39 @@ mod tests {
     }
 
     #[gpui::test]
+    fn initial_rules_fit_and_match_options_follow_both_fields(cx: &mut gpui::TestAppContext) {
+        let (_tmp, owner, host) = test_view_entity(cx, &["a.txt", "b.txt"]);
+        let mut cx = open_dialog(&owner, host);
+        let dialog = cx.update(|w, _| w.root::<PowerRename>().unwrap().unwrap());
+        cx.simulate_resize(size(px(1010.), px(690.)));
+        settle(&mut cx);
+        let body = cx.debug_bounds("power-rename-rules").unwrap();
+        let first = cx.debug_bounds("Regex").unwrap();
+        let last = cx.debug_bounds("Numbering").unwrap();
+        assert!(
+            first.top() >= body.top() && last.bottom() <= body.bottom(),
+            "{first:?} {last:?} {body:?}"
+        );
+        assert!(
+            cx.debug_bounds("Match options").unwrap().bottom()
+                <= cx.debug_bounds("power-rename-with").unwrap().top()
+        );
+        cx.simulate_keystrokes("tab");
+        cx.update(|w, cx| {
+            assert!(
+                dialog.read(cx).inputs["with"]
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(w)
+            )
+        });
+        cx.simulate_keystrokes("tab");
+        cx.update(|w, cx| assert!(dialog.read(cx).controls["Match options"].is_focused(w)));
+        press(&mut cx, "enter");
+        assert!(cx.debug_bounds("occ-last").is_some());
+    }
+
+    #[gpui::test]
     fn tab_reveals_fields_inside_tall_sections(cx: &mut gpui::TestAppContext) {
         let (_temp, owner, host) = test_view_entity(cx, &["a", "b"]);
         let mut cx = open_dialog(&owner, host);
@@ -1045,6 +1225,83 @@ mod tests {
             assert_eq!(v.after(1), "(2).jpg");
             assert_eq!(v.table.visible, [0, 1]);
         });
+    }
+
+    #[gpui::test]
+    fn rule_history_groups_typing_and_restores_paused_and_reset_rules(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (_tmp, owner, host) = test_view_entity(cx, &["IMG_1.txt", "IMG_2.txt"]);
+        let mut cx = open_dialog(&owner, host);
+        let dialog = cx.update(|w, _| w.root::<PowerRename>().unwrap().unwrap());
+        cx.simulate_input("IMG");
+        settle(&mut cx);
+        cx.simulate_input("_");
+        settle(&mut cx);
+        click(&mut cx, "undo-rule");
+        cx.read_entity(&dialog, |v, cx| {
+            assert_eq!(v.form.text["find"], "");
+            assert_eq!(v.inputs["find"].read(cx).content(), "");
+        });
+        click(&mut cx, "redo-rule");
+        cx.read_entity(&dialog, |v, _| assert_eq!(v.after(0), "1.txt"));
+        click(&mut cx, "enable-replace");
+        click(&mut cx, "reset-all");
+        click(&mut cx, "undo-rule");
+        cx.read_entity(&dialog, |v, _| assert!(v.form.disabled[1]));
+        press(&mut cx, "ctrl-z");
+        settle(&mut cx);
+        cx.read_entity(&dialog, |v, _| assert_eq!(v.after(1), "2.txt"));
+        press(&mut cx, "ctrl-y");
+        settle(&mut cx);
+        cx.read_entity(&dialog, |v, _| assert_eq!(v.after(1), "IMG_2.txt"));
+    }
+
+    #[gpui::test]
+    fn token_picker_and_cleanup_apply_in_card_order(cx: &mut gpui::TestAppContext) {
+        let (_tmp, owner, host) = test_view_entity(cx, &["IMG_01.png", "IMG_02.png"]);
+        let mut cx = open_dialog(&owner, host);
+        let dialog = cx.update(|w, _| w.root::<PowerRename>().unwrap().unwrap());
+        cx.simulate_resize(size(px(1100.), px(1400.)));
+        settle(&mut cx);
+        click(&mut cx, "Clean up");
+        click(&mut cx, "clean-underscores");
+        click(&mut cx, "clean-zeroes");
+        click(&mut cx, "Add");
+        click(&mut cx, "Insert a token");
+        click(&mut cx, "target-suffix");
+        click(&mut cx, "{index:000}");
+        cx.read_entity(&dialog, |v, _| {
+            assert_eq!(v.form.text["suffix"], "{index:000}");
+            assert_eq!(v.after(0), "IMG 1001.png");
+        });
+        click(&mut cx, "enable-clean");
+        cx.read_entity(&dialog, |v, _| assert_eq!(v.after(0), "IMG_01001.png"));
+    }
+
+    #[gpui::test]
+    fn manual_numbering_can_follow_preview_and_undo_reordering(cx: &mut gpui::TestAppContext) {
+        let (_tmp, owner, host) = test_view_entity(cx, &["apple.txt", "ball.txt"]);
+        let mut cx = open_dialog(&owner, host);
+        let dialog = cx.update(|w, _| w.root::<PowerRename>().unwrap().unwrap());
+        cx.simulate_resize(size(px(1100.), px(1450.)));
+        settle(&mut cx);
+        click(&mut cx, "Numbering");
+        click(&mut cx, "num-suffix");
+        cx.read_entity(&dialog, |v, _| assert_eq!(v.feedback().numbers, ["1", "2"]));
+        assert!(cx.debug_bounds("number-example").unwrap().size.width > px(180.));
+        click(&mut cx, "Before");
+        click(&mut cx, "Before");
+        click(&mut cx, "use-preview");
+        cx.read_entity(&dialog, |v, _| {
+            assert_eq!(v.table.visible, [1, 0]);
+            assert_eq!(v.after(0), "apple-2.txt");
+        });
+        cx.update_entity(&dialog, |v, cx| v.reorder(0, 1, cx));
+        settle(&mut cx);
+        cx.read_entity(&dialog, |v, _| assert_eq!(v.after(0), "apple-1.txt"));
+        click(&mut cx, "undo-rule");
+        cx.read_entity(&dialog, |v, _| assert_eq!(v.after(1), "ball-1.txt"));
     }
 
     #[gpui::test]

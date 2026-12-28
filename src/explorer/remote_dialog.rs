@@ -57,6 +57,7 @@ pub(super) struct DialogTextInput {
     password: bool,
     borderless: bool,
     pass_vertical_keys: bool,
+    text_styler: Option<fn(&str, TextRun) -> Vec<TextRun>>,
 }
 
 pub(super) fn open_remote_credentials_dialog(
@@ -468,7 +469,17 @@ impl DialogTextInput {
             password,
             borderless: false,
             pass_vertical_keys: false,
+            text_styler: None,
         }
+    }
+
+    pub(super) fn text_styler(mut self, styler: Option<fn(&str, TextRun) -> Vec<TextRun>>) -> Self {
+        self.text_styler = styler;
+        self
+    }
+
+    pub(super) fn insert_at_selection(&mut self, text: &str) {
+        self.text.replace_text_in_range_utf16(None, text);
     }
 
     pub(super) fn pass_vertical_keys(mut self, enabled: bool) -> Self {
@@ -932,6 +943,8 @@ impl Element for RemoteTextElement {
                 .into_iter()
                 .filter(|run| run.len > 0)
                 .collect()
+            } else if let Some(style) = input.text_styler {
+                style(&display, base_run)
             } else {
                 vec![base_run]
             }

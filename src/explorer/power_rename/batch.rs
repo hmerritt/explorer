@@ -4,7 +4,10 @@ use super::super::{
 };
 use super::{
     metadata::{Info, Source, inspect},
-    rules::{Counter, Placement, Rules, validate},
+    rules::{Placement, Rules, validate},
+    sequence::Counter,
+    text_rules::Feedback,
+    tokens::Tokens,
 };
 use chrono::NaiveDateTime;
 use std::{
@@ -25,6 +28,7 @@ pub(in crate::explorer) struct Change {
 
 pub(super) struct Preview {
     pub rows: Vec<Row>,
+    pub feedback: Feedback,
     pub changes: Vec<Change>,
     pub errors: usize,
     pub has_empty_names: bool,
@@ -50,29 +54,75 @@ impl Preview {
         overrides: &HashMap<usize, String>,
         cancelled: impl Fn() -> bool,
     ) -> Option<Self> {
+        let mut feedback = Feedback::default();
+        feedback.regex.warning = rules.regex.as_ref().and_then(|r| r.warning());
+        let order = rules.sequence.indices(items, checked, now, &cancelled)?;
+        let input = |pos: usize, index: usize| Tokens {
+            source: &items[index],
+            now,
+            index: pos + 1,
+            utc: rules.utc,
+        };
+        let only_duplicates = rules.number != Placement::Off && rules.sequence.duplicates;
+        let mut duplicates = HashSet::new();
+        if only_duplicates {
+            // Collisions are per directory, using the same name comparison as check().
+            let mut first = HashMap::new();
+            for (pos, &index) in order.iter().enumerate() {
+                if cancelled() {
+                    return None;
+                }
+                if !checked[index] {
+                    continue;
+                }
+                let name = if let Some(name) = overrides.get(&index) {
+                    name.clone()
+                } else {
+                    let Ok(name) = rules.process(
+                        &input(pos, index),
+                        &mut Counter::default(),
+                        &mut Feedback::default(),
+                        false,
+                    ) else {
+                        continue;
+                    };
+                    name
+                };
+                let parent = items[index].entry.path.parent()?;
+                if let Some(other) = first.insert((parent, key(parent, &name)), index) {
+                    duplicates.insert(other);
+                    duplicates.insert(index);
+                }
+            }
+        }
         let mut counter = Counter::default();
-        let mut rows = Vec::with_capacity(items.len());
+        counter.count = if only_duplicates {
+            duplicates.len()
+        } else {
+            order.len()
+        };
+        let mut rows: Vec<_> = items
+            .iter()
+            .map(|s| Row {
+                name: s.entry.name.clone(),
+                error: None,
+            })
+            .collect();
         let mut changes = Vec::new();
         let mut has_empty_names = false;
         let mut indices = Vec::new();
-        for (index, source) in items.iter().enumerate() {
+        for (pos, &index) in order.iter().enumerate() {
             if cancelled() {
                 return None;
             }
+            let source = &items[index];
             let entry = &source.entry;
-            let mut row = Row {
-                name: entry.name.clone(),
-                error: None,
-            };
+            let row = &mut rows[index];
+            let numbered = !only_duplicates || duplicates.contains(&index);
             if checked[index] {
                 let result = source.info().and_then(|info| {
-                    let date = if rules.date == Placement::Off {
-                        None
-                    } else {
-                        source.date(rules.source, now)
-                    };
-                    // Keep a manually edited row's place in the numbering sequence.
-                    let generated = rules.transform(entry, date, &mut counter);
+                    let generated =
+                        rules.process(&input(pos, index), &mut counter, &mut feedback, numbered);
                     if let Some(name) = overrides.get(&index) {
                         row.name.clone_from(name);
                         if let Some(suffix) =
@@ -109,8 +159,15 @@ impl Preview {
                     Ok(())
                 });
                 row.error = result.err();
+            } else if numbered && rules.number != Placement::Off {
+                // Keep a gap in the sequence without evaluating unchecked rows as rename targets.
+                let _ = rules.process(
+                    &input(pos, index),
+                    &mut counter,
+                    &mut Feedback::default(),
+                    true,
+                );
             }
-            rows.push(row);
         }
         let plan = check(&changes, cancelled)?;
         let suggestions = plan
@@ -124,6 +181,7 @@ impl Preview {
         let errors = rows.iter().filter(|r| r.error.is_some()).count();
         Some(Self {
             rows,
+            feedback,
             changes,
             errors,
             has_empty_names,

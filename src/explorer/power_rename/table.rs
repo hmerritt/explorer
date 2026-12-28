@@ -92,6 +92,7 @@ pub(super) enum Command {
     CopyAfter(usize),
     CopyPath(usize),
     Location(usize),
+    Move(usize, bool),
     Motion,
     Group,
 }
@@ -117,8 +118,7 @@ pub(super) struct Table {
     pub filter: Filter,
     pub sort: Option<(Sort, bool)>,
     pub grouped: bool,
-    // Only the view is reordered. Numbering, overrides, and batch changes
-    // always use the original Explorer selection indices.
+    // All view and numbering orders refer to the original selection indices.
     pub visible: Vec<usize>,
     pub cursor: usize,
     pub anchor: Option<usize>,
@@ -224,11 +224,79 @@ impl PowerRename {
         self.checked[i] && !self.has_issue(i) && self.after(i) != self.items[i].entry.name
     }
 
+    pub fn manual(&self) -> bool {
+        self.form.number != Placement::Off
+            && !self.form.disabled[6]
+            && self.form.sequence.order == Order::Manual
+    }
+
+    fn manual_order(&self) -> Vec<usize> {
+        let mut order = if self.manual() && self.form.sequence.manual.len() == self.items.len() {
+            (*self.form.sequence.manual).clone()
+        } else {
+            (0..self.items.len()).collect()
+        };
+        if self.manual() && self.form.sequence.reverse {
+            order.reverse();
+        }
+        order
+    }
+
+    pub fn use_preview_order(&mut self, cx: &mut Context<Self>) {
+        // Only replace the visible slots so a search never drops hidden files.
+        let mut order = self.manual_order();
+        let mut visible = vec![false; order.len()];
+        for &i in &self.table.visible {
+            visible[i] = true;
+        }
+        for (slot, i) in order
+            .iter_mut()
+            .filter(|slot| visible[**slot])
+            .zip(&self.table.visible)
+        {
+            *slot = *i;
+        }
+        self.form.sequence.manual = Arc::new(order);
+        self.form.sequence.order = Order::Manual;
+        self.form.sequence.reverse = false;
+        self.table.sort = None;
+        self.table.grouped = false;
+        self.update_preview(cx);
+    }
+
+    pub fn move_number(&mut self, i: usize, down: bool, cx: &mut Context<Self>) {
+        let Some(pos) = self.table.visible.iter().position(|&j| j == i) else {
+            return;
+        };
+        let dest = if down { pos + 1 } else { pos.saturating_sub(1) };
+        if dest == pos || dest >= self.table.visible.len() {
+            return;
+        }
+        self.reorder(i, self.table.visible[dest], cx);
+    }
+
+    pub fn reorder(&mut self, i: usize, target: usize, cx: &mut Context<Self>) {
+        let position = |id| self.table.visible.iter().position(|&n| n == id);
+        let (Some(src), Some(dest)) = (position(i), position(target)) else {
+            return;
+        };
+        if src == dest {
+            return;
+        }
+        self.table.visible.remove(src);
+        self.table.visible.insert(dest, i);
+        self.table.cursor = i;
+        self.use_preview_order(cx);
+        self.table.reveal();
+    }
+
     pub fn refilter(&mut self) {
         use Filter::*;
         let t = &self.table;
         let matcher = super::super::search::SearchMatcher::new(&t.query);
-        let mut visible: Vec<_> = (0..self.items.len())
+        let mut visible: Vec<_> = self
+            .manual_order()
+            .into_iter()
             .filter(|&i| {
                 let item = &self.items[i].entry;
                 let matches = match t.filter {
@@ -340,6 +408,10 @@ impl PowerRename {
             ("Copy full path".into(), CopyPath(i)),
             ("Open item location".into(), Location(i)),
         ]);
+        if self.manual() {
+            entries.push(("Move earlier".into(), Move(i, false)));
+            entries.push(("Move later".into(), Move(i, true)));
+        }
         self.menu(entries, point, w, cx);
     }
 
@@ -379,6 +451,10 @@ impl PowerRename {
                 cx.write_to_clipboard(ClipboardItem::new_string(value));
                 return;
             }
+            Move(i, down) => {
+                self.move_number(i, down, cx);
+                return;
+            }
             Location(i) => {
                 let path = self.items[i].entry.path.clone();
                 if let Some(owner) = self.owner.upgrade()
@@ -410,9 +486,9 @@ impl PowerRename {
                 return;
             }
             Reset(i) => {
-                self.overrides.remove(&i);
+                Arc::make_mut(&mut self.overrides).remove(&i);
             }
-            ClearEdits => self.overrides.clear(),
+            ClearEdits => Arc::make_mut(&mut self.overrides).clear(),
             Toggle(i) => {
                 self.select_row(i, false, cx);
                 return;
@@ -441,7 +517,7 @@ impl PowerRename {
             }
             Resolve => {
                 if let Some(p) = &self.preview {
-                    self.overrides.extend(p.suggestions.clone());
+                    Arc::make_mut(&mut self.overrides).extend(p.suggestions.clone());
                     self.clear_search(cx);
                     self.set_filter(super::table::Filter::All);
                 }
@@ -454,7 +530,7 @@ impl PowerRename {
         if let Some(i) = self.table.editing.take() {
             if save {
                 let name = self.table.edit.read(cx).content().to_owned();
-                self.overrides.insert(i, name);
+                Arc::make_mut(&mut self.overrides).insert(i, name);
                 self.checked[i] = true;
                 self.update_preview(cx);
             }
