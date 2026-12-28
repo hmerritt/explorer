@@ -15,7 +15,7 @@ mod editor;
 mod preview;
 pub(super) mod scroll;
 mod status;
-pub(super) use editor::pattern_runs;
+pub(super) use editor::{pattern_runs, token_runs};
 use scroll::Pane;
 
 const TEXT: u32 = 0x1a1a1a;
@@ -265,6 +265,7 @@ impl PowerRename {
         self.form.match_case = false;
         self.form.all = true;
         self.overrides = Arc::default();
+        self.form.auto = Arc::default();
         self.sync_inputs(cx);
     }
 
@@ -399,6 +400,10 @@ impl PowerRename {
                 FIELDS.iter().position(|f| f.0 == id).unwrap(),
             ))
             .debug_selector(move || format!("power-rename-{id}"))
+            .when(id == "replacement", |d| {
+                let tip = "Use $1 or $name to insert a capture, ${1} before letters, and $$ for a literal dollar sign.";
+                d.tooltip(explorer_tooltip(tip))
+            })
             .border_1()
             .rounded(px(4.))
             .overflow_hidden()
@@ -701,6 +706,12 @@ impl PowerRename {
             cx.notify();
         } else if self.table.editing.is_some() {
             self.finish_edit(false, window, cx);
+        } else if self.table.menu.is_some() {
+            self.dismiss_menu(window);
+            cx.notify();
+        } else if self.show_report {
+            self.show_report = false;
+            cx.notify();
         } else if self
             .table
             .search
@@ -747,10 +758,17 @@ impl PowerRename {
                     {
                         handles.push(self.controls["edit-reset"].clone());
                     }
-                    handles.extend([
-                        self.controls["edit-cancel"].clone(),
-                        self.controls["edit-save"].clone(),
-                    ]);
+                    handles.push(self.controls["edit-cancel"].clone());
+                    if let Some(i) = self.table.editing
+                        && batch::validate_candidate(
+                            &self.items[i],
+                            self.table.edit.read(cx).content(),
+                        )
+                        .is_ok()
+                        && let Some(save) = self.controls.get("edit-save")
+                    {
+                        handles.push(save.clone());
+                    }
                     let i = handles.iter().position(|h| h.is_focused(w)).unwrap_or(0);
                     handles[(i + if m.shift { handles.len() - 1 } else { 1 }) % handles.len()]
                         .focus(w);
@@ -765,6 +783,7 @@ impl PowerRename {
                 "z" if primary => self.restore(m.shift, w, cx),
                 "y" if primary => self.restore(true, w, cx),
                 "f5" => self.refresh_preview(cx),
+                "f8" => self.jump_conflict(m.shift, w, cx),
                 "up" | "down" => {
                     let Some((&id, _)) = self.inputs.iter().find(|(id, input)| {
                         numeric_field(id) && input.read(cx).focus_handle(cx).is_focused(w)
@@ -812,6 +831,21 @@ impl PowerRename {
             self.table.focus.focus(w);
             self.keyboard_focus = true;
             self.table.reveal();
+            cx.notify();
+        } else if let Some((current, next)) = [("find", "with"), ("pattern", "replacement")]
+            .into_iter()
+            .find(|(id, _)| self.inputs[id].read(cx).focus_handle(cx).is_focused(w))
+        {
+            if self
+                .issue
+                .as_ref()
+                .is_some_and(|issue| issue.field == current)
+            {
+                return;
+            }
+            self.inputs[next].read(cx).focus_handle(cx).focus(w);
+            self.keyboard_focus = true;
+            self.reveal_field = Some(false);
             cx.notify();
         } else {
             self.submit(w, cx);
@@ -892,6 +926,16 @@ impl Render for PowerRename {
                 }),
             )
             .on_key_down(cx.listener(Self::key_down))
+            // Activate on release so the same key cannot click the restored trigger.
+            .capture_key_up(cx.listener(|this, event: &gpui::KeyUpEvent, w, cx| {
+                if let Some(menu) = &this.table.menu
+                    && matches!(event.keystroke.key.as_str(), "enter" | "space")
+                    && !event.keystroke.modifiers.modified()
+                {
+                    this.command(menu.entries[menu.index].1, w, cx);
+                    cx.stop_propagation();
+                }
+            }))
             .on_action(cx.listener(Self::cancel))
             .on_action(cx.listener(|this, _: &RenameCommit, w, cx| {
                 this.commit_input(w, cx);
@@ -1085,6 +1129,34 @@ impl Render for PowerRename {
                         .tooltip(explorer_tooltip(message)),
                 )
             }
+        } else if self.table.checked_count == 0 {
+            footer.child(
+                self.control("summary-excluded", false, cx, |this, w, cx| {
+                    this.clear_search(cx);
+                    this.set_filter(Filter::All);
+                    this.table.focus.focus(w);
+                })
+                .flex_1()
+                .min_w(px(0.))
+                .h(px(30.))
+                .child(
+                    caption("Include at least one item · Show all")
+                        .truncate()
+                        .text_color(rgb(ACCENT)),
+                ),
+            )
+        } else if self
+            .preview
+            .as_ref()
+            .is_some_and(|p| p.changes.is_empty() && p.errors == 0 && !p.has_empty_names)
+            && active > 0
+            && self.overrides.is_empty()
+        {
+            footer.child(
+                caption("No names would change. Check your rules or scope.")
+                    .flex_1()
+                    .truncate(),
+            )
         } else if self.preview.is_none() && (self.slow || self.previous_rows.is_empty()) {
             footer.child(caption("Updating preview…").flex_1())
         } else if hidden > 0 && (ready || self.preview.is_none()) {
@@ -1120,11 +1192,16 @@ impl Render for PowerRename {
                 .px(px(8.))
                 .child("Number conflicts")
                 .tooltip(explorer_tooltip(
-                    "Preview unique names for all conflicts in this batch",
+                    "Preview automatic suffixes that follow the rules · F8 moves between conflicts",
                 )),
             );
         }
-        let action = if self.failure.as_ref().is_some_and(|r| !r.cancelled) && !self.partial_failure
+        let action = if ready
+            && self.failure.is_some()
+            && self
+                .retry_plan
+                .as_ref()
+                .is_some_and(|prior| self.preview.as_ref().is_some_and(|p| p.changes == *prior))
         {
             "Retry".to_owned()
         } else if ready || (self.preview.is_none() && self.last_change_count > 0) {
@@ -1140,7 +1217,12 @@ impl Render for PowerRename {
                 .justify_center()
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(WHITE))
-                .child(action),
+                .child(action)
+                .tooltip(explorer_tooltip(if cfg!(target_os = "macos") {
+                    "Rename included items · ⌘+Enter"
+                } else {
+                    "Rename included items · Ctrl+Enter"
+                })),
         );
         let mut root = root
             .child(

@@ -11,37 +11,144 @@ pub(super) enum Fallback {
     Use(DateSource),
 }
 
-// Accept the card's display notation as well as chrono's strftime syntax.
-// Validate against a naive date before formatting to reject zone-only fields.
-pub(super) fn date_format(value: &str) -> Option<String> {
-    if value.trim().is_empty() || value.len() > 256 {
-        return None;
+// Display tokens are case sensitive (MM is month, mm is minute).
+// Quoting lets literal text coexist with the compact date notation.
+pub(super) fn date_format(value: &str) -> Result<String, String> {
+    if value.trim().is_empty() {
+        return Err("Enter a date format.".into());
     }
-    let format = if value.contains('%') {
-        value.to_owned()
-    } else {
-        value
-            .replace("YYYY", "%Y")
-            .replace("yyyy", "%Y")
-            .replace("MMMM", "%B")
-            .replace("MMM", "%b")
-            .replace("MM", "%m")
-            .replace("DD", "%d")
-            .replace("dd", "%d")
-            .replace("HH", "%H")
-            .replace("mm", "%M")
-            .replace("ss", "%S")
-    };
+    if value.len() > 256 {
+        return Err("Use a shorter date format.".into());
+    }
+    const PARTS: [(&str, &str); 10] = [
+        ("YYYY", "%Y"),
+        ("yyyy", "%Y"),
+        ("MMMM", "%B"),
+        ("MMM", "%b"),
+        ("MM", "%m"),
+        ("DD", "%d"),
+        ("dd", "%d"),
+        ("HH", "%H"),
+        ("mm", "%M"),
+        ("ss", "%S"),
+    ];
+    let mut format = String::new();
+    let mut rest = value;
+    let mut quoted = false;
+    let mut display = false;
+    let mut percent = false;
+    while let Some(c) = rest.chars().next() {
+        if c == '\'' {
+            rest = &rest[1..];
+            if let Some(tail) = rest.strip_prefix('\'') {
+                format.push('\'');
+                rest = tail;
+            } else {
+                quoted = !quoted;
+            }
+            continue;
+        }
+        if quoted {
+            if c == '%' {
+                format.push('%');
+            }
+            format.push(c);
+            rest = &rest[c.len_utf8()..];
+            continue;
+        }
+        if c == '%' {
+            percent = true;
+            let end = rest[1..]
+                .char_indices()
+                .find(|(_, d)| d.is_ascii_alphabetic() || *d == '%')
+                .map(|(i, _)| i + 2)
+                .ok_or("Complete the strftime code after %.")?;
+            format.push_str(&rest[..end]);
+            rest = &rest[end..];
+        } else if let Some(&(token, code)) = PARTS.iter().find(|(token, _)| rest.starts_with(token))
+        {
+            display = true;
+            format.push_str(code);
+            rest = &rest[token.len()..];
+        } else if c.is_ascii_alphabetic() && c != 'T' && !value.contains('%') {
+            let bad = rest
+                .split(|ch: char| !ch.is_ascii_alphabetic())
+                .next()
+                .unwrap_or(rest);
+            return Err(format!(
+                "Unknown date token “{bad}”. Use single quotes for literal text."
+            ));
+        } else {
+            format.push(c);
+            rest = &rest[c.len_utf8()..];
+        }
+    }
+    if quoted {
+        return Err("Close the single quote around literal text.".into());
+    }
+    if display && percent {
+        return Err("Use either YYYY-MM-DD or %Y-%m-%d notation throughout.".into());
+    }
     let mut example = String::new();
-    write!(example, "{}", NaiveDateTime::default().format(&format)).ok()?;
+    write!(example, "{}", NaiveDateTime::default().format(&format))
+        .map_err(|_| "Unsupported strftime code. Time zone codes are unavailable.")?;
     if example.is_empty()
         || example
             .chars()
             .any(|c| c.is_control() || r#"<>:"/\|?*"#.contains(c))
     {
-        return None;
+        return Err(
+            "Date would produce an invalid filename. Use dashes instead of slashes or colons."
+                .into(),
+        );
     }
-    Some(format)
+    Ok(format)
+}
+
+pub(super) const CHOICES: [(&str, &str); 14] = [
+    ("{name}", "Original name without the extension"),
+    ("{ext}", "Original extension without its dot"),
+    ("{parent}", "Parent folder name"),
+    ("{index}", "Position in numbering order, starting at 1"),
+    (
+        "{index:000}",
+        "Position in numbering order, at least three digits",
+    ),
+    ("{date}", "Current date · YYYY-MM-DD"),
+    ("{year}", "Current year"),
+    ("{month}", "Current month"),
+    ("{day}", "Current day"),
+    ("{created}", "Creation date"),
+    ("{modified}", "Last modified date"),
+    ("{taken}", "Date taken from the camera clock"),
+    ("{width}", "Image width in pixels"),
+    ("{height}", "Image height in pixels"),
+];
+
+fn padded_index(key: &str) -> bool {
+    key.starts_with("index:")
+        && (7..=24).contains(&key.len())
+        && key[6..].bytes().all(|b| b == b'0')
+}
+
+pub(super) fn spans(text: &str) -> Vec<(std::ops::Range<usize>, bool)> {
+    let mut ranges = Vec::new();
+    let mut rest = text;
+    while let Some((_, tail)) = rest.split_once('{') {
+        if let Some(escaped) = tail.strip_prefix('{') {
+            rest = escaped;
+            continue;
+        }
+        let Some((key, tail)) = tail.split_once('}') else {
+            break;
+        };
+        rest = tail;
+        let end = text.len() - tail.len();
+        let range = end - key.len() - 2..end;
+        let known = padded_index(key) || CHOICES.iter().any(|(s, _)| *s == &text[range.clone()]);
+        ranges.push((range, known));
+    }
+    ranges
 }
 
 pub(super) struct Tokens<'a> {
@@ -73,7 +180,13 @@ impl Tokens<'_> {
                 return Ok(result);
             };
             rest = tail;
-            let missing = || format!("No value available for {{{key}}}.");
+            let missing = || match key {
+                "width" | "height" => {
+                    format!("No {{{key}}} value. Image dimensions could not be read.")
+                }
+                "taken" => "No {taken} value. The image has no readable camera date.".into(),
+                _ => format!("No value available for {{{key}}}."),
+            };
             match key {
                 "name" => result.push_str(&entry.name[..entry.name.len() - suffix.len()]),
                 "ext" => result.push_str(suffix.trim_start_matches('.')),
@@ -89,10 +202,7 @@ impl Tokens<'_> {
                     result.push_str(&value);
                 }
                 "index" => result.push_str(&self.index.to_string()),
-                key if key.starts_with("index:")
-                    && key.len() <= 24
-                    && key[6..].bytes().all(|b| b == b'0') =>
-                {
+                key if padded_index(key) => {
                     result.push_str(&format!("{:0width$}", self.index, width = key.len() - 6));
                 }
                 "year" | "month" | "day" | "created" | "modified" | "taken" | "date" => {

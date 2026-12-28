@@ -45,7 +45,7 @@ use gpui::{
 use metadata::Source;
 use rules::{Case, DateSource, Placement, Rules, Scope, Substitution};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
@@ -143,6 +143,8 @@ impl ExplorerView {
 
 #[derive(Clone, Default, PartialEq, Eq)]
 struct Form {
+    // Opted-in rows follow the rules. Only explicit edits freeze a name.
+    auto: Arc<HashSet<usize>>,
     removal: Removal,
     cleanup: Cleanup,
     acronyms: bool,
@@ -239,14 +241,42 @@ struct FieldIssue {
     field: &'static str,
     message: String,
     incomplete: bool,
+    span: Option<std::ops::Range<usize>>,
 }
 
 impl FieldIssue {
+    fn pattern(text: &str, reason: String) -> Self {
+        // Use the parser's UTF-8 offsets, not the caret columns of its
+        // pretty-printed error (which can differ for Unicode input).
+        let mut issue = Self::new("pattern", reason);
+        if let Err(error) = regex_syntax::Parser::new().parse(text) {
+            let span = match &error {
+                regex_syntax::Error::Parse(e) => e.span(),
+                regex_syntax::Error::Translate(e) => e.span(),
+                _ => return issue,
+            };
+            let start = span.start.offset;
+            let mut range = start..span.end.offset;
+            if range.is_empty() {
+                if let Some(next) = text[start..].chars().next() {
+                    range.end += next.len_utf8();
+                } else if let Some(last) = text[..start].chars().next_back() {
+                    range.start -= last.len_utf8();
+                }
+            }
+            let character = text[..range.start].chars().count() + 1;
+            issue.message = format!("Character {character} · {}", issue.message);
+            issue.span = Some(range);
+        }
+        issue
+    }
+
     fn new(field: &'static str, message: impl Into<String>) -> Self {
         Self {
             field,
             message: message.into(),
             incomplete: false,
+            span: None,
         }
     }
 }
@@ -338,6 +368,7 @@ impl Form {
                     field: if missing_start { "from" } else { "to" },
                     message: "Complete the range.".into(),
                     incomplete: true,
+                    span: None,
                 });
             }
         };
@@ -359,6 +390,7 @@ impl Form {
             required("marker")?;
         }
         let mut r = Rules {
+            auto: self.auto.clone(),
             removal: self.removal,
             cleanup: self.cleanup,
             acronyms: self.acronyms,
@@ -382,7 +414,7 @@ impl Form {
                 self.match_case,
                 self.all,
             )
-            .map_err(|e| FieldIssue::new("pattern", e))?,
+            .map_err(|e| FieldIssue::pattern(&self.text["pattern"], e))?,
             literal: Substitution::compile_with_boundary(
                 &self.text["find"],
                 text("with"),
@@ -408,9 +440,8 @@ impl Form {
             date: self.date,
             source: self.source,
             date_format: if self.date != Placement::Off && self.format == FORMATS.len() - 1 {
-                tokens::date_format(&self.text["custom_format"]).ok_or_else(|| {
-                    FieldIssue::new("custom_format", "Use a filename-safe date format.")
-                })?
+                tokens::date_format(&self.text["custom_format"])
+                    .map_err(|message| FieldIssue::new("custom_format", message))?
             } else {
                 FORMATS[self.format].1.to_owned()
             },
@@ -449,6 +480,21 @@ impl Form {
             );
         }
         if self.number != Placement::Off {
+            for (field, message) in [
+                ("start", "Enter a starting number."),
+                ("step", "Enter an increment."),
+            ] {
+                if self.text[field].trim().is_empty()
+                    || matches!(self.text[field].trim(), "-" | "+")
+                {
+                    return Err(FieldIssue {
+                        field,
+                        message: message.into(),
+                        span: None,
+                        incomplete: true,
+                    });
+                }
+            }
             r.start = self.text["start"]
                 .trim()
                 .parse()
@@ -493,6 +539,7 @@ struct PowerRename {
     failure: Option<batch::Report>,
     show_report: bool,
     partial_failure: bool,
+    retry_plan: Option<Vec<batch::Change>>,
     last_change_count: usize,
     slow: bool,
     // Request focus reveal after layout. An expanding group also reveals its first fields.
@@ -513,6 +560,7 @@ struct PowerRename {
     preview: Option<Preview>,
     previous_rows: Vec<batch::Row>,
     previous_feedback: text_rules::Feedback,
+    last_extension_notice: Option<String>,
     transition: Option<(Instant, Vec<batch::Row>)>,
     error: Option<String>,
     operation: Option<Arc<progress::Operation>>,
@@ -540,7 +588,11 @@ impl PowerRename {
                     false,
                     cx.focus_handle().tab_stop(true),
                 )
-                .text_styler((id == "pattern").then_some(window::pattern_runs))
+                .text_styler(match id {
+                    "pattern" => Some(window::pattern_runs),
+                    "prefix" | "suffix" | "insert" => Some(window::token_runs),
+                    _ => None,
+                })
                 .pass_vertical_keys(numeric_field(id))
                 .without_border()
             });
@@ -591,6 +643,7 @@ impl PowerRename {
             failure: None,
             show_report: false,
             partial_failure: false,
+            retry_plan: None,
             last_change_count: 0,
             slow: false,
             reveal_field: None,
@@ -611,6 +664,7 @@ impl PowerRename {
             preview: None,
             previous_rows: Vec::new(),
             previous_feedback: Default::default(),
+            last_extension_notice: None,
             transition: None,
             error: None,
             operation: None,
@@ -671,7 +725,9 @@ impl PowerRename {
             .iter()
             .filter(|&&i| self.checked[i])
             .count();
-        self.issue = None;
+        if self.issue.take().is_some_and(|issue| issue.span.is_some()) {
+            self.inputs["pattern"].update(cx, |input, cx| input.set_diagnostic(None, cx));
+        }
         self.error = None;
         self.slow = false;
         let overrides = self.overrides.clone();
@@ -743,12 +799,21 @@ impl PowerRename {
                         this.transition =
                             changed.then(|| (cx.background_executor().now(), previous));
                         this.last_change_count = preview.changes.len();
+                        this.last_extension_notice
+                            .clone_from(&preview.extension_notice);
                         this.preview = Some(preview);
+                        if let Some(i) = this.table.editing {
+                            this.load_edit_check(i, cx);
+                        }
                         this.table.diffs.clear();
                         this.refilter();
                     }
                     Ok(None) => return,
                     Err(e) => {
+                        if let Some(span) = e.span.clone() {
+                            this.inputs["pattern"]
+                                .update(cx, |input, cx| input.set_diagnostic(Some(span), cx));
+                        }
                         this.error = Some(e.message.clone());
                         this.issue = Some(e);
                         this.refilter();
@@ -809,6 +874,7 @@ impl PowerRename {
         self.previous_feedback = preview.feedback;
         self.transition = None;
         self.failure = None;
+        self.retry_plan = None;
         let changes = preview.changes;
         let origin = self.origin.clone();
         let operation = Arc::new(progress::Operation::new(changes.len()));
@@ -879,6 +945,7 @@ impl PowerRename {
                 if let Some(message) = failure {
                     // Never repeat a partially rolled back operation using stale paths.
                     this.partial_failure = partial;
+                    this.retry_plan = (!partial && !message.cancelled).then_some(changes);
                     this.failure = Some(message);
                     if !partial {
                         this.refresh_preview(cx);
@@ -1553,6 +1620,153 @@ mod tests {
     }
 
     #[gpui::test]
+    fn live_edit_validation_blocks_invalid_names_and_warns_on_extension_changes(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (tmp, owner, host) = test_view_entity(cx, &["a.txt", "b.txt"]);
+        let mut cx = open_dialog(&owner, host);
+        let dialog = cx.update(|w, _| w.root::<PowerRename>().unwrap().unwrap());
+        cx.update(|w, cx| dialog.update(cx, |v, cx| v.command(table::Command::Edit(0), w, cx)));
+        settle(&mut cx);
+        cx.simulate_input("bad:name");
+        settle(&mut cx);
+        assert!(cx.debug_bounds("edit-disabled").is_some());
+        assert!(cx.debug_bounds("edit-save").is_none());
+        press(&mut cx, "enter");
+        settle(&mut cx);
+        cx.read_entity(&dialog, |v, _| {
+            assert_eq!(v.table.editing, Some(0));
+            assert!(v.overrides.is_empty());
+            let check = v.table.edit_check.as_ref().unwrap().as_ref().unwrap();
+            assert!(check.conflict("b.txt").is_some());
+            assert!(check.conflict("a.txt").is_none());
+        });
+        press(&mut cx, "ctrl-a");
+        cx.simulate_input("different.png");
+        settle(&mut cx);
+        click(&mut cx, "edit-save");
+        assert!(cx.debug_bounds("extension-notice").is_some());
+        click(&mut cx, "extension-notice");
+        cx.read_entity(&dialog, |v, _| {
+            assert_eq!(v.table.visible, [0]);
+            assert_eq!(v.after(0), "different.png");
+            assert!(v.ready());
+        });
+        assert!(tmp.path().join("a.txt").is_file());
+        click(&mut cx, "extension-notice");
+        cx.read_entity(&dialog, |v, _| assert_eq!(v.table.visible, [0, 1]));
+    }
+
+    #[gpui::test]
+    fn enter_advances_find_menu_escape_restores_focus_and_conflicts_wrap(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (tmp, owner, host) = test_view_entity(cx, &["a.txt", "b.txt"]);
+        let mut cx = open_dialog(&owner, host);
+        let dialog = cx.update(|w, _| w.root::<PowerRename>().unwrap().unwrap());
+        cx.simulate_input("a");
+        settle(&mut cx);
+        press(&mut cx, "enter");
+        settle(&mut cx);
+        cx.update(|w, cx| {
+            assert!(
+                dialog.read(cx).inputs["with"]
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(w)
+            )
+        });
+        assert!(tmp.path().join("a.txt").is_file());
+        click(&mut cx, "preview-filter");
+        press(&mut cx, "escape");
+        settle(&mut cx);
+        cx.update(|w, cx| assert!(dialog.read(cx).controls["preview-filter"].is_focused(w)));
+        press(&mut cx, "enter");
+        settle(&mut cx);
+        cx.read_entity(&dialog, |v, _| assert!(v.table.menu.is_some()));
+        press(&mut cx, "enter");
+        settle(&mut cx);
+        cx.update(|w, cx| {
+            let v = dialog.read(cx);
+            assert!(v.table.menu.is_none());
+            assert!(v.controls["preview-filter"].is_focused(w));
+        });
+        cx.update_entity(&dialog, |v, cx| {
+            v.form.removal.all = true;
+            v.form.text.insert("prefix", "Photo".into());
+            v.sync_inputs(cx);
+        });
+        settle(&mut cx);
+        press(&mut cx, "f8");
+        settle(&mut cx);
+        cx.read_entity(&dialog, |v, _| assert_eq!(v.table.cursor, 1));
+        press(&mut cx, "shift-f8");
+        settle(&mut cx);
+        cx.read_entity(&dialog, |v, _| assert_eq!(v.table.cursor, 0));
+        click(&mut cx, "resolve");
+        cx.read_entity(&dialog, |v, _| {
+            assert!(v.ready());
+            assert_eq!(v.after(1), "Photo (2).txt");
+            assert!(v.overrides.is_empty());
+            assert_eq!(v.table.totals[table::Filter::Automatic as usize], 1);
+        });
+        click(&mut cx, "undo-rule");
+        cx.read_entity(&dialog, |v, _| {
+            assert_eq!(v.preview.as_ref().unwrap().errors, 2)
+        });
+        click(&mut cx, "redo-rule");
+        cx.read_entity(&dialog, |v, _| assert!(v.ready()));
+    }
+
+    #[gpui::test]
+    fn explicit_shortcut_applies_from_find_without_advancing(cx: &mut gpui::TestAppContext) {
+        let (tmp, owner, host) = test_view_entity(cx, &["img_a.txt", "img_b.txt"]);
+        let mut cx = open_dialog(&owner, host);
+        cx.simulate_input("img_");
+        settle(&mut cx);
+        // Submission closes the window on key down.
+        cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-enter"
+        } else {
+            "ctrl-enter"
+        });
+        settle(&mut cx);
+        assert!(tmp.path().join("a.txt").is_file());
+        assert!(tmp.path().join("b.txt").is_file());
+    }
+
+    #[gpui::test]
+    fn capture_and_token_buttons_insert_at_the_remembered_caret(cx: &mut gpui::TestAppContext) {
+        let (_tmp, owner, host) = test_view_entity(cx, &["a.txt", "b.txt"]);
+        let mut cx = open_dialog(&owner, host);
+        let dialog = cx.update(|w, _| w.root::<PowerRename>().unwrap().unwrap());
+        cx.simulate_resize(size(px(1080.), px(1480.)));
+        settle(&mut cx);
+        click(&mut cx, "Regex");
+        click(&mut cx, "power-rename-pattern");
+        cx.simulate_input("(a)");
+        settle(&mut cx);
+        press(&mut cx, "enter");
+        cx.simulate_input("xy");
+        press(&mut cx, "left");
+        settle(&mut cx);
+        click(&mut cx, "capture-1");
+        cx.read_entity(&dialog, |v, _| assert_eq!(v.after(0), "xay.txt"));
+        click(&mut cx, "Regex");
+        click(&mut cx, "Add");
+        click(&mut cx, "power-rename-suffix");
+        cx.simulate_input("AB");
+        press(&mut cx, "left");
+        settle(&mut cx);
+        cx.read_entity(&dialog, |v, _| assert_eq!(v.token_target, "suffix"));
+        click(&mut cx, "Insert a token");
+        click(&mut cx, "{index}");
+        cx.read_entity(&dialog, |v, _| {
+            assert_eq!(v.form.text["suffix"], "A{index}B")
+        });
+    }
+
+    #[gpui::test]
     fn progress_keeps_preview_visible_and_blocks_edits_until_rollback(
         cx: &mut gpui::TestAppContext,
     ) {
@@ -1566,7 +1780,7 @@ mod tests {
             20,
             Instant::now() - Duration::from_secs(4),
         ));
-        op.update(Stage::Renaming, 5, 20, "a.txt");
+        op.update(Stage::Preparing, 5, 10, "a.txt");
         cx.update(|w, cx| {
             dialog.update(cx, |v, cx| {
                 v.focus.focus(w);
@@ -1576,6 +1790,7 @@ mod tests {
         });
         settle(&mut cx);
         assert!(cx.debug_bounds("rename-progress").is_some());
+        assert!(cx.debug_bounds("temporary-moves").is_some());
         assert!(cx.debug_bounds("cancel-operation").is_some());
         assert!(cx.debug_bounds("power-row-0").is_some());
         click(&mut cx, "reset-all");
@@ -1663,6 +1878,19 @@ mod tests {
         });
         click(&mut cx, "clear-search");
         cx.read_entity(&dialog, |v, _| assert_eq!(v.table.visible, [0, 1]));
+        click(&mut cx, "compact");
+        click(&mut cx, "extension");
+        cx.update_entity(&dialog, |v, cx| {
+            v.form.text.insert("find", "jpg".into());
+            v.sync_inputs(cx);
+        });
+        settle(&mut cx);
+        let warning = cx.debug_bounds("extension-notice").unwrap();
+        let row = cx.debug_bounds("power-row-0").unwrap();
+        assert!(
+            warning.bottom() <= row.top() && row.bottom() < footer.top(),
+            "{warning:?} {row:?} {footer:?}"
+        );
     }
 
     #[gpui::test]

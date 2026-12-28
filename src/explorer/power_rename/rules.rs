@@ -56,6 +56,7 @@ pub(super) enum DateSource {
 
 #[derive(Default)]
 pub(super) struct Rules {
+    pub auto: std::sync::Arc<std::collections::HashSet<usize>>,
     pub scope: Scope,
     pub regex: Option<Substitution>,
     pub literal: Option<Substitution>,
@@ -138,16 +139,12 @@ impl Substitution {
             .case_insensitive(!match_case)
             .build()
             .map_err(|e| {
-                let msg = e.to_string();
-                let reason = msg.lines().last().unwrap_or("Invalid pattern");
-                if let Some(pos) = msg.lines().rev().find_map(|line| {
-                    line.find('^')
-                        .filter(|_| line.trim_start().starts_with('^') && line.starts_with("    "))
-                }) {
-                    format!("Character {} · {reason}", pos.saturating_sub(4) + 1)
-                } else {
-                    reason.to_owned()
-                }
+                e.to_string()
+                    .lines()
+                    .last()
+                    .unwrap_or("Invalid pattern")
+                    .trim_start_matches("error: ")
+                    .to_owned()
             })?;
         Ok(Some(Self {
             pattern,
@@ -202,7 +199,7 @@ impl Substitution {
                     .map(|(i, label)| {
                         let key = label.map_or_else(|| i.to_string(), str::to_owned);
                         let value = captures.get(i).map_or("∅", |m| m.as_str());
-                        format!("${key} = {value}")
+                        (key, value.to_owned())
                     })
                     .collect();
             }
@@ -420,7 +417,11 @@ impl Rules {
         };
         let mut name = input.to_owned();
         if let Some(regex) = &self.regex {
+            let had_text = !name.is_empty();
             name = regex.replace(&name, &mut feedback.regex)?;
+            if had_text && name.is_empty() {
+                feedback.regex_empty += 1;
+            }
         }
         if let Some(literal) = &self.literal {
             name = literal.replace(&name, &mut feedback.literal)?;
@@ -489,6 +490,9 @@ impl Rules {
         }
         name.insert_str(0, &tokens.expand(&self.prefix)?);
         name.push_str(&tokens.expand(&self.suffix)?);
+        if !self.prefix.is_empty() || !self.insert.is_empty() || !self.suffix.is_empty() {
+            feedback.add.get_or_insert_with(|| name.clone());
+        }
         if self.date != Placement::Off {
             let read = |source| tokens.source.date(source, tokens.now, self.utc);
             let date = match self.fixed.or_else(|| read(self.source)) {

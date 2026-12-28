@@ -23,21 +23,34 @@ impl PowerRename {
         let title = match state.stage {
             Stage::Restoring => "Restoring original names",
             _ if stopping => "Cancelling…",
+            Stage::Checking if state.name.is_empty() => "Checking folders",
             Stage::Checking => "Checking files",
+            Stage::Preparing => "Preparing changes",
             _ => "Renaming",
         };
         let fraction = state.done as f32 / state.total.max(1) as f32;
-        let mut status = format!(
-            "{} of {}  ·  {} remaining",
-            state.done,
-            state.total,
-            state.total - state.done
-        );
+        let units = match state.stage {
+            Stage::Preparing => "temporary moves",
+            Stage::Restoring => "reverse moves",
+            _ => "items",
+        };
+        let mut status = if stopping {
+            "Waiting for the current request, then restoring any moves.".into()
+        } else if state.stage == Stage::Checking && state.name.is_empty() {
+            "Checking the current folder contents for conflicts…".into()
+        } else {
+            format!(
+                "{} of {} {units}  ·  {} remaining",
+                state.done,
+                state.total,
+                state.total.saturating_sub(state.done)
+            )
+        };
         let elapsed = state.started.elapsed().as_secs();
         if elapsed >= 2 {
             status.push_str(&format!("  ·  {} elapsed", duration(elapsed)));
             let seconds = state.stage_started.elapsed().as_secs_f64();
-            if !stopping && state.done >= 3 && seconds >= 2. {
+            if !stopping && state.stage != Stage::Preparing && state.done >= 3 && seconds >= 2. {
                 let remaining = seconds * (state.total - state.done) as f64 / state.done as f64;
                 if remaining >= 1. {
                     status.push_str(&format!(
@@ -84,7 +97,15 @@ impl PowerRename {
                             ),
                         )
                         .child(track)
-                        .child(caption(status).w_full().truncate()),
+                        .child(caption(status).w_full().truncate())
+                        .when(state.stage == Stage::Preparing && !stopping, |d| {
+                            d.child(
+                                caption("Temporary names keep swaps and case changes safe.")
+                                    .id("temporary-moves")
+                                    .debug_selector(|| "temporary-moves".into())
+                                    .truncate(),
+                            )
+                        }),
                 )
                 .when(!restoring && !stopping, |d| {
                     d.child(
@@ -113,7 +134,7 @@ impl PowerRename {
         let rows = report.details;
         let copy = rows.clone();
         let hint = if partial {
-            "Check unresolved files and reopen the selection."
+            "Check unresolved paths. Use Undo in Explorer to restore remaining names."
         } else if neutral {
             "Review the refreshed preview before renaming again."
         } else {
@@ -230,9 +251,11 @@ impl PowerRename {
             ("summary-unchanged", Unchanged, "unchanged"),
             ("summary-excluded", Excluded, "excluded"),
             ("summary-edited", Edited, "manual"),
+            ("summary-auto", Automatic, "auto"),
         ] {
             let n = totals[filter as usize];
-            if (n == 0 && (issues || small || matches!(filter, Issues | Empty | Edited)))
+            if (n == 0
+                && (issues || small || matches!(filter, Issues | Empty | Edited | Automatic)))
                 || (small && issues && !matches!(filter, Issues | Empty))
             {
                 continue;

@@ -15,10 +15,13 @@ pub(super) enum Filter {
     Files,
     Folders,
     Edited,
+    Extensions,
+    Conflicts,
+    Automatic,
 }
 
 impl Filter {
-    pub const ALL: [Filter; 10] = [
+    pub const ALL: [Filter; 13] = [
         Self::All,
         Self::Changed,
         Self::Unchanged,
@@ -29,6 +32,9 @@ impl Filter {
         Self::Files,
         Self::Folders,
         Self::Edited,
+        Self::Extensions,
+        Self::Conflicts,
+        Self::Automatic,
     ];
     pub fn label(self) -> &'static str {
         match self {
@@ -42,6 +48,9 @@ impl Filter {
             Self::Files => "Files",
             Self::Folders => "Folders",
             Self::Edited => "Manual edits",
+            Self::Extensions => "Extension changes",
+            Self::Conflicts => "Conflicts",
+            Self::Automatic => "Auto-numbered",
         }
     }
 }
@@ -60,6 +69,10 @@ pub(super) enum Command {
     Changed,
     ExcludeIssues,
     Resolve,
+    ResolveShown,
+    ResetAuto,
+    JumpConflict(bool),
+    CopyIssue(usize),
     ClearEdits,
     ClearShown,
     ResetDividers,
@@ -77,6 +90,7 @@ pub(super) enum Command {
 }
 
 pub(super) struct Menu {
+    pub trigger: FocusHandle,
     pub entries: Vec<(String, Command)>,
     pub position: Point<Pixels>,
     pub index: usize,
@@ -93,6 +107,8 @@ pub(super) struct Table {
     pub search: Entity<DialogTextInput>,
     pub edit: Entity<DialogTextInput>,
     pub editing: Option<usize>,
+    pub edit_check: Option<Result<batch::EditCheck, String>>,
+    pub edit_job: Option<Task<()>>,
     pub query: String,
     pub filter: Filter,
     pub sort: Option<(Sort, bool)>,
@@ -105,8 +121,8 @@ pub(super) struct Table {
     pub cursor: usize,
     pub anchor: Option<usize>,
     pub baseline: Option<Vec<bool>>,
-    pub counts: [usize; 10],
-    pub totals: [usize; 10],
+    pub counts: [usize; Filter::ALL.len()],
+    pub totals: [usize; Filter::ALL.len()],
     pub scroll: UniformListScrollHandle,
     pub menu: Option<Menu>,
     pub compact: bool,
@@ -134,6 +150,7 @@ impl Table {
         };
         let search = input("Search names or patterns");
         let edit = input("Proposed name");
+        cx.observe(&edit, |_, _, cx| cx.notify()).detach();
         cx.observe(&search, |this, input, cx| {
             let query = input.read(cx).content().to_lowercase();
             if this.table.query != query {
@@ -151,6 +168,8 @@ impl Table {
             search,
             edit,
             editing: None,
+            edit_check: None,
+            edit_job: None,
             query: String::new(),
             filter: Filter::All,
             sort: None,
@@ -162,8 +181,8 @@ impl Table {
             cursor: 0,
             anchor: None,
             baseline: None,
-            counts: [0; 10],
-            totals: [0; 10],
+            counts: [0; Filter::ALL.len()],
+            totals: [0; Filter::ALL.len()],
             scroll: UniformListScrollHandle::new(),
             menu: None,
             compact: false,
@@ -311,8 +330,8 @@ impl PowerRename {
         let t = &self.table;
         let matcher = super::super::search::SearchMatcher::new(&t.query);
         let mut visible = self.manual_order();
-        let mut counts = [0; 10];
-        let mut totals = [0; 10];
+        let mut counts = [0; Filter::ALL.len()];
+        let mut totals = [0; Filter::ALL.len()];
         visible.retain(|&i| {
             let item = &self.items[i].entry;
             let found =
@@ -320,6 +339,7 @@ impl PowerRename {
             let included = self.checked[i];
             let issue = self.has_issue(i);
             let changed = self.after(i) != item.name;
+            let row = self.displayed_rows().get(i);
             let mut show = false;
             for filter in Filter::ALL {
                 let matches = match filter {
@@ -333,6 +353,9 @@ impl PowerRename {
                     Files => !item.is_directory_like(),
                     Folders => item.is_directory_like(),
                     Edited => self.overrides.contains_key(&i),
+                    Extensions => included && row.is_some_and(|r| r.extension.is_some()),
+                    Conflicts => included && row.is_some_and(|r| r.conflict),
+                    Automatic => included && row.is_some_and(|r| r.numbered_from.is_some()),
                 };
                 if matches {
                     totals[filter as usize] += 1;
@@ -403,12 +426,14 @@ impl PowerRename {
 
     pub fn menu(
         &mut self,
+        trigger: FocusHandle,
         entries: Vec<(String, Command)>,
         position: Point<Pixels>,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.table.menu = Some(Menu {
+            trigger,
             entries,
             position,
             index: 0,
@@ -448,18 +473,25 @@ impl PowerRename {
             ("Copy full path".into(), CopyPath(i)),
             ("Open item location".into(), Location(i)),
         ]);
+        if self.has_issue(i) {
+            entries.push(("Copy issue details".into(), CopyIssue(i)));
+        }
         if self.manual() {
             entries.push(("Move earlier".into(), Move(i, false)));
             entries.push(("Move later".into(), Move(i, true)));
         }
-        self.menu(entries, point, w, cx);
+        self.menu(self.table.focus.clone(), entries, point, w, cx);
     }
 
     pub fn command(&mut self, action: Command, w: &mut Window, cx: &mut Context<Self>) {
         use Command::*;
-        self.table.menu = None;
         self.table.reset_range();
-        self.table.focus.focus(w);
+        if self.keyboard_focus && self.table.menu.is_some() {
+            self.dismiss_menu(w);
+        } else {
+            self.table.menu = None;
+            self.table.focus.focus(w);
+        }
         cx.notify();
         match action {
             Filter(f) => {
@@ -478,6 +510,23 @@ impl PowerRename {
             Group => {
                 self.table.grouped = !self.table.grouped;
                 self.refilter();
+                return;
+            }
+            JumpConflict(back) => {
+                self.jump_conflict(back, w, cx);
+                return;
+            }
+            CopyIssue(i) => {
+                let error = self
+                    .displayed_rows()
+                    .get(i)
+                    .and_then(|r| r.error.as_deref())
+                    .unwrap_or("Empty name");
+                cx.write_to_clipboard(ClipboardItem::new_string(format!(
+                    "{} → {}\n{error}",
+                    self.items[i].entry.name,
+                    self.after(i)
+                )));
                 return;
             }
             CopyBefore(i) | CopyAfter(i) | CopyPath(i) => {
@@ -516,7 +565,10 @@ impl PowerRename {
                     .get(&i)
                     .cloned()
                     .unwrap_or_else(|| self.after(i).to_owned());
+                self.table.cursor = i;
                 self.table.editing = Some(i);
+                self.table.edit_check = None;
+                self.load_edit_check(i, cx);
                 self.table.edit.update(cx, |input, cx| {
                     input.set_content(name, true);
                     input.focus_handle(cx).focus(w);
@@ -525,6 +577,7 @@ impl PowerRename {
                 return;
             }
             Reset(i) => {
+                Arc::make_mut(&mut self.form.auto).remove(&i);
                 Arc::make_mut(&mut self.overrides).remove(&i);
             }
             ClearShown => {
@@ -565,9 +618,25 @@ impl PowerRename {
                     }
                 }
             }
-            Resolve => {
-                if let Some(p) = &self.preview {
-                    Arc::make_mut(&mut self.overrides).extend(p.suggestions.clone());
+            ResetAuto => self.form.auto = Arc::default(),
+            Resolve | ResolveShown => {
+                let Some(p) = &self.preview else { return };
+                let auto = Arc::make_mut(&mut self.form.auto);
+                if matches!(action, ResolveShown) {
+                    auto.extend(
+                        self.table
+                            .visible
+                            .iter()
+                            .copied()
+                            .filter(|&i| p.rows[i].conflict),
+                    );
+                } else {
+                    auto.extend(
+                        p.rows
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, r)| r.conflict.then_some(i)),
+                    );
                     self.clear_search(cx);
                     self.set_filter(super::table::Filter::All);
                 }
@@ -576,10 +645,92 @@ impl PowerRename {
         self.update_preview(cx);
     }
 
+    pub fn dismiss_menu(&mut self, w: &mut Window) {
+        if let Some(menu) = self.table.menu.take() {
+            menu.trigger.focus(w);
+        }
+    }
+
+    pub fn jump_conflict(&mut self, back: bool, w: &mut Window, cx: &mut Context<Self>) {
+        let total = self.table.totals[Filter::Conflicts as usize];
+        if total == 0 {
+            return;
+        }
+        let current = self.table.cursor;
+        if !self
+            .table
+            .visible
+            .iter()
+            .any(|&i| self.displayed_rows().get(i).is_some_and(|r| r.conflict))
+        {
+            self.clear_search(cx);
+            self.set_filter(Filter::Conflicts);
+        }
+        let list = &self.table.visible;
+        let n = list.len();
+        let start = list.iter().position(|&i| i == current).unwrap_or(if back {
+            0
+        } else {
+            n.saturating_sub(1)
+        });
+        let dest = (1..=n)
+            .map(|step| {
+                list[if back {
+                    (start + n - step) % n
+                } else {
+                    (start + step) % n
+                }]
+            })
+            .find(|&i| self.displayed_rows().get(i).is_some_and(|r| r.conflict));
+        if let Some(i) = dest {
+            self.table.reset_range();
+            self.table.cursor = i;
+            self.table.focus.focus(w);
+            self.table.reveal();
+            cx.notify();
+        }
+    }
+
+    pub fn load_edit_check(&mut self, i: usize, cx: &mut Context<Self>) {
+        let Some(preview) = &self.preview else {
+            return;
+        };
+        let changes = preview.changes.clone();
+        let worker = self.worker.clone();
+        let items = self.items.clone();
+        self.table.edit_job = Some(cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut cache = worker.lock().await;
+                    batch::EditCheck::load(&items[i], &changes, &mut cache.snapshots)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.table.editing == Some(i) {
+                    this.table.edit_check = Some(result);
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
     pub fn finish_edit(&mut self, save: bool, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(i) = self.table.editing
+            && save
+            && batch::validate_candidate(&self.items[i], self.table.edit.read(cx).content())
+                .is_err()
+        {
+            self.table.edit.read(cx).focus_handle(cx).focus(w);
+            cx.notify();
+            return;
+        }
+        self.table.edit_job = None;
+        self.table.edit_check = None;
         if let Some(i) = self.table.editing.take() {
             if save {
                 let name = self.table.edit.read(cx).content().to_owned();
+                Arc::make_mut(&mut self.form.auto).remove(&i);
                 Arc::make_mut(&mut self.overrides).insert(i, name);
                 if !self.checked[i] {
                     self.history.record_edit(

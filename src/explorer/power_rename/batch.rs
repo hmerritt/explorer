@@ -22,7 +22,7 @@ use unicode_normalization::UnicodeNormalization;
 mod snapshots;
 pub(super) use snapshots::Snapshots;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::explorer) struct Change {
     pub(in crate::explorer) path: PathBuf,
     old: String,
@@ -37,10 +37,62 @@ pub(super) struct Preview {
     pub changes: Vec<Change>,
     pub errors: usize,
     pub has_empty_names: bool,
+    pub extension_notice: Option<String>,
     pub suggestions: HashMap<usize, String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ExtensionChange {
+    Added,
+    Replaced,
+    Removed,
+}
+
+pub(super) fn extension_change(source: &Source, name: &str) -> Option<ExtensionChange> {
+    let entry = &source.entry;
+    if entry.is_directory_like()
+        || super::super::rename::hidden_rename_suffix(entry, true).is_some()
+    {
+        return None;
+    }
+    let extension = |s: &str| s.rfind('.').filter(|&n| n > 0 && n + 1 < s.len());
+    match (extension(&entry.name), extension(name)) {
+        (Some(old), Some(new)) if !entry.name[old..].eq_ignore_ascii_case(&name[new..]) => {
+            Some(ExtensionChange::Replaced)
+        }
+        (Some(_), None) => Some(ExtensionChange::Removed),
+        (None, Some(_)) => Some(ExtensionChange::Added),
+        _ => None,
+    }
+}
+
+pub(super) fn validate_candidate(source: &Source, name: &str) -> Result<(), String> {
+    let entry = &source.entry;
+    if let Some(suffix) = super::super::rename::hidden_rename_suffix(entry, true)
+        && !name.ends_with(&suffix)
+    {
+        return Err(format!("Keep the protected {suffix} extension."));
+    }
+    if name == entry.name {
+        return Ok(());
+    }
+    validate(name)?;
+    if cfg!(target_os = "linux")
+        && !portable::is_portable_path(&entry.path)
+        && !remote::is_remote(&entry.path)
+        && name.len() > 255
+    {
+        return Err("The file name exceeds 255 bytes.".into());
+    }
+    Ok(())
+}
+
+#[derive(Default)]
 pub(super) struct Row {
+    pub generated: Option<String>,
+    pub numbered_from: Option<String>,
+    pub extension: Option<ExtensionChange>,
+    pub conflict: bool,
     pub name: String,
     pub error: Option<String>,
 }
@@ -91,7 +143,8 @@ impl Preview {
             let source = &items[index];
             let manual = overrides.get(&index);
             // Manual names bypass the rules, including their sample and match counts.
-            let proposal = if checked[index] && manual.is_none() {
+            let mut scratch = Feedback::default();
+            let proposal = if checked[index] {
                 rules.prepare(
                     &Tokens {
                         source,
@@ -99,16 +152,17 @@ impl Preview {
                         index: pos + 1,
                         utc: rules.utc,
                     },
-                    &mut feedback,
+                    if manual.is_some() {
+                        &mut scratch
+                    } else {
+                        &mut feedback
+                    },
                 )
             } else {
                 Ok(None)
             };
-            if only_duplicates
-                && checked[index]
-                && let Ok(value) = &proposal
-            {
-                let name = match (manual, value) {
+            if only_duplicates && checked[index] && (manual.is_some() || proposal.is_ok()) {
+                let name = match (manual, proposal.as_ref().ok().and_then(|v| v.as_ref())) {
                     (Some(name), _) => name.clone(),
                     (_, Some(p)) => p.assembled(rules),
                     _ => source.entry.name.clone(),
@@ -135,7 +189,7 @@ impl Preview {
                     let _ = counter.reserve(rules, source, &source.entry.name, now);
                 } else if !only_duplicates || duplicates.contains(&i) {
                     if overrides.contains_key(&i) {
-                        let _ = counter.reserve(rules, source, &source.entry.name, now);
+                        *value = Some(counter.reserve(rules, source, &source.entry.name, now));
                     } else if let Ok(Some(p)) = proposal {
                         *value = Some(counter.reserve(rules, source, &p.name, now));
                     }
@@ -151,7 +205,7 @@ impl Preview {
             .iter()
             .map(|s| Row {
                 name: s.entry.name.clone(),
-                error: None,
+                ..Default::default()
             })
             .collect();
         let mut changes = Vec::new();
@@ -166,25 +220,28 @@ impl Preview {
             let row = &mut rows[index];
             if checked[index] {
                 let result = (|| -> Result<(), String> {
-                    if let Some(name) = overrides.get(&index) {
-                        row.name.clone_from(name);
-                        if let Some(suffix) =
-                            super::super::rename::hidden_rename_suffix(entry, true)
-                            && !name.ends_with(&suffix)
-                        {
-                            return Err(format!("Keep the protected {suffix} extension."));
-                        }
-                    } else if let Some(proposal) = proposal? {
+                    let generated = || -> Result<String, String> {
+                        let Some(proposal) = proposal? else {
+                            return Ok(entry.name.clone());
+                        };
                         let number = value
                             .transpose()?
                             .map(|n| rules.sequence.style.format(n, width))
                             .transpose()?;
-                        if feedback.numbers.len() < 5
+                        if !overrides.contains_key(&index)
+                            && feedback.numbers.len() < 5
                             && let Some(n) = &number
                         {
                             feedback.numbers.push(n.clone());
                         }
-                        row.name = proposal.finish(rules, number.as_deref());
+                        Ok(proposal.finish(rules, number.as_deref()))
+                    };
+                    if let Some(name) = overrides.get(&index) {
+                        row.generated = generated().ok();
+                        row.name.clone_from(name);
+                        validate_candidate(source, name)?;
+                    } else {
+                        row.name = generated()?;
                     }
                     if row.name.is_empty() {
                         // Leave the row editable, but never plan a move to an empty path.
@@ -192,13 +249,8 @@ impl Preview {
                     } else if row.name != entry.name {
                         // Keep invalid proposals visible in After, but never
                         // include them in the executable set of changes.
-                        validate(&row.name)?;
-                        if cfg!(target_os = "linux")
-                            && !portable::is_portable_path(&entry.path)
-                            && !remote::is_remote(&entry.path)
-                            && row.name.len() > 255
-                        {
-                            return Err("The file name exceeds 255 bytes.".into());
+                        if !overrides.contains_key(&index) {
+                            validate_candidate(source, &row.name)?;
                         }
                         // Only a valid, changed row needs a filesystem identity. Merely
                         // opening the dialog must not stat an entire SFTP selection.
@@ -216,15 +268,56 @@ impl Preview {
                 row.error = result.err();
             }
         }
-        let plan = check(&changes, snapshots, cancelled)?;
+        // Resolve only the rows explicitly requested. Give unselected rows
+        // and manual proposals priority for the unsuffixed name.
+        let priority = |i: usize| {
+            let row = indices[i];
+            (rules.auto.contains(&row), !overrides.contains_key(&row))
+        };
+        let mut plan = plan_changes(&changes, snapshots, &cancelled, Some(&priority))?;
+        let mut adjusted = false;
+        for (&i, candidate) in &plan.suggestions {
+            let index = indices[i];
+            if !rules.auto.contains(&index) {
+                continue;
+            }
+            let row = &mut rows[index];
+            row.numbered_from = Some(std::mem::replace(&mut row.name, candidate.clone()));
+            changes[i].new.clone_from(candidate);
+            adjusted = true;
+        }
+        if adjusted {
+            plan = plan_changes(&changes, snapshots, &cancelled, Some(&priority))?;
+        }
         let suggestions = plan
             .suggestions
             .into_iter()
             .map(|(i, name)| (indices[i], name))
             .collect();
-        for (i, error) in plan.errors {
-            rows[indices[i]].error = Some(error)
+        for i in plan.conflicts {
+            rows[indices[i]].conflict = true;
         }
+        for (i, error) in plan.errors {
+            rows[indices[i]].error = Some(error);
+        }
+        let mut counts = [0usize; 3];
+        for index in indices {
+            let row = &mut rows[index];
+            if row.error.is_none()
+                && let Some(change) = extension_change(&items[index], &row.name)
+            {
+                counts[change as usize] += 1;
+                row.extension = Some(change);
+            }
+        }
+        let extension_notice = counts.iter().any(|&n| n > 0).then(|| {
+            let labels = counts
+                .into_iter()
+                .zip(["added", "changed", "removed"])
+                .filter_map(|(n, label)| (n > 0).then(|| format!("{n} {label}")))
+                .collect::<Vec<_>>();
+            format!("Extensions · {}", labels.join(", "))
+        });
         let errors = rows.iter().filter(|r| r.error.is_some()).count();
         Some(Self {
             rows,
@@ -233,6 +326,7 @@ impl Preview {
             changes,
             errors,
             has_empty_names,
+            extension_notice,
             suggestions,
         })
     }
@@ -257,10 +351,73 @@ fn key(parent: &Path, name: &str) -> String {
     }
 }
 
+// A single, read-only directory snapshot serves all keystrokes in the
+// editor. A conflicting proposal can be saved to build a swap in steps,
+// but only the freshly checked batch can be submitted.
+pub(super) struct EditCheck {
+    parent: PathBuf,
+    names: std::sync::Arc<snapshots::Listing>,
+    targets: HashMap<String, String>,
+    vacated: HashMap<String, usize>,
+}
+
+impl EditCheck {
+    pub fn load(
+        item: &Source,
+        others: &[Change],
+        snapshots: &mut Snapshots,
+    ) -> Result<Self, String> {
+        let parent = item
+            .entry
+            .path
+            .parent()
+            .ok_or("Missing parent folder.")?
+            .to_owned();
+        let names = snapshots.get(&parent, &|| false)?;
+        let mut targets = HashMap::new();
+        let mut vacated = HashMap::new();
+        for change in others {
+            if change.path != item.entry.path && change.path.parent() == Some(&parent) {
+                targets.insert(key(&parent, &change.new), change.old.clone());
+                if names.exact.contains(&change.old) {
+                    *vacated.entry(key(&parent, &change.old)).or_default() += 1;
+                }
+            }
+        }
+        if names.exact.contains(&item.entry.name) {
+            *vacated.entry(key(&parent, &item.entry.name)).or_default() += 1;
+        }
+        Ok(Self {
+            parent,
+            names,
+            targets,
+            vacated,
+        })
+    }
+
+    pub fn conflict(&self, name: &str) -> Option<String> {
+        let target = key(&self.parent, name);
+        if let Some(other) = self.targets.get(&target) {
+            Some(format!(
+                "“{other}” also proposes this name. Resolve the conflict before renaming."
+            ))
+        } else if self.names.count(&target) > self.vacated.get(&target).copied().unwrap_or_default()
+        {
+            Some(
+                "This name already exists in this folder. Resolve the conflict before renaming."
+                    .into(),
+            )
+        } else {
+            None
+        }
+    }
+}
+
 struct Plan {
     groups: Vec<Vec<usize>>,
     stage: HashSet<usize>,
     errors: HashMap<usize, String>,
+    conflicts: HashSet<usize>,
     suggestions: HashMap<usize, String>,
 }
 
@@ -294,6 +451,16 @@ fn check(
     snapshots: &mut Snapshots,
     cancelled: impl Fn() -> bool,
 ) -> Option<Plan> {
+    plan_changes(changes, snapshots, &cancelled, None)
+}
+
+type Priority<'a> = &'a dyn Fn(usize) -> (bool, bool);
+fn plan_changes(
+    changes: &[Change],
+    snapshots: &mut Snapshots,
+    cancelled: &impl Fn() -> bool,
+    priority: Option<Priority<'_>>,
+) -> Option<Plan> {
     let mut parents: HashMap<&Path, Vec<usize>> = HashMap::new();
     for (i, c) in changes.iter().enumerate() {
         if cancelled() {
@@ -305,13 +472,14 @@ fn check(
         groups: Vec::new(),
         stage: HashSet::new(),
         errors: HashMap::new(),
+        conflicts: HashSet::new(),
         suggestions: HashMap::new(),
     };
     for (parent, group) in parents {
         if cancelled() {
             return None;
         }
-        let names = match snapshots.get(parent, &cancelled) {
+        let names = match snapshots.get(parent, cancelled) {
             Ok(names) => names,
             Err(_) if cancelled() => return None,
             Err(error) => {
@@ -341,8 +509,9 @@ fn check(
                 plan.errors
                     .insert(i, "Source is missing. Reopen the selection.".into());
             } else if occupied(&target) {
+                plan.conflicts.insert(i);
                 plan.errors
-                    .insert(i, "An item with this name already exists.".into());
+                    .insert(i, format!("“{}” already exists in this folder.", c.new));
             } else if let Some(&(holder, _)) = vacated.get(&target) {
                 // In a → b, b → c it is b that must move out of the way
                 // before a can take its name, regardless of display order.
@@ -351,25 +520,49 @@ fn check(
                 plan.stage.insert(i);
             }
             if let Some(other) = outputs.insert(target, i) {
-                for row in [i, other] {
-                    plan.errors.insert(row, "Duplicate target name.".into());
+                for (row, peer) in [(i, other), (other, i)] {
+                    if names.exact.contains(&changes[row].old) {
+                        plan.conflicts.insert(row);
+                        let existing = if occupied(&key(parent, &c.new)) {
+                            " It also already exists in this folder."
+                        } else {
+                            ""
+                        };
+                        plan.errors.insert(
+                            row,
+                            format!(
+                                "“{}” and “{}” both become “{}”.{existing}",
+                                changes[row].old, changes[peer].old, changes[row].new
+                            ),
+                        );
+                    }
                 }
             }
         }
         // Reserve original names and all proposals. Keep the first instance
         // of a duplicate when possible. Suggestions are never applied implicitly.
-        if group.iter().any(|i| plan.errors.contains_key(i)) {
+        if let Some(priority) = priority
+            && group.iter().any(|i| plan.conflicts.contains(i))
+        {
             let mut reserved: HashSet<_> = outputs.into_keys().collect();
+            let mut order: Vec<_> = group
+                .iter()
+                .copied()
+                .filter(|i| plan.conflicts.contains(i))
+                .collect();
+            // Reserve the bare name for an unaffected or manually edited row.
+            order.sort_by_key(|&i| priority(i));
+            let mut claimed = HashSet::new();
+            order.retain(|&i| {
+                let target = key(parent, &changes[i].new);
+                occupied(&target) || !claimed.insert(target)
+            });
+            // Hidden conflicts must not consume suffixes when numbering shown items.
+            order.sort_by_key(|&i| !priority(i).0);
             let mut next = HashMap::new();
-            for &i in &group {
+            for i in order {
                 let name = &changes[i].new;
-                let target = key(parent, name);
-                let taken = occupied(&target);
-                let number = next.entry(target).or_insert(1usize);
-                if !taken && *number == 1 {
-                    *number = 2;
-                    continue;
-                }
+                let number = next.entry(key(parent, name)).or_insert(2usize);
                 if cancelled() {
                     return None;
                 }
@@ -377,7 +570,6 @@ fn check(
                     Some(dot) if dot > 0 || changes[i].old.ends_with(name) => name.split_at(dot),
                     _ => (name.as_str(), ""),
                 };
-                *number = (*number).max(2);
                 loop {
                     let candidate = if base.is_empty() {
                         format!("({number}){ext}")
@@ -387,6 +579,14 @@ fn check(
                     *number += 1;
                     if cancelled() {
                         return None;
+                    }
+                    if validate(&candidate).is_err()
+                        || (cfg!(target_os = "linux")
+                            && !portable::is_portable_path(parent)
+                            && !remote::is_remote(parent)
+                            && candidate.len() > 255)
+                    {
+                        break;
                     }
                     let candidate_key = key(parent, &candidate);
                     if names.count(&candidate_key) == 0 && reserved.insert(candidate_key) {
@@ -474,8 +674,9 @@ impl Journal {
         changes: &[Change],
     ) -> Outcome {
         let mut touched = HashSet::new();
+        let attempts = self.moves.len();
         if let Some(message) = &mut failure {
-            let total = self.moves.len();
+            let total = attempts;
             for (done, (i, previous)) in self.moves.into_iter().rev().enumerate() {
                 operation.update(Stage::Restoring, done, total, &changes[i].old);
                 touched.insert(i);
@@ -491,6 +692,9 @@ impl Journal {
                     )),
                 }
             }
+            if total > 0 {
+                operation.update(Stage::Restoring, total, total, "");
+            }
         }
         let restored = self
             .current
@@ -501,6 +705,7 @@ impl Journal {
         Outcome {
             undo: self.current,
             remaining: None,
+            rollback_steps: if failure.is_some() { attempts } else { 0 },
             failure,
             restored,
             cancelled: operation.cancelled(),
@@ -512,6 +717,7 @@ pub(super) struct Outcome {
     pub undo: Vec<Change>,
     pub failure: Option<String>,
     remaining: Option<Vec<Change>>,
+    rollback_steps: usize,
     restored: Vec<usize>,
     pub cancelled: bool,
 }
@@ -548,6 +754,20 @@ impl Outcome {
         };
         let mut details =
             format!("{summary}\n{untouched} items without a recorded move\n{failure}\n");
+        if self.rollback_steps > 0 {
+            let _ = writeln!(
+                details,
+                "{} reverse moves attempted for {} items, including temporary renames.",
+                self.rollback_steps,
+                restored + self.undo.len()
+            );
+        }
+        if !self.undo.is_empty() {
+            let _ = writeln!(
+                details,
+                "Inspect unresolved paths before using Undo in Explorer to restore the remaining items."
+            );
+        }
         for c in &self.undo {
             let _ = writeln!(
                 details,
@@ -604,6 +824,7 @@ pub(super) fn apply_monitored(
                 .map_err(|e| format!("{}: {e}", display(&c.path)))?;
         }
         let mut done = 0;
+        let mut prepared = 0;
         for group in plan.groups {
             for &i in &group {
                 if plan.stage.contains(&i) {
@@ -613,9 +834,15 @@ pub(super) fn apply_monitored(
                         std::process::id(),
                         NEXT.fetch_add(1, Ordering::Relaxed)
                     );
-                    operation.update(Stage::Renaming, done, changes.len(), &changes[i].old);
+                    operation.update(
+                        Stage::Preparing,
+                        prepared,
+                        plan.stage.len(),
+                        &changes[i].old,
+                    );
                     operation.checkpoint()?;
                     journal.step(i, &temp)?;
+                    prepared += 1;
                 }
             }
             for i in group {
@@ -681,6 +908,12 @@ fn finish_undo(changes: &mut Vec<Change>, result: Outcome) -> Result<Vec<PathBuf
             return Err(format!(
                 "Undo partially completed. {} remaining. Retry Undo after resolving the error.\n{error}",
                 changes.len()
+            ));
+        }
+        if !result.restored.is_empty() {
+            return Err(format!(
+                "Undo failed. All {} moved items were restored.\n{error}",
+                result.restored.len()
             ));
         }
         return Err(error);
@@ -793,6 +1026,8 @@ mod tests {
             Ok(())
         });
         assert_eq!(operation.snapshot().stage, Stage::Restoring);
+        assert_eq!(operation.snapshot().done, 3);
+        assert_eq!(result.rollback_steps, 3);
         assert!(result.cancelled && result.undo.is_empty());
         let report = result.report(&changes).unwrap();
         assert!(report.summary.contains("2 moved items restored"));

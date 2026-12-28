@@ -48,7 +48,10 @@ fn regex_assistance_and_literal_occurrences() {
     let (name, info) = evaluate(f.clone(), "A2_B34.txt");
     assert_eq!(name, "A-2_B-34.txt");
     assert_eq!(info.regex.count, 2);
-    assert_eq!(info.regex.captures, ["$word = A", "$2 = 2"]);
+    assert_eq!(
+        info.regex.captures,
+        [("word".into(), "A".into()), ("2".into(), "2".into())]
+    );
     f.text.insert("replacement", "$$99".into());
     assert_eq!(f.clone().rules().unwrap().regex.unwrap().warning(), None);
     f.text.insert("replacement", "$7".into());
@@ -122,7 +125,7 @@ fn case_cleanup_and_removal_respect_graphemes_and_extension() {
 #[test]
 fn dates_are_validated_and_missing_sources_can_skip_or_fall_back() {
     for bad in ["", "%Q", "%Z", "%Y/%m", "%H:%M"] {
-        assert!(tokens::date_format(bad).is_none(), "{bad}");
+        assert!(tokens::date_format(bad).is_err(), "{bad}");
     }
     let mut f = form();
     f.date = Placement::Prefix;
@@ -311,4 +314,130 @@ fn refresh_updates_size_order_but_preserves_pinned_identity() {
     let outcome = batch::apply(&run(&refreshed).changes);
     assert!(outcome.failure.is_some());
     assert!(a.is_file());
+}
+
+#[test]
+fn extension_warnings_track_actual_file_suffixes_and_protect_shortcuts() {
+    use batch::{ExtensionChange::*, extension_change, validate_candidate};
+    let source = |name, dir| Source::new(FileEntry::test(name, dir, None, None));
+    let photo = source("summer.trip.JPG", false);
+    assert_eq!(extension_change(&photo, "copy.jpg"), None);
+    assert_eq!(extension_change(&photo, "copy.png"), Some(Replaced));
+    assert_eq!(extension_change(&photo, "copy"), Some(Removed));
+    assert_eq!(
+        extension_change(&source(".profile", false), "copy.txt"),
+        Some(Added)
+    );
+    assert_eq!(
+        extension_change(&source("photos.2025", true), "photos.2026"),
+        None
+    );
+    let link = source("example.lnk", false);
+    assert_eq!(extension_change(&link, "example.txt"), None);
+    assert!(validate_candidate(&link, "example.txt").is_err());
+    assert!(validate_candidate(&link, "copy.lnk").is_ok());
+    for bad in ["", "bad:name", "..", "AUX.txt", "space ", "bad."] {
+        assert!(validate_candidate(&photo, bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn invalid_date_tokens_regex_spans_and_unknown_tokens_are_precise() {
+    assert!(
+        tokens::date_format("YYYY-MM-QQ")
+            .unwrap_err()
+            .contains("QQ")
+    );
+    assert_eq!(
+        tokens::date_format("'Trip' YYYY-MM-'QQ'").unwrap(),
+        "Trip %Y-%m-QQ"
+    );
+    assert!(tokens::date_format("YYYY-%m").is_err());
+    assert!(tokens::date_format("YYYY-'unclosed").is_err());
+    assert_eq!(
+        tokens::date_format("%Y-%m-%d_%H%M%S").unwrap(),
+        "%Y-%m-%d_%H%M%S"
+    );
+    let text = "旅_{year}_{{literal}_{index:00}_{typo}_{index:}";
+    let spans = tokens::spans(text)
+        .into_iter()
+        .map(|(r, b)| (&text[r], b))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        spans,
+        [
+            ("{year}", true),
+            ("{index:00}", true),
+            ("{typo}", false),
+            ("{index:}", false)
+        ]
+    );
+    let mut f = form();
+    f.text.insert("prefix", text.into());
+    assert_eq!(
+        evaluate(f.clone(), "a.txt").0,
+        "旅_2026_{literal}_02_{typo}_{index:}a.txt"
+    );
+    let pattern = "旅(";
+    f.text.insert("pattern", pattern.into());
+    let error = f.rules().err().unwrap();
+    assert_eq!(error.field, "pattern");
+    assert_eq!(&pattern[error.span.unwrap()], "(");
+    assert!(error.message.contains("Character 2"));
+    let mut f = form();
+    f.number = Placement::Suffix;
+    f.text.insert("step", "-".into());
+    assert!(f.rules().err().unwrap().incomplete);
+}
+
+#[test]
+fn automatic_resolution_follows_rules_and_respects_manual_and_hidden_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let items = ["a.jpg", "b.jpg", "c.jpg"].map(|name| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, name).unwrap();
+        Source::new(FileEntry::from_path(path).unwrap())
+    });
+    let run = |f: Form, edits: &HashMap<usize, String>| {
+        Preview::generate(
+            &items,
+            &[true; 3],
+            &f.rules().unwrap(),
+            now(),
+            edits,
+            &mut batch::Snapshots::default(),
+            || false,
+        )
+        .unwrap()
+    };
+    let mut f = form();
+    f.removal.all = true;
+    f.text.insert("prefix", "Photo".into());
+    let p = run(f.clone(), &HashMap::new());
+    assert!(p.rows.iter().all(|r| r.conflict));
+    assert!(p.rows[1].error.as_ref().unwrap().contains("b.jpg"));
+    f.auto = Arc::new(HashSet::from([0]));
+    let p = run(f.clone(), &HashMap::new());
+    assert_eq!(p.rows[0].name, "Photo (2).jpg");
+    assert_eq!(p.rows[1].name, "Photo.jpg");
+    assert_eq!(p.rows[2].name, "Photo.jpg");
+    assert_eq!(p.errors, 2);
+    f.auto = Arc::new(HashSet::from([0, 1, 2]));
+    let edits = HashMap::from([(2, "Photo.jpg".to_owned())]);
+    let p = run(f.clone(), &edits);
+    assert_eq!(p.errors, 0);
+    assert_eq!(p.rows[2].name, "Photo.jpg");
+    assert_eq!(p.rows[0].name, "Photo (2).jpg");
+    assert_eq!(p.rows[1].name, "Photo (3).jpg");
+    f.text.insert("prefix", "Holiday".into());
+    std::fs::write(dir.path().join("Holiday (2).jpg"), "external").unwrap();
+    let p = run(f, &edits);
+    assert_eq!(p.errors, 0);
+    assert_eq!(p.rows[0].name, "Holiday.jpg");
+    assert_eq!(p.rows[1].name, "Holiday (3).jpg");
+    assert_eq!(p.rows[1].numbered_from.as_deref(), Some("Holiday.jpg"));
+    assert_eq!(p.rows[2].name, "Photo.jpg");
+    assert_eq!(p.rows[2].generated.as_deref(), Some("Holiday.jpg"));
+    assert!(p.rows[2].numbered_from.is_none());
+    assert!(dir.path().join("a.jpg").exists());
 }

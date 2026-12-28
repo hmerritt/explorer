@@ -9,6 +9,7 @@ use std::{
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Stage {
     Checking,
+    Preparing,
     Renaming,
     Restoring,
     Finished,
@@ -66,7 +67,10 @@ impl Operation {
 
     pub fn cancel(&self) {
         let state = self.state.lock().unwrap();
-        if matches!(state.stage, Stage::Checking | Stage::Renaming) {
+        if matches!(
+            state.stage,
+            Stage::Checking | Stage::Preparing | Stage::Renaming
+        ) {
             self.cancel.store(true, Ordering::Release);
         }
     }
@@ -89,6 +93,7 @@ impl Operation {
         let mut state = self.state.lock().unwrap();
         self.checkpoint()?;
         state.stage = Stage::Finished;
+        state.done = state.total;
         Ok(())
     }
 }

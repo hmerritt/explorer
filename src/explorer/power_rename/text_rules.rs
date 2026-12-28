@@ -191,7 +191,7 @@ pub(super) struct MatchInfo {
     pub count: usize,
     pub files: usize,
     pub example: Option<String>,
-    pub captures: Vec<String>,
+    pub captures: Vec<(String, String)>,
     pub warning: Option<String>,
 }
 
@@ -200,6 +200,8 @@ pub(super) struct Feedback {
     pub regex: MatchInfo,
     pub literal: MatchInfo,
     pub case: Option<String>,
+    pub add: Option<String>,
+    pub regex_empty: usize,
     pub date: Option<String>,
     pub numbers: Vec<String>,
     pub fallback: usize,

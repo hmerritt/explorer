@@ -57,6 +57,35 @@ pub(in crate::explorer::power_rename) fn pattern_runs(
     runs
 }
 
+pub(in crate::explorer::power_rename) fn token_runs(
+    text: &str,
+    base: gpui::TextRun,
+) -> Vec<gpui::TextRun> {
+    let mut runs = Vec::new();
+    let mut end = 0;
+    for (span, known) in tokens::spans(text) {
+        if span.start > end {
+            runs.push(gpui::TextRun {
+                len: span.start - end,
+                ..base.clone()
+            });
+        }
+        runs.push(gpui::TextRun {
+            len: span.len(),
+            color: rgb(if known { ACCENT } else { 0x855700 }).into(),
+            ..base.clone()
+        });
+        end = span.end;
+    }
+    if end < text.len() {
+        runs.push(gpui::TextRun {
+            len: text.len() - end,
+            ..base
+        });
+    }
+    runs
+}
+
 fn example(id: &'static str, text: String) -> Stateful<Div> {
     caption(text.clone())
         .id(id)
@@ -236,19 +265,36 @@ impl PowerRename {
                             .h(px(22.)),
                     )
             });
+        if self.form.text[find].is_empty()
+            && !self.form.text[with].is_empty()
+            && !self.form.disabled[i]
+        {
+            panel = panel.child(caption(if regex {
+                "Enter a pattern to apply this replacement."
+            } else {
+                "Enter text to replace."
+            }));
+        }
         if !self.form.text[find].is_empty() && !self.form.disabled[i] && self.issue.is_none() {
             let info = if regex {
                 &self.feedback().regex
             } else {
                 &self.feedback().literal
             };
-            panel = panel.child(caption(format!(
-                "{} {} across {} {}",
-                info.count,
-                if info.count == 1 { "match" } else { "matches" },
-                info.files,
-                if info.files == 1 { "item" } else { "items" }
-            )));
+            if info.count == 0 && self.preview.is_some() {
+                panel = panel.child(
+                    caption("No matches in the included names.")
+                        .debug_selector(|| "no-matches".into()),
+                );
+            } else {
+                panel = panel.child(caption(format!(
+                    "{} {} across {} {}",
+                    info.count,
+                    if info.count == 1 { "match" } else { "matches" },
+                    info.files,
+                    if info.files == 1 { "item" } else { "items" }
+                )));
+            }
             if let Some(s) = &info.example {
                 panel = panel.child(example(
                     if regex {
@@ -259,11 +305,50 @@ impl PowerRename {
                     s.clone(),
                 ));
             }
-            if !info.captures.is_empty() {
-                panel = panel.child(caption(info.captures.join("   ·   ")));
-            }
             if let Some(warning) = &info.warning {
                 panel = panel.child(caption(warning.clone()).text_color(rgb(0x905000)));
+            }
+            let captures = info.captures.clone();
+            if regex
+                && self.feedback().regex_empty > 0
+                && self.feedback().regex_empty == self.table.checked_count
+            {
+                let warning = "Regex clears every name in this scope. Add text or another rule to rebuild them.";
+                panel = panel.child(caption(warning).text_color(rgb(0x855700)));
+            }
+            if !captures.is_empty() {
+                const IDS: [&str; 12] = [
+                    "capture-1",
+                    "capture-2",
+                    "capture-3",
+                    "capture-4",
+                    "capture-5",
+                    "capture-6",
+                    "capture-7",
+                    "capture-8",
+                    "capture-9",
+                    "capture-10",
+                    "capture-11",
+                    "capture-12",
+                ];
+                let mut chips = line().flex_wrap().gap(px(4.));
+                for (id, (reference, value)) in IDS.into_iter().zip(captures) {
+                    let caption = format!("${reference} = {value}");
+                    let replacement = format!("${{{reference}}}");
+                    let tip = format!("Insert {replacement} into Replace");
+                    chips = chips.child(
+                        self.control(id, false, cx, move |this, w, cx| {
+                            this.insert_text("replacement", &replacement, w, cx)
+                        })
+                        .h(px(26.))
+                        .px(px(6.))
+                        .border_color(rgb(BORDER))
+                        .max_w_full()
+                        .child(div().truncate().child(caption))
+                        .tooltip(explorer_tooltip(tip)),
+                    );
+                }
+                panel = panel.child(chips);
             }
         }
         if regex {
@@ -336,6 +421,11 @@ impl PowerRename {
                     |f| &mut f.occurrence,
                     cx,
                 ));
+            if self.form.occurrence != Occurrence::Global {
+                panel = panel.child(caption(
+                    "This choice overrides All occurrences for Replace.",
+                ));
+            }
             if self.form.occurrence == Occurrence::Nth {
                 panel = panel.child(self.field("nth", "Occurrence number", w, cx));
             }
@@ -444,7 +534,28 @@ impl PowerRename {
         panel
     }
 
+    fn insert_text(
+        &mut self,
+        id: &'static str,
+        text: &str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.inputs[id].update(cx, |input, cx| {
+            input.insert_at_selection(text);
+            input.focus_handle(cx).focus(w);
+            cx.notify();
+        });
+        self.reveal_field = Some(false);
+    }
+
     fn add_fields(&mut self, panel: Div, w: &Window, cx: &mut Context<Self>) -> Div {
+        if let Some(id) = ["prefix", "insert", "suffix"]
+            .into_iter()
+            .find(|id| self.inputs[id].read(cx).focus_handle(cx).is_focused(w))
+        {
+            self.token_target = id;
+        }
         let anchor = self.form.anchor;
         let panel = panel
             .child(self.field("prefix", "Prefix", w, cx))
@@ -481,6 +592,25 @@ impl PowerRename {
                 _ => "Insert by the first exact match. Skip if missing.",
             }))
             .child(self.more(4, "Insert a token", cx));
+        let mut panel = panel;
+        if !self.form.disabled[4] {
+            if let Some(s) = &self.feedback().add {
+                panel = panel.child(example("add-example", s.clone()));
+            }
+            for id in ["prefix", "insert", "suffix"] {
+                let text = &self.form.text[id];
+                if let Some((range, _)) = tokens::spans(text).into_iter().find(|(_, known)| !*known)
+                {
+                    panel = panel.child(
+                        caption(format!(
+                            "Unknown token “{}” will be kept as text.",
+                            &text[range]
+                        ))
+                        .text_color(rgb(0x855700)),
+                    );
+                }
+            }
+        }
         if !self.extras[4] {
             return panel;
         }
@@ -492,37 +622,22 @@ impl PowerRename {
         ] {
             let active = self.token_target == key;
             targets = targets.child(
-                self.control(id, active, cx, move |this, _, _| this.token_target = key)
-                    .gap(px(5.))
-                    .child(check(active))
-                    .child(label),
+                self.control(id, active, cx, move |this, w, _| {
+                    this.controls[id].focus(w);
+                    this.token_target = key;
+                })
+                .gap(px(5.))
+                .child(check(active))
+                .child(label),
             );
         }
         let mut buttons = line().flex_wrap().gap(px(4.));
-        for key in [
-            "{name}",
-            "{ext}",
-            "{parent}",
-            "{index}",
-            "{index:000}",
-            "{date}",
-            "{year}",
-            "{month}",
-            "{day}",
-            "{created}",
-            "{modified}",
-            "{taken}",
-            "{width}",
-            "{height}",
-        ] {
+        for (key, hint) in tokens::CHOICES {
             buttons = buttons.child(
                 self.control(key, false, cx, move |this, w, cx| {
-                    this.inputs[this.token_target].update(cx, |input, cx| {
-                        input.insert_at_selection(key);
-                        input.focus_handle(cx).focus(w);
-                        cx.notify();
-                    });
+                    this.insert_text(this.token_target, key, w, cx);
                 })
+                .tooltip(explorer_tooltip(hint))
                 .border_color(rgb(BORDER))
                 .px(px(6.))
                 .h(px(26.))
@@ -530,7 +645,7 @@ impl PowerRename {
             );
         }
         panel.child(targets).child(buttons).child(caption(
-            "Name and extension use the original file. Type {{ for a literal opening brace.",
+            "Name and extension use the original file. Index follows numbering order. F5 refreshes dates. Type {{ for a literal opening brace.",
         ))
     }
 
@@ -597,6 +712,11 @@ impl PowerRename {
             panel =
                 panel.child(self.flag("utc", "Use UTC for system timestamps", |f| &mut f.utc, cx));
         }
+        if self.form.source == DateSource::Taken && !self.form.fixed {
+            panel = panel.child(caption(
+                "Date taken uses the camera clock, even with UTC enabled.",
+            ));
+        }
         let ids = [
             "iso",
             "date-compact",
@@ -619,7 +739,7 @@ impl PowerRename {
             panel = panel
                 .child(self.field("custom_format", "Custom format", w, cx))
                 .child(caption(
-                    "YYYY, MMM, MM, DD, HH, mm, ss or strftime codes such as %Y-%m-%d.",
+                    "YYYY, MMMM, MMM, MM, DD, HH, mm, ss or strftime such as %Y-%m-%d. Quote literal words, e.g. 'Trip' YYYY.",
                 ));
         }
         panel = panel.child(
@@ -681,6 +801,11 @@ impl PowerRename {
                 |f| &mut f.sequence.style,
                 cx,
             ));
+        if self.form.text["step"].trim().parse::<i64>() == Ok(0) {
+            panel = panel.child(
+                caption("An increment of 0 repeats the starting number.").text_color(rgb(0x855700)),
+            );
+        }
         if self.form.sequence.style == Style::Digits {
             panel = panel.child(self.flag(
                 "auto-pad",

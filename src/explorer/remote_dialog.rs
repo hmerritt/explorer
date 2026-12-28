@@ -58,6 +58,7 @@ pub(super) struct DialogTextInput {
     borderless: bool,
     pass_vertical_keys: bool,
     text_styler: Option<fn(&str, TextRun) -> Vec<TextRun>>,
+    diagnostic: Option<Range<usize>>,
 }
 
 pub(super) fn open_remote_credentials_dialog(
@@ -470,12 +471,20 @@ impl DialogTextInput {
             borderless: false,
             pass_vertical_keys: false,
             text_styler: None,
+            diagnostic: None,
         }
     }
 
     pub(super) fn text_styler(mut self, styler: Option<fn(&str, TextRun) -> Vec<TextRun>>) -> Self {
         self.text_styler = styler;
         self
+    }
+
+    pub(super) fn set_diagnostic(&mut self, range: Option<Range<usize>>, cx: &mut Context<Self>) {
+        if self.diagnostic != range {
+            self.diagnostic = range;
+            cx.notify();
+        }
     }
 
     pub(super) fn insert_at_selection(&mut self, text: &str) {
@@ -942,6 +951,34 @@ impl Element for RemoteTextElement {
                 ]
                 .into_iter()
                 .filter(|run| run.len > 0)
+                .collect()
+            } else if let Some(range) = input
+                .diagnostic
+                .as_ref()
+                .filter(|r| display.get((*r).clone()).is_some())
+            {
+                vec![
+                    TextRun {
+                        len: range.start,
+                        ..base_run.clone()
+                    },
+                    TextRun {
+                        len: range.len(),
+                        underline: Some(UnderlineStyle {
+                            color: Some(rgb(0xb32628).into()),
+                            thickness: px(1.),
+                            wavy: true,
+                        }),
+                        color: rgb(0xb32628).into(),
+                        ..base_run.clone()
+                    },
+                    TextRun {
+                        len: display.len() - range.end,
+                        ..base_run
+                    },
+                ]
+                .into_iter()
+                .filter(|r| r.len > 0)
                 .collect()
             } else if let Some(style) = input.text_styler {
                 style(&display, base_run)
