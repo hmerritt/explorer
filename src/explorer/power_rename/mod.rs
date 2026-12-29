@@ -1883,9 +1883,17 @@ mod tests {
             assert!(check.conflict("b.txt").is_some());
             assert!(check.conflict("a.txt").is_none());
         });
-        press(&mut cx, "ctrl-a");
+        let select_all = if cfg!(target_os = "macos") {
+            "cmd-a"
+        } else {
+            "ctrl-a"
+        };
+        press(&mut cx, select_all);
         cx.simulate_input("different.png");
         settle(&mut cx);
+        cx.read_entity(&dialog, |v, cx| {
+            assert_eq!(v.table.edit.read(cx).content(), "different.png");
+        });
         click(&mut cx, "edit-save");
         assert!(cx.debug_bounds("extension-notice").is_some());
         click(&mut cx, "extension-notice");
