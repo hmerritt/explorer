@@ -251,7 +251,15 @@ pub(super) fn inspect(path: &Path, name: &str) -> Result<Info, String> {
     let created = m.created().ok();
     let modified = m.modified().ok();
     #[cfg(windows)]
-    let identity = super::super::trash::fingerprint(path).map_err(|e| e.to_string())?;
+    let identity = {
+        // NTFS can carry a vacated name's creation time over to the next
+        // file renamed into it. Track the file across staging and undo by ID.
+        let info = super::super::trash::windows_file_info(path).map_err(|e| e.to_string())?;
+        format!(
+            "{}:{}:{}",
+            info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow
+        )
+    };
     #[cfg(unix)]
     let identity = {
         use std::os::unix::fs::MetadataExt;

@@ -1179,6 +1179,29 @@ fn is_pinned_inode(pinned: &fs::File, path: &Path) -> bool {
         .is_some_and(|(left, right)| left.dev() == right.dev() && left.ino() == right.ino())
 }
 
+#[cfg(windows)]
+pub(super) fn windows_file_info(
+    path: &Path,
+) -> io::Result<windows::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows::Win32::{
+        Foundation::HANDLE,
+        Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+            GetFileInformationByHandle,
+        },
+    };
+    let file = fs::OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path)?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the handle remains open and the output lives through the call.
+    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }
+        .map_err(io::Error::other)?;
+    Ok(info)
+}
+
 pub(super) fn fingerprint(path: &Path) -> io::Result<String> {
     let metadata = fs::symlink_metadata(path)?;
     #[cfg(unix)]
@@ -1223,20 +1246,8 @@ pub(super) fn fingerprint(path: &Path) -> io::Result<String> {
     }
     #[cfg(windows)]
     {
-        use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
-        use windows::Win32::{
-            Foundation::HANDLE,
-            Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle},
-        };
-        let file = fs::OpenOptions::new()
-            .access_mode(0)
-            .custom_flags(0x02000000 | 0x00200000)
-            .open(path)?;
-        let mut info = BY_HANDLE_FILE_INFORMATION::default();
-        // SAFETY: the handle remains open and the output lives through the call.
-        unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }
-            .map_err(io::Error::other)?;
         let _ = metadata;
+        let info = windows_file_info(path)?;
         Ok(format!(
             "{}:{}:{}:{}:{}",
             info.dwVolumeSerialNumber,

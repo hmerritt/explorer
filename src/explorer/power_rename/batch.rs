@@ -1089,6 +1089,37 @@ mod tests {
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn undo_tracks_the_file_when_a_reused_name_inherits_creation_time() {
+        use std::{os::windows::fs::FileTimesExt, time::UNIX_EPOCH};
+
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a");
+        let b = dir.path().join("b");
+        fs::write(&a, "A").unwrap();
+        fs::write(&b, "B").unwrap();
+        let set_created = |path: &Path, time| {
+            fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_times(fs::FileTimes::new().set_created(time))
+                .unwrap();
+        };
+        set_created(&b, UNIX_EPOCH);
+        let changes = [change(&a, "b"), change(&b, "c")];
+        let mut result = apply(&changes);
+        assert_eq!(result.failure, None);
+        // Simulate NTFS tunneling even when the local tunnel cache is disabled.
+        set_created(&b, UNIX_EPOCH);
+        // The original b has the same timestamp but a different file ID.
+        assert!(changes[1].verify().is_err());
+        undo(&mut result.undo).unwrap();
+        assert_eq!(fs::read(a).unwrap(), b"A");
+        assert_eq!(fs::read(b).unwrap(), b"B");
+    }
+
     #[test]
     fn failed_batch_restores_temporary_and_completed_moves() {
         let temp = tempfile::tempdir().unwrap();
